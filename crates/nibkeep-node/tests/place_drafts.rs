@@ -26,6 +26,7 @@ use crate::common::place_turns::{DESK_PASSPHRASE, LAPTOP_PASSPHRASE};
 use crate::common::{
 	invite_member, library, now, pair_ai_agent_named, replica_keys, sync_in_memory, user_library,
 };
+use crate::purging_versions::{Comes, sync_two_apart};
 use crate::role::{Stops, clock, endpoint, free_port, laptop_and_desk, run_holder, wait_until};
 
 const FILES: &[(&str, &[u8])] = &[("a.md", b"a\n"), ("b.md", b"b\n")];
@@ -147,6 +148,34 @@ fn the_other_devices_have_what_is_not_committed_until_it_is() {
 	devices.commit(LAPTOP);
 	devices.sync(LAPTOP, DESK);
 	assert_empty!(told(&devices, DESK));
+}
+
+/// Syncs two devices as over the network, where the first connects and files move over a
+/// connection of their own. Returns whether files were to follow.
+fn sync_apart(devices: &mut Devices, one: usize, other: usize, comes: Comes) -> bool {
+	let at = devices.tick();
+	let [a, b] = (devices.libraries.get_disjoint_mut([one, other])).expect("two devices");
+	sync_two_apart((a, b), at, comes)
+}
+
+/// As over the network, where files move over a connection of their own.
+#[test]
+fn drafts_come_whole_where_files_move_apart() {
+	let mut devices = Devices::new("drafts apart", 2, FILES);
+	save(&devices, LAPTOP, "a.md", "a, edited\n");
+	// The word of a save comes, and the connection that was to bring what it holds is lost.
+	assert!(sync_apart(&mut devices, LAPTOP, DESK, Comes::Changes));
+	let of = listed(&devices, DESK);
+	assert_eq!(of.len(), 1);
+	assert!(devices.libraries[DESK].open_save(&of[0]).is_err());
+	// The next sync brings it, whoever connects.
+	assert!(sync_apart(&mut devices, DESK, LAPTOP, Comes::Both));
+	assert_eq!(told(&devices, DESK), expected(&[("a.md", "a, edited\n")]));
+	save(&devices, LAPTOP, "b.md", "b, edited\n");
+	assert!(sync_apart(&mut devices, LAPTOP, DESK, Comes::Both));
+	let both = [("a.md", "a, edited\n"), ("b.md", "b, edited\n")];
+	assert_eq!(told(&devices, DESK), expected(&both));
+	assert!(!sync_apart(&mut devices, LAPTOP, DESK, Comes::Both));
 }
 
 /// As while the holder of the sync role looks at the places, which it does as it begins.

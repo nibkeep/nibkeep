@@ -139,6 +139,7 @@ fn hold(closed: &Closed, port: u16, other: Option<([u8; 32], u16)>, stop: &Atomi
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.into_iter()

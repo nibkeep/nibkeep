@@ -3,6 +3,7 @@
 //! for the program that holds it to let go, and syncs the replica for every program on it
 //! until stopped. And asking the holder, whichever program it is, to sync now.
 
+use std::fmt;
 use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
@@ -40,11 +41,31 @@ pub struct BackgroundOptions {
 	pub appear_wait: Duration,
 	/// How it paces its checks of the replica's copies.
 	pub check: Pace,
+	/// What it tells the program of each thing that the holder does, on the holder's thread,
+	/// as a service writes it to its log: nothing, unless given.
+	pub told: Option<Told>,
 	/// What reads the Git repositories in live places, if it has that ([`Holding::git`]).
 	pub git: Option<GitReader>,
 	/// What makes the thumbnails of the pictures that commits and live places recorded, if it
 	/// has that ([`Holding::thumbnailer`]).
 	pub thumbnailer: Option<Arc<dyn Thumbnailer>>,
+}
+
+/// What a program is told of each thing that the holder of the sync role does.
+#[derive(Clone)]
+pub struct Told(Arc<dyn Fn(&Held) + Send + Sync>);
+
+impl Told {
+	/// Tells `told` of each thing that the holder does.
+	pub fn new(told: impl Fn(&Held) + Send + Sync + 'static) -> Self {
+		Self(Arc::new(told))
+	}
+}
+
+impl fmt::Debug for Told {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		f.write_str("Told(..)")
+	}
 }
 
 impl BackgroundOptions {
@@ -59,6 +80,7 @@ impl BackgroundOptions {
 			quiet: Holding::QUIET,
 			appear_wait: Holding::APPEAR_WAIT,
 			check: Pace::DEFAULT,
+			told: None,
 			git: None,
 			thumbnailer: None,
 		}
@@ -188,6 +210,9 @@ fn run<R: CryptoRng + Send + 'static>(
 			hold(closed, role, &holding, rng, &mut |held| {
 				if matches!(held, Held::Started { .. }) {
 					locked(state).failed = None;
+				}
+				if let Some(told) = &options.told {
+					(told.0)(&held);
 				}
 			})
 		}))

@@ -50,9 +50,12 @@ unicode-normalization = { workspace = true }
 [target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
 directories = { workspace = true }
 
-# Opening the copies of folders' files without following a link or waiting on a pipe.
+# Opening the copies of folders' files without following a link or waiting on a pipe; how
+# many files the process may open, which bounds the syncs it answers at once; renames that
+# replace nothing, and the volume that holds a folder on Apple's systems.
 [target.'cfg(unix)'.dependencies]
 libc = { workspace = true }
+rustix = { workspace = true, features = ["process"] }
 
 # Hearing of changes in the folders of live places.
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
@@ -64,11 +67,11 @@ nibkeep-drives = { workspace = true }
 sysinfo = { workspace = true }
 winreg = { workspace = true }
 
-# Renames that replace nothing, and the volume that holds a folder on Apple's systems.
-[target.'cfg(any(target_os = "linux", target_vendor = "apple"))'.dependencies]
-rustix = { workspace = true }
-
 [dev-dependencies]
+# With its relay for tests.
+nibkeep-net = { workspace = true, features = ["testing"] }
+# A relay's mailboxes in a folder, on a clock that the tests set.
+nibkeep-relay = { workspace = true, features = ["testing"] }
 nibkeep-testkit = { workspace = true }
 nibkeep-thumbnails = { workspace = true }
 # Pictures with pixels, for the tests of thumbnails.
@@ -98,3 +101,8 @@ path = "tests/protection.rs"
 [[test]]
 name = "engines"
 path = "tests/engines.rs"
+
+# Lowers the process's limit of open files, which the other tests must not share.
+[[test]]
+name = "out_of_files"
+path = "tests/out_of_files.rs"

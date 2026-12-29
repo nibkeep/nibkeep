@@ -18,13 +18,14 @@
 use crate::common;
 
 use crate::common::{
-	invite_member, now, own_key, own_record, pair_device_as, pair_joining_as, sync_rounds,
-	user_library,
+	invite_member, now, own_key, own_record, pair_device_as, pair_joining_as, protection,
+	sync_rounds, unique_folder, user_library,
 };
 use nibkeep_base::{SpaceId, StatementId};
 use nibkeep_model::{Name, Operation, Statement, TypeName, Value};
 use nibkeep_node::{
-	Here, Joining, Library, MemberRole, NewDevice, NodeError, PairingCode, Taking, Unlocker,
+	Here, Joining, Library, MemberRole, NewDevice, NewLibrary, NodeError, PairingCode, Taking,
+	Unlocker,
 };
 use nibkeep_testkit::TestRng;
 
@@ -777,4 +778,25 @@ fn a_groups_space_that_a_phone_declined_hears_of_it_from_a_member_through_the_gr
 		found(&families.phone, family, "photos"),
 		Vec::<String>::new()
 	);
+}
+
+/// A phone asks and a computer does not, unless who makes the library says otherwise.
+#[test]
+fn a_new_library_asks_before_it_takes_a_space_if_it_was_made_to() {
+	let mut rng = TestRng::new("made to ask");
+	let on_a_phone = cfg!(any(target_os = "android", target_os = "ios"));
+	let new = || NewLibrary::new("Ada", "laptop", "nib");
+	for (new, asks) in [
+		(new(), on_a_phone),
+		(new().with_asks_first(true), true),
+		(new().with_asks_first(false), false),
+	] {
+		let directory = nibkeep_testkit::empty_directory(
+			env!("CARGO_TARGET_TMPDIR"),
+			&unique_folder("made to ask"),
+		);
+		let library =
+			Library::create(&directory, &new, &protection(), now(), &mut rng).expect("creates");
+		assert_eq!(library.takes_new_spaces().expect("reads"), !asks);
+	}
 }

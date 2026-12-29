@@ -43,6 +43,7 @@ windows-native-keyring-store = { workspace = true }
 zbus-secret-service-keyring-store = { workspace = true }
 
 [dev-dependencies]
+nibkeep-net = { workspace = true, features = ["testing"] }
 nibkeep-store = { workspace = true }
 nibkeep-testkit = { workspace = true }
 

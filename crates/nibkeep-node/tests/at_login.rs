@@ -152,6 +152,7 @@ fn network(port: u16, other: ([u8; 32], u16)) -> BackgroundOptions {
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 	);
 	options.known = vec![(

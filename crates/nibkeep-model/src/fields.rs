@@ -284,6 +284,41 @@ pub const POSITION: FieldName = FieldName::from_static("org.nibkeep.position");
 /// A replica's endpoint ID, which its other replicas connect to, as text.
 pub const ENDPOINT: FieldName = FieldName::from_static("org.nibkeep.endpoint");
 
+/// Where a replica's peers reach it over the Internet, as text: up to four entries of a host
+/// and a port, separated by spaces, on its own record, counting only where its own key states
+/// it ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
+/// It came after version 1 of the formats, so it is one of [`ADDED_LATER`].
+pub const ADDRESS: FieldName = FieldName::from_static("org.nibkeep.address");
+
+/// A mailbox through which a space's replicas sync, as text: the relay's endpoint ID, the host
+/// and port of its mailbox endpoint, the mailbox's ID, its owner's user ID and the largest
+/// file that it keeps, separated by spaces, on the space's own entity by convention. It
+/// counts only where a governing change that counts states it, which in a space with members
+/// is an admin's, as for every field that version 1 does not know
+/// ([identity specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/identity.md#12-mailboxes)).
+/// It came after version 1 of the formats, so it is one of [`ADDED_LATER`], and one of
+/// [`GOVERNING_ADDED_LATER`].
+pub const MAILBOX: FieldName = FieldName::from_static("org.nibkeep.mailbox");
+
+/// The fields of NibKeep's own that came after version 1 of the formats fixed those that
+/// [`is_known`] names. A governing change that states one keeps it, as one from a later
+/// version (`docs/spec/log.md`, section 1): [`ADDRESS`] stands in ordinary changes, where
+/// it has its effect, and [`MAILBOX`] in governing ones.
+pub const ADDED_LATER: [FieldName; 2] = [ADDRESS, MAILBOX];
+
+/// The fields of [`ADDED_LATER`] that this version states in governing changes, and whose
+/// statements count only there: by the rules for fields that version 1 does not know, so
+/// that in a space with members only an admin's count. A change that retracts or replaces
+/// one of their statements governs too.
+pub const GOVERNING_ADDED_LATER: [FieldName; 1] = [MAILBOX];
+
+/// Whether this version states a field in governing changes: one that governs a space, or
+/// one of [`GOVERNING_ADDED_LATER`].
+#[must_use]
+pub fn is_stated_governing(field: &FieldName) -> bool {
+	is_governing(field) || GOVERNING_ADDED_LATER.contains(field)
+}
+
 /// The list that a membership of an ordered list belongs to: a reference.
 pub const LIST: FieldName = FieldName::from_static("org.nibkeep.list");
 

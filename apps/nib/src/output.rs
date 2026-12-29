@@ -13,7 +13,7 @@ use nibkeep_node::{
 };
 use nibkeep_node::{
 	AskedFor, CheckStatus, CopyHeld, Damaged, DeviceMarks, DeviceRole, Disk, DiskReplica, FileCopy,
-	Part, ReplicaRecord, SecretsState, at_login,
+	Part, RecoveryMailbox, ReplicaRecord, SecretsState, at_login,
 };
 use nibkeep_time::Presence;
 use serde_json::json;
@@ -851,7 +851,7 @@ pub(crate) fn shown(text: &str) -> String {
 
 /// The code of an invitation to a space, and what to do with it.
 pub(crate) fn invitation_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	(space, role): (&str, nibkeep_node::MemberRole),
 	(minutes, suggest_admin): (u64, bool),
 	json: bool,
@@ -861,6 +861,7 @@ pub(crate) fn invitation_code(
 		print_json(
 			&json!({
 				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
 				"minutes": minutes,
 				"space": space,
 				"role": role.as_text(),
@@ -872,7 +873,8 @@ pub(crate) fn invitation_code(
 		let space = in_row(space);
 		lines!(
 			output,
-			"On their device, in their library, run:\n\n    nib space join {code}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On their device, in their library, run:\n\n    nib space join {code}{}\n\nThey join {space} as {}. The code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			with_article(role),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
@@ -880,6 +882,7 @@ pub(crate) fn invitation_code(
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 		if suggest_admin {
 			writeln!(
@@ -937,9 +940,11 @@ pub(crate) fn invitee_question(
 	lines.join("\n")
 }
 
-/// Says whom an invitation added, and how their first sync went.
+/// Says whom an invitation added, how their first sync went, and the syncs through the
+/// mailboxes that came after.
 pub(crate) fn invited(
 	invited: &nibkeep_node::Invited,
+	through: &[nibkeep_node::MailboxSyncedWith],
 	(space, role): (&str, nibkeep_node::MemberRole),
 	json: bool,
 	output: &mut dyn Write,
@@ -955,6 +960,7 @@ pub(crate) fn invited(
 					"role": role.as_text(),
 				},
 				"synced": { "spaces": spaces_json(&invited.synced.spaces) },
+				"mailboxes": through.iter().map(through_json).collect::<Vec<_>>(),
 			}),
 			output,
 		);
@@ -967,7 +973,7 @@ pub(crate) fn invited(
 		shown(&invited.device)
 	)?;
 	writeln!(output, "Synced with it: {}.", synced_text(&invited.synced))?;
-	Ok(())
+	through_lines(through, output)
 }
 
 /// Says which space this library joined, and how its first sync went.
@@ -5607,30 +5613,65 @@ fn presence_json(shown: &ShownValue) -> &'static str {
 
 /// Prints the code that pairs a new device, before waiting for it.
 pub(crate) fn pairing_code(
-	code: &nibkeep_node::PairingCode,
+	(code, link): (&nibkeep_node::PairingCode, Option<&nibkeep_node::Link>),
 	minutes: u64,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
 		print_json(
-			&json!({ "code": code.to_string(), "minutes": minutes }),
+			&json!({
+				"code": code.to_string(),
+				"link": link.map(ToString::to_string),
+				"minutes": minutes,
+			}),
 			output,
 		)?;
 	} else {
 		lines!(
 			output,
-			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}\n\nThe code works for {}; {} wrong tries end it. Both devices must be on the same network. Waiting…",
+			"On the new device, in the folder for the library, run:\n\n    nib init --join {code}{}\n\nThe code works for {}; {} wrong tries end it. {} Waiting…",
+			link_argument(link),
 			count(
 				usize::try_from(minutes).unwrap_or(usize::MAX),
 				"minute",
 				"minutes"
 			),
 			nibkeep_node::CODE_TRIES,
+			network_text(link),
 		)?;
 	}
 	output.flush()?;
 	Ok(())
+}
+
+/// The link given to the command that types a code, quoted for a shell, if one is shown.
+fn link_argument(link: Option<&nibkeep_node::Link>) -> String {
+	link.map_or_else(String::new, |link| format!(" --link \"{link}\""))
+}
+
+/// Where the device that types a code may be: with a link, anywhere.
+fn network_text(link: Option<&nibkeep_node::Link>) -> &'static str {
+	if link.is_some() {
+		"The link reaches this device from any network: give it as you like, and the code apart from it, such as by a call."
+	} else {
+		"Both devices must be on the same network."
+	}
+}
+
+/// Says that the device that types a code looks for the one that shows it: on the network,
+/// or at the link given.
+pub(crate) fn looking(
+	link: Option<&nibkeep_node::Link>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let text = if link.is_some() {
+		"Connecting to the device that shows the code, where the link says…"
+	} else {
+		"Looking for the device that shows the code…"
+	};
+	progress(text, json, output)
 }
 
 /// Tells, while a code waits on, of a try that failed before the code matched, such as a
@@ -5709,8 +5750,11 @@ pub(crate) fn recovered(
 ) -> Result<(), CliError> {
 	let (devices, kept) = recovered_devices(recovered);
 	let brought = recovered_from(&recovered.from, old_size);
-	let from_backup = matches!(recovered.from, nibkeep_node::RecoveredFrom::Backup { .. });
-	let source_name = if from_backup { "backup" } else { "library" };
+	let (source_name, from_library) = match recovered.from {
+		nibkeep_node::RecoveredFrom::Backup { .. } => ("backup", false),
+		nibkeep_node::RecoveredFrom::Library { .. } => ("library", true),
+		nibkeep_node::RecoveredFrom::Mailboxes { .. } => ("mailbox", false),
+	};
 	let came = if spaces.is_empty() {
 		String::new()
 	} else {
@@ -5743,7 +5787,7 @@ pub(crate) fn recovered(
 	let kept = kept_text(&kept, !devices.is_empty(), &recovered.from);
 	let secrets = match recovered.secrets {
 		nibkeep_node::RecoveredSecrets::NoneHeld => "",
-		nibkeep_node::RecoveredSecrets::NotInCode if from_backup => {
+		nibkeep_node::RecoveredSecrets::NotInCode if !from_library => {
 			" Your secrets did not come back, as your code was made without them: they went with your lost devices."
 		}
 		nibkeep_node::RecoveredSecrets::NotInCode => {
@@ -5875,7 +5919,8 @@ pub(crate) fn keep_question(device: &str) -> String {
 fn recovered_devices(recovered: &nibkeep_node::Recovered) -> (Vec<String>, Vec<String>) {
 	let source_replica = match &recovered.from {
 		nibkeep_node::RecoveredFrom::Library { replica, .. } => *replica,
-		nibkeep_node::RecoveredFrom::Backup { .. } => None,
+		nibkeep_node::RecoveredFrom::Backup { .. }
+		| nibkeep_node::RecoveredFrom::Mailboxes { .. } => None,
 	};
 	let devices_of = |replicas: &[Replica]| -> std::collections::BTreeSet<EntityId> {
 		replicas
@@ -5939,6 +5984,9 @@ fn kept_text(kept: &[String], revoked: bool, from: &nibkeep_node::RecoveredFrom)
 			name: Some(backup),
 			updated: true,
 		} => format!("run nib backup update \"{backup}\" there"),
+		nibkeep_node::RecoveredFrom::Mailboxes { .. } => {
+			"run nib sync there once this device synced with your mailbox".to_owned()
+		}
 		_ => "update there a backup that carries this device".to_owned(),
 	};
 	format!(
@@ -5951,6 +5999,15 @@ fn kept_text(kept: &[String], revoked: bool, from: &nibkeep_node::RecoveredFrom)
 /// old library's folder takes, if it was a library.
 fn recovered_from(from: &nibkeep_node::RecoveredFrom, old_size: u64) -> String {
 	match from {
+		nibkeep_node::RecoveredFrom::Mailboxes { at, mailboxes } if mailboxes.len() > 1 => {
+			format!(
+				"Brought your library back from your {} mailboxes at {at}.",
+				mailboxes.len()
+			)
+		}
+		nibkeep_node::RecoveredFrom::Mailboxes { at, .. } => {
+			format!("Brought your library back from your mailbox at {at}.")
+		}
 		nibkeep_node::RecoveredFrom::Backup {
 			name: Some(backup),
 			updated: true,
@@ -6410,9 +6467,25 @@ fn recovery_name(code: &nibkeep_crypto::RecoveryCode) -> String {
 	nibkeep_crypto::RecoveryCode::name_of(&code.signing_key().verifying_key())
 }
 
-/// A recovery code that the library names, in JSON.
-fn recovery_json(code: &nibkeep_node::RecoveryCodeInfo) -> serde_json::Value {
+/// A recovery code that the library names, in JSON, with the person's `mailboxes`.
+fn recovery_json(
+	code: &nibkeep_node::RecoveryCodeInfo,
+	mailboxes: &[RecoveryMailbox],
+) -> serde_json::Value {
+	let mailboxes: Vec<serde_json::Value> = mailboxes
+		.iter()
+		.filter(|_| !code.revoked)
+		.map(|mailbox| {
+			json!({
+				"mailbox": mailbox.mailbox.mailbox.to_string(),
+				"at": mailbox.mailbox.at.to_string(),
+				"link": mailbox.link.to_string(),
+				"carries": mailbox.codes.contains(&code.name),
+			})
+		})
+		.collect();
 	json!({
+		"mailboxes": mailboxes,
 		"record": code.record.to_string(),
 		"name": code.name,
 		"made": moment_json(code.made_at),
@@ -6473,9 +6546,13 @@ fn recovery_replacing_told(
 	Ok(())
 }
 
-/// What the person's backups have of a recovery code that stands, each line a sentence or
-/// an indented item: those that carry it, those still to update, or that there is none.
-fn recovery_backups_lines(code: &nibkeep_node::RecoveryCodeInfo) -> Vec<String> {
+/// What the person's backups and `mailboxes` have of a recovery code that stands, each line a
+/// sentence or an indented item: those that carry it, those still to update, or that there is
+/// none.
+fn recovery_backups_lines(
+	code: &nibkeep_node::RecoveryCodeInfo,
+	mailboxes: &[RecoveryMailbox],
+) -> Vec<String> {
 	if code.revoked {
 		return Vec::new();
 	}
@@ -6491,31 +6568,64 @@ fn recovery_backups_lines(code: &nibkeep_node::RecoveryCodeInfo) -> Vec<String> 
 	if !code.to_update.is_empty() {
 		lines.push(format!("still to update: {}", code.to_update.join(", ")));
 	}
+	// An older code goes off a mailbox as the newer one gets there.
+	for mailbox in mailboxes {
+		let at = &mailbox.mailbox.at;
+		if mailbox.codes.contains(&code.name) {
+			lines.push(format!(
+				"in your mailbox at {at}: nib recovery restore {}",
+				mailbox.link
+			));
+		} else if code.replaced_by.is_none() {
+			lines.push(format!("not in your mailbox at {at} yet: nib sync"));
+		}
+	}
 	if lines.is_empty() {
 		lines.push(
-			"no backup carries it, and a code brings the library back only with one; nib backup new makes one"
+			"no backup carries it, and a code brings the library back only with a backup or a mailbox; nib backup new makes a backup"
 				.to_owned(),
 		);
 	}
 	lines
 }
 
-/// Says what the person's backups lack of a code that now stands: those to update before
-/// they carry it, or that there is none.
+/// Says what the person's backups and `mailboxes` lack of a code that now stands: those to
+/// update, or sync with, before they carry it, with the codes in `replaced`, which they carry
+/// until then, or that there is none.
 fn recovery_backups_told(
 	code: &nibkeep_node::RecoveryCodeInfo,
+	(replaced, mailboxes): (&[nibkeep_node::RecoveryCodeInfo], &[RecoveryMailbox]),
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
+	for mailbox in mailboxes {
+		if mailbox.codes.contains(&code.name) {
+			continue;
+		}
+		let names: Vec<String> = replaced.iter().map(|old| old.name.clone()).collect();
+		let until = if names.is_empty() {
+			String::new()
+		} else {
+			format!(
+				" Until then, the mailbox opens with {} alone: keep that paper too.",
+				named_list(&names)
+			)
+		};
+		writeln!(
+			output,
+			"It brings the library back from your mailbox at {} once this device synced with it: nib sync.{until}",
+			mailbox.mailbox.at
+		)?;
+	}
 	if !code.to_update.is_empty() {
 		writeln!(
 			output,
 			"It brings the library back from a backup once nib backup update has updated it: {}.",
 			code.to_update.join(", ")
 		)?;
-	} else if code.carried_by.is_empty() {
+	} else if code.carried_by.is_empty() && mailboxes.is_empty() {
 		writeln!(
 			output,
-			"A code brings the library back only with a backup, and there is none: nib backup new makes one."
+			"A code brings the library back only with a backup or a mailbox, and there is none: nib backup new makes a backup."
 		)?;
 	}
 	Ok(())
@@ -6532,9 +6642,11 @@ fn recovery_line(code: &nibkeep_node::RecoveryCodeInfo, zone: &jiff::tz::TimeZon
 }
 
 /// Shows a new recovery code, for the person to write down: its name, and its groups, five
-/// to a line. With `--json`, it is shown once the command ends.
+/// to a line, with the links of the person's `mailboxes`, which it opens too. With `--json`,
+/// it is shown once the command ends.
 pub(crate) fn recovery_shown(
 	code: &nibkeep_crypto::RecoveryCode,
+	mailboxes: &[RecoveryMailbox],
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -6553,30 +6665,70 @@ pub(crate) fn recovery_shown(
 		output,
 		"Write it down or print it, with its name, and keep it as safely as a passport:"
 	)?;
+	if mailboxes.is_empty() {
+		writeln!(
+			output,
+			"whoever has it and a backup of this library reads everything in it."
+		)?;
+		writeln!(
+			output,
+			"The code holds keys and no data: it brings the library back from a backup, or"
+		)?;
+		writeln!(
+			output,
+			"from a library on this computer that no longer unlocks."
+		)?;
+		return Ok(());
+	}
 	writeln!(
 		output,
-		"whoever has it and a backup of this library reads everything in it."
+		"whoever has it reads everything in this library, from a backup, or from your mailbox,"
 	)?;
 	writeln!(
 		output,
-		"The code holds keys and no data: it brings the library back from a backup, or"
+		"which takes no more than the code and the address of its relay."
 	)?;
 	writeln!(
 		output,
-		"from a library on this computer that no longer unlocks."
+		"The code holds keys and no data: it brings the library back from a backup, from your"
 	)?;
+	writeln!(
+		output,
+		"mailbox, or from a library on this computer that no longer unlocks."
+	)?;
+	let mut links: Vec<String> = mailboxes
+		.iter()
+		.map(|mailbox| mailbox.link.to_string())
+		.collect();
+	links.sort_unstable();
+	links.dedup();
+	writeln!(output)?;
+	writeln!(
+		output,
+		"Write this down with it too. It is no secret, and says where your mailbox is:"
+	)?;
+	writeln!(output)?;
+	for link in links {
+		writeln!(output, "  {link}")?;
+	}
+	writeln!(output)?;
 	Ok(())
 }
+
+/// What a command that names a recovery code tells besides: the codes that it replaced and
+/// revoked, all the person's codes, and their mailboxes.
+type OtherCodes<'a> = (
+	&'a [nibkeep_node::RecoveryCodeInfo],
+	&'a [nibkeep_node::RecoveryCodeInfo],
+	&'a [RecoveryMailbox],
+);
 
 /// Says whether a new recovery code stands, as the person typed it back, or waits for
 /// `nib recovery confirm`.
 pub(crate) fn recovery_made(
 	code: &nibkeep_crypto::RecoveryCode,
 	(stands, here): (Option<&nibkeep_node::RecoveryCodeInfo>, CodeSecrets),
-	(replaced, codes): (
-		&[nibkeep_node::RecoveryCodeInfo],
-		&[nibkeep_node::RecoveryCodeInfo],
-	),
+	(replaced, codes, mailboxes): OtherCodes<'_>,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -6588,6 +6740,7 @@ pub(crate) fn recovery_made(
 				"code": code.to_text().as_str(),
 				"stands": stands.is_some(),
 				"replaced": replaced.iter().map(|old| old.name.as_str()).collect::<Vec<_>>(),
+				"links": mailboxes.iter().map(|mailbox| mailbox.link.to_string()).collect::<Vec<_>>(),
 			}),
 			output,
 		);
@@ -6598,7 +6751,7 @@ pub(crate) fn recovery_made(
 			"The recovery code {name} now stands{}.",
 			secrets_text(named, here)
 		)?;
-		recovery_backups_told(named, output)?;
+		recovery_backups_told(named, (replaced, mailboxes), output)?;
 		recovery_replacing_told(named, (replaced, codes), output)?;
 	} else {
 		writeln!(
@@ -6613,15 +6766,12 @@ pub(crate) fn recovery_made(
 pub(crate) fn recovery_confirmed(
 	code: &nibkeep_node::RecoveryCodeInfo,
 	(already, here): (bool, CodeSecrets),
-	(replaced, codes): (
-		&[nibkeep_node::RecoveryCodeInfo],
-		&[nibkeep_node::RecoveryCodeInfo],
-	),
+	(replaced, codes, mailboxes): OtherCodes<'_>,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		let mut value = recovery_json(code);
+		let mut value = recovery_json(code, mailboxes);
 		value["already"] = json!(already);
 		value["replaced"] = json!(
 			replaced
@@ -6644,7 +6794,7 @@ pub(crate) fn recovery_confirmed(
 			"The recovery code {} now stands{secrets}.",
 			code.name
 		)?;
-		recovery_backups_told(code, output)?;
+		recovery_backups_told(code, (replaced, mailboxes), output)?;
 	}
 	recovery_replacing_told(code, (replaced, codes), output)?;
 	Ok(())
@@ -6695,16 +6845,21 @@ fn secrets_text(code: &nibkeep_node::RecoveryCodeInfo, why: CodeSecrets) -> &'st
 	}
 }
 
-/// Lists the person's recovery codes.
+/// Lists the person's recovery codes, with the backups and mailboxes that carry each.
 pub(crate) fn recovery_list(
-	codes: &[nibkeep_node::RecoveryCodeInfo],
+	(codes, mailboxes): (&[nibkeep_node::RecoveryCodeInfo], &[RecoveryMailbox]),
 	zone: &jiff::tz::TimeZone,
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
 		return print_json(
-			&serde_json::Value::Array(codes.iter().map(recovery_json).collect()),
+			&serde_json::Value::Array(
+				codes
+					.iter()
+					.map(|code| recovery_json(code, mailboxes))
+					.collect(),
+			),
 			output,
 		);
 	}
@@ -6718,7 +6873,7 @@ pub(crate) fn recovery_list(
 			(false, false) => "",
 		};
 		writeln!(output, "{}{state}", recovery_line(code, zone))?;
-		for line in recovery_backups_lines(code) {
+		for line in recovery_backups_lines(code, mailboxes) {
 			writeln!(output, "  {line}")?;
 		}
 	}
@@ -6801,7 +6956,7 @@ pub(crate) fn recovery_revoked(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	if json {
-		return print_json(&recovery_json(code), output);
+		return print_json(&recovery_json(code, &[]), output);
 	}
 	writeln!(
 		output,
@@ -6909,6 +7064,9 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 		"name": replica.name,
 		"device": replica.device.map(|device| device.to_string()),
 		"device_name": replica.device_name,
+		"addresses": addresses_json(&replica.addresses),
+		"relay": relay_json(&replica.addresses),
+		"endpoint": replica.endpoint.as_ref().map(nibkeep_node::endpoint_text),
 		"this": replica.this,
 		"revoked": replica.revoked,
 		"may_revoke_back": replica.may_revoke_back,
@@ -6926,9 +7084,11 @@ fn replica_json(replica: &Replica) -> serde_json::Value {
 	})
 }
 
-/// Prints the replica that pairing added, and its first sync.
+/// Prints the replica that pairing added, its first sync, and the syncs through the
+/// mailboxes that came after.
 pub(crate) fn paired(
 	paired: &nibkeep_node::Paired,
+	through: &[nibkeep_node::MailboxSyncedWith],
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
@@ -6947,6 +7107,7 @@ pub(crate) fn paired(
 					},
 				},
 				"synced": { "spaces": spaces_json(&paired.synced.spaces) },
+				"mailboxes": through.iter().map(through_json).collect::<Vec<_>>(),
 			}),
 			output,
 		);
@@ -6961,6 +7122,7 @@ pub(crate) fn paired(
 		writeln!(output, "Paired {} on {}.", paired.app, paired.device)?;
 	}
 	writeln!(output, "Synced with it: {}.", synced_text(&paired.synced))?;
+	through_lines(through, output)?;
 	match paired.asked_for {
 		AskedFor::Nothing => {}
 		AskedFor::Secrets => writeln!(
@@ -7137,6 +7299,12 @@ pub(crate) fn replicas(
 		if replica.marks.away {
 			notes.push("away from home".to_owned());
 		}
+		if !replica.addresses.is_empty() {
+			notes.push(format!(
+				"reached {}",
+				reached_text(&replica.addresses, true)
+			));
+		}
 		if replica.may_revoke_back {
 			notes.push("revoked, could revoke back: see nib device revoke".to_owned());
 		} else if replica.revoked {
@@ -7181,6 +7349,25 @@ pub(crate) fn replicas(
 			replica_text(replica),
 		)?;
 	}
+	this_device_text(own, holder, at_login, output)
+}
+
+/// What `nib device list` says of this device after the list: its endpoint ID, which a
+/// relay that forwards only for the devices it lists names it by, the program that syncs it,
+/// and whether syncing from login is on.
+fn this_device_text(
+	own: Option<&Replica>,
+	holder: Option<&nibkeep_node::HolderRecord>,
+	at_login: Option<&at_login::AtLoginStatus>,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if let Some(endpoint) = own.and_then(|own| own.endpoint.as_ref()) {
+		writeln!(
+			output,
+			"This device's endpoint ID, which a relay's list names: {}.",
+			nibkeep_node::endpoint_text(endpoint)
+		)?;
+	}
 	if let Some(holder) = holder {
 		writeln!(output, "{} syncs this device.", holder.program)?;
 	}
@@ -7188,6 +7375,78 @@ pub(crate) fn replicas(
 		writeln!(output, "{}", at_login_text(state))?;
 	}
 	Ok(())
+}
+
+/// Prints where this device is reached over the Internet, as it states it: its addresses
+/// and its relay.
+pub(crate) fn addresses(
+	addresses: &nibkeep_node::Addresses,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"addresses": addresses_json(addresses),
+				"relay": relay_json(addresses),
+			}),
+			output,
+		);
+	}
+	if addresses.is_empty() {
+		writeln!(
+			output,
+			"This device states no address: other devices reach it on their network alone."
+		)?;
+	} else {
+		writeln!(
+			output,
+			"Devices that do not find this device on their network reach it {}.",
+			reached_text(addresses, false)
+		)?;
+	}
+	Ok(())
+}
+
+/// Where a device is reached, for people: at its addresses, separated by commas, and
+/// through its relay. The list of devices says it shorter, within its parentheses.
+fn reached_text(addresses: &nibkeep_node::Addresses, in_list: bool) -> String {
+	let at = addresses
+		.direct
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join(", ");
+	let Some(relay) = &addresses.relay else {
+		return format!("at {at}");
+	};
+	let through = if in_list {
+		format!("through {relay}")
+	} else {
+		format!("through the relay {relay}")
+	};
+	match (at.is_empty(), in_list) {
+		(true, _) => through,
+		(false, true) => format!("at {at} and {through}"),
+		(false, false) => format!("at {at}, and {through}"),
+	}
+}
+
+/// Addresses in JSON: an array of their entries, `host:port`.
+fn addresses_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
+	addresses
+		.direct
+		.iter()
+		.map(|address| serde_json::Value::String(address.to_string()))
+		.collect()
+}
+
+/// A relay in JSON: its entry, `https://host` or `https://host:port`, or null.
+fn relay_json(addresses: &nibkeep_node::Addresses) -> serde_json::Value {
+	addresses
+		.relay
+		.as_ref()
+		.map_or(serde_json::Value::Null, |relay| relay.to_string().into())
 }
 
 /// What the list of devices says of one that holds the secrets apart from this one, `own`:
@@ -7252,10 +7511,19 @@ fn record_json(record: &ReplicaRecord) -> serde_json::Value {
 
 /// Prints what the program that holds the sync role did, as asked to sync: of each other
 /// replica, how its sync went, as `synced` recorded it since the ask, or that it was not
-/// found. Returns how many failed: those found that could not be synced with.
+/// found; and of each mailbox in `used`, how its sync went, as `through` recorded it since,
+/// with what the mailbox told the person. In JSON, one array, as [`synced_with_all`] prints.
+/// Returns how many failed: the replicas found that could not be synced with, and the
+/// mailboxes.
 pub(crate) fn asked(
-	peers: &[Replica],
-	synced: &std::collections::BTreeMap<EntityId, ReplicaRecord>,
+	(peers, synced): (
+		&[Replica],
+		&std::collections::BTreeMap<EntityId, ReplicaRecord>,
+	),
+	(used, through): (
+		&[nibkeep_node::UsedMailbox],
+		&std::collections::BTreeMap<nibkeep_base::MailboxId, nibkeep_node::MailboxSyncRecord>,
+	),
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<usize, CliError> {
@@ -7264,9 +7532,14 @@ pub(crate) fn asked(
 	let failed = peers
 		.iter()
 		.filter(|replica| fresh(replica).is_some_and(|record| record.error.is_some()))
-		.count();
+		.count()
+		+ used
+			.iter()
+			.filter_map(|used| through.get(&used.mailbox))
+			.filter(|record| record.error.is_some())
+			.count();
 	if json {
-		let value: Vec<serde_json::Value> = peers
+		let mut value: Vec<serde_json::Value> = peers
 			.iter()
 			.map(|replica| {
 				json!({
@@ -7279,6 +7552,10 @@ pub(crate) fn asked(
 				})
 			})
 			.collect();
+		value.extend(
+			used.iter()
+				.map(|used| asked_mailbox_json(used, through.get(&used.mailbox))),
+		);
 		print_json(&serde_json::Value::Array(value), output)?;
 		return Ok(failed);
 	}
@@ -7297,7 +7574,55 @@ pub(crate) fn asked(
 			)?,
 		}
 	}
+	for used in used {
+		let name = capitalized(&mailbox_text(used));
+		let Some(record) = through.get(&used.mailbox) else {
+			writeln!(output, "{name}: not synced with")?;
+			continue;
+		};
+		match &record.error {
+			Some(error) => writeln!(output, "{name}: failed: {error}")?,
+			None => writeln!(
+				output,
+				"{name}: synced, {} received, {} sent",
+				changes_text(record.received),
+				changes_text(record.sent)
+			)?,
+		}
+		for line in notices_text(&record.notices, used.own) {
+			writeln!(output, "{line}")?;
+		}
+	}
 	Ok(failed)
+}
+
+/// How the holder's sync with a mailbox went, as it recorded it, if it synced with it.
+fn asked_mailbox_json(
+	used: &nibkeep_node::UsedMailbox,
+	record: Option<&nibkeep_node::MailboxSyncRecord>,
+) -> serde_json::Value {
+	let mut value = json!({
+		"mailbox": mailbox_json(used),
+		"error": match record {
+			None => Some("not synced with".to_owned()),
+			Some(record) => record.error.clone(),
+		},
+		"sync": record.map(mailbox_record_json),
+	});
+	if let Some(record) = record {
+		notices_json(&record.notices, &mut value);
+	}
+	value
+}
+
+/// What this device recorded of its last sync with a mailbox, or try.
+fn mailbox_record_json(record: &nibkeep_node::MailboxSyncRecord) -> serde_json::Value {
+	json!({
+		"synced": moment_json(record.synced),
+		"received": record.received,
+		"sent": record.sent,
+		"error": record.error,
+	})
 }
 
 /// Prints what the program that holds the sync role does, as `nib sync --serve` does it.
@@ -7308,31 +7633,21 @@ pub(crate) fn held(
 ) -> Result<(), CliError> {
 	match held {
 		nibkeep_node::Held::Started { port, refused } => {
-			let outside = refused.as_ref().filter(|(asked, _)| {
-				!port.is_some_and(|port| {
-					(*asked..asked.saturating_add(nibkeep_node::PORTS)).contains(&port)
-				})
-			});
-			if let Some((asked, why)) = outside {
-				let port =
-					port.map_or_else(|| "another port".to_owned(), |port| format!("port {port}"));
-				progress(
-					&format!(
-						"UDP ports from {asked} could not be used ({why}); this one takes connections on {port}, which a firewall may block."
-					),
-					json,
-					output,
-				)?;
-			}
-			Ok(())
+			ports_refused(*port, refused.as_ref(), json, output)
 		}
 		nibkeep_node::Held::Lent => progress(
 			"Another program adds a device; syncing goes on once it is done.",
 			json,
 			output,
 		),
+		nibkeep_node::Held::Relay { relay, reached } => {
+			progress(&relay_text(relay, reached.as_ref()), json, output)
+		}
 		nibkeep_node::Held::Answered(answered) => self::answered(answered, json, output),
 		nibkeep_node::Held::Synced(with) => synced_with(std::slice::from_ref(with), json, output),
+		nibkeep_node::Held::Mailbox(with) => {
+			synced_through(std::slice::from_ref(with), json, output)
+		}
 		nibkeep_node::Held::Checked(run) if run.damaged > 0 => progress(
 			&format!(
 				"A check found {} damaged; a sealed copy comes again from another device, and an original stays as it is.",
@@ -7399,7 +7714,52 @@ pub(crate) fn held(
 			};
 			backup_update_text(&update.backup, &update.folder, updated, json, output)
 		}
+		nibkeep_node::Held::Failed(error) => progress(
+			&format!("Syncing failed for a moment, and goes on once it can: {error}."),
+			json,
+			output,
+		),
 	}
+}
+
+/// Whether the program that holds the sync role reached its relay, and what that means for the
+/// devices that do not find this one.
+fn relay_text(relay: &str, reached: Result<&(), &nibkeep_node::RelayAway>) -> String {
+	match reached {
+		Ok(()) => format!(
+			"Reached the relay {relay}: devices that do not find this one reach it through there."
+		),
+		Err(nibkeep_node::RelayAway::Refused(reason)) => format!(
+			"The relay {relay} does not forward for this device ({reason}): devices that do not find this one cannot reach it there until the relay's operator lets it."
+		),
+		Err(nibkeep_node::RelayAway::NotReached(why)) => format!(
+			"The relay {relay} cannot be reached ({why}): devices that do not find this one reach it there once it can be."
+		),
+	}
+}
+
+/// Prints that a program that holds the sync role takes connections on `port`, if that is none
+/// of those from the first that it was to take, `refused`, with why it could not.
+fn ports_refused(
+	port: Option<u16>,
+	refused: Option<&(u16, String)>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let Some((asked, why)) = refused.filter(|(asked, _)| {
+		!port
+			.is_some_and(|port| (*asked..asked.saturating_add(nibkeep_node::PORTS)).contains(&port))
+	}) else {
+		return Ok(());
+	};
+	let port = port.map_or_else(|| "another port".to_owned(), |port| format!("port {port}"));
+	progress(
+		&format!(
+			"UDP ports from {asked} could not be used ({why}); this one takes connections on {port}, which a firewall may block."
+		),
+		json,
+		output,
+	)
 }
 
 /// What a pass of a live folder did, if it did something to a file.
@@ -8306,6 +8666,874 @@ pub(crate) fn migrations(
 		writeln!(
 			output,
 			"nib migrate --yes moves them now; any write or sync here does too."
+		)?;
+	}
+	Ok(())
+}
+
+/// A mailbox that `nib mailbox list` shows: the mailbox as the spaces here name it, with
+/// their names, what this device recorded of its last sync with it, and how it stands, as it
+/// answered, or why it did not.
+pub(crate) struct ListedMailbox {
+	pub(crate) mailbox: nibkeep_node::UsedMailbox,
+	pub(crate) spaces: Vec<(nibkeep_node::MailboxUse, String)>,
+	pub(crate) record: Option<nibkeep_node::MailboxSyncRecord>,
+	/// What its state tells the person; nothing if it did not answer.
+	pub(crate) notices: nibkeep_node::MailboxNotices,
+	pub(crate) state: Result<
+		(
+			nibkeep_node::mailbox::Welcome,
+			nibkeep_node::mailbox::MailboxState,
+		),
+		nibkeep_node::NodeError,
+	>,
+}
+
+/// A mailbox for people: `your mailbox 3f2…` or `Ada's mailbox 3f2…`, with its host.
+fn mailbox_text(used: &nibkeep_node::UsedMailbox) -> String {
+	let whose = if used.own {
+		"your".to_owned()
+	} else {
+		format!(
+			"{}'s",
+			shown(used.owner_name.as_deref().unwrap_or("another person"))
+		)
+	};
+	format!("{whose} mailbox {} at {}", used.mailbox, used.at)
+}
+
+fn mailbox_json(used: &nibkeep_node::UsedMailbox) -> serde_json::Value {
+	json!({
+		"mailbox": used.mailbox.to_string(),
+		"relay": nibkeep_node::endpoint_text(&used.relay),
+		"at": used.at.to_string(),
+		"owner": used.owner.to_string(),
+		"owner_name": used.owner_name,
+		"own": used.own,
+		"logs": used.logs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+	})
+}
+
+/// What a sync with a mailbox sent and received, for people.
+fn through_text(synced: &nibkeep_node::mailbox::MailboxSynced) -> String {
+	let mut sent = nibkeep_node::Counts::default();
+	let mut received = nibkeep_node::Counts::default();
+	for log in &synced.logs {
+		add(&mut sent, &log.sent);
+		add(&mut received, &log.received);
+	}
+	format!(
+		"sent {}, received {}",
+		counts_text(&sent),
+		counts_text(&received)
+	)
+}
+
+fn through_json(with: &nibkeep_node::MailboxSyncedWith) -> serde_json::Value {
+	let upkeep = &with.upkeep;
+	let mut value = json!({
+		"mailbox": mailbox_json(&with.mailbox),
+		"refused": with.refused,
+		"owner_device": upkeep.owner,
+		"set_owners": upkeep.owners,
+		"set_logs": upkeep.logs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		"ordered": upkeep.ordered.iter().map(|(number, order)| json!({
+			"number": number,
+			"order": order_json(order),
+		})).collect::<Vec<_>>(),
+		"cancelled": upkeep.cancelled,
+		"objected": upkeep.objected,
+		"set_recovery": upkeep.recovery,
+	});
+	if let Some(error) = &upkeep.failed {
+		value["upkeep_error"] = json!(error);
+	}
+	match &with.synced {
+		Ok(done) => {
+			value["spaces"] = spaces_json(&done.logs);
+			value["deleted"] = paths_json(&with.deleted);
+		}
+		Err(error) => value["error"] = json!(error.to_string()),
+	}
+	notices_json(&with.notices, &mut value);
+	value
+}
+
+/// Adds what the person is to know of a mailbox to its JSON `value`.
+fn notices_json(notices: &nibkeep_node::MailboxNotices, value: &mut serde_json::Value) {
+	if let Some(ended) = &notices.ended {
+		value["plan_ended"] = moment_json(ended.ended);
+		value["destroys"] = moment_json(ended.destroys);
+	}
+	if let Some(alone) = &notices.forwards_alone {
+		value["forwards_alone"] = json!(true);
+		value["empties"] = json!(alone.empties.map(moment_json));
+	}
+	if let Some(off) = &notices.taken_off {
+		value["taken_off"] = json!({
+			"by": off.by.to_text(),
+			"device": off.device,
+			"until": moment_json(off.until),
+			"returned": off.returned,
+		});
+	}
+	if !notices.codes_used.is_empty() {
+		value["codes_used"] = notices
+			.codes_used
+			.iter()
+			.map(|used| {
+				json!({
+					"code": used.code,
+					"key": used.key.to_text(),
+					"at": moment_json(used.at),
+				})
+			})
+			.collect();
+	}
+}
+
+/// Prints the syncs with the mailboxes.
+pub(crate) fn synced_through(
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let value = synced.iter().map(through_json).collect();
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	through_lines(synced, output)
+}
+
+fn through_lines(
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	for with in synced {
+		let mailbox = mailbox_text(&with.mailbox);
+		match &with.synced {
+			// The sync had nothing to take: the mailbox learned whom its relay forwards for.
+			Ok(_) if with.notices.forwards_alone == Some(KEEPS_NOTHING) => writeln!(
+				output,
+				"{} keeps nothing: its relay only forwards.",
+				capitalized(&mailbox)
+			)?,
+			Ok(done) => writeln!(output, "Synced through {mailbox}: {}.", through_text(done))?,
+			Err(error) => writeln!(output, "{}: {error}.", capitalized(&mailbox))?,
+		}
+		let upkeep = &with.upkeep;
+		for (number, order) in &upkeep.ordered {
+			writeln!(
+				output,
+				"Ordered it to {} (order {number}).",
+				order_text(order)
+			)?;
+		}
+		if !upkeep.cancelled.is_empty() {
+			writeln!(
+				output,
+				"Cancelled its {} {}, which this device disagrees with.",
+				if upkeep.cancelled.len() == 1 {
+					"order"
+				} else {
+					"orders"
+				},
+				numbers_text(&upkeep.cancelled)
+			)?;
+		}
+		if !upkeep.objected.is_empty() {
+			writeln!(
+				output,
+				"Objected to its {} {}, which this device disagrees with: they wait for the mailbox's owner.",
+				if upkeep.objected.len() == 1 {
+					"order"
+				} else {
+					"orders"
+				},
+				numbers_text(&upkeep.objected)
+			)?;
+		}
+		if let Some(error) = &upkeep.failed {
+			writeln!(
+				output,
+				"It did not take all that this device set on it, which the next sync tries again: {error}."
+			)?;
+		}
+		for line in notices_text(&with.notices, with.mailbox.own) {
+			writeln!(output, "{line}")?;
+		}
+		refused_text(with.refused, output)?;
+		deleted_text(&with.deleted, output)?;
+	}
+	Ok(())
+}
+
+/// A mailbox whose plan keeps nothing, and that holds nothing of a plan before.
+const KEEPS_NOTHING: nibkeep_node::ForwardsAlone = nibkeep_node::ForwardsAlone { empties: None };
+
+/// What the person is to know of a mailbox, a line each; `own` says whether it is theirs.
+fn notices_text(notices: &nibkeep_node::MailboxNotices, own: bool) -> Vec<String> {
+	let utc = jiff::tz::TimeZone::UTC;
+	let mut lines = Vec::new();
+	if let Some(ended) = &notices.ended {
+		lines.push(ended_text(ended, own));
+	} else if let Some(nibkeep_node::ForwardsAlone {
+		empties: Some(empties),
+	}) = &notices.forwards_alone
+	{
+		lines.push(format!(
+			"Its plan keeps nothing any more: it takes nothing, and its relay destroys what it holds {} UTC.",
+			moment_text(*empties, &utc)
+		));
+	}
+	if let Some(off) = &notices.taken_off {
+		let device = match &off.device {
+			Some(name) => format!("Your device {}", shown(name)),
+			None => "A device that this library does not list".to_owned(),
+		};
+		lines.push(if off.returned {
+			format!(
+				"{device} took this device off your mailbox, and this device took its place back, as it was there first. If that was not you, revoke the other device: nib device revoke."
+			)
+		} else {
+			format!(
+				"{device} took this device off your mailbox: it takes nothing from this device, and gives it what it holds until {} UTC. If this device is still yours, sync it directly with another one, wait until one of your older devices syncs with the mailbox and adds it again, or take its place back with your recovery code, nib mailbox join; and if that was not you, revoke the other device: nib device revoke.",
+				moment_text(off.until, &utc)
+			)
+		});
+	}
+	for used in &notices.codes_used {
+		lines.push(format!(
+			"Your recovery code {} was used with it {} UTC by a device that is none of yours, which can then read what you sync. If that was not you, revoke the code: nib recovery revoke {0}.",
+			used.code,
+			moment_text(used.at, &utc)
+		));
+	}
+	lines
+}
+
+/// A mailbox's plan that ended, for people: dates in UTC, as the relay counts them. Only its
+/// owner renews it, with `nib mailbox renew` if it is `own`.
+fn ended_text(ended: &nibkeep_node::PlanEnded, own: bool) -> String {
+	let utc = jiff::tz::TimeZone::UTC;
+	format!(
+		"Its plan ended {} UTC: it takes nothing more, and its relay destroys it {} UTC unless {}.",
+		moment_text(ended.ended, &utc),
+		moment_text(ended.destroys, &utc),
+		if own {
+			"the plan is renewed with nib mailbox renew"
+		} else {
+			"its owner renews the plan"
+		}
+	)
+}
+
+fn plan_json(state: &nibkeep_node::mailbox::MailboxState) -> serde_json::Value {
+	json!({
+		"storage": state.storage,
+		"forwards": state.forwards,
+		"ends": state.ends.map(moment_json),
+		"destroys": state.destroys.map(moment_json),
+		"empties": state.empties.map(moment_json),
+	})
+}
+
+/// Prints a mailbox's plan renewed, as its state reads after.
+pub(crate) fn mailbox_renewed(
+	mailbox: nibkeep_base::MailboxId,
+	state: &nibkeep_node::mailbox::MailboxState,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({"mailbox": mailbox.to_string(), "plan": plan_json(state)}),
+			output,
+		);
+	}
+	let utc = jiff::tz::TimeZone::UTC;
+	writeln!(
+		output,
+		"The plan of your mailbox {mailbox} has {}, {}, and {}.",
+		state.storage.map_or_else(
+			|| "no storage".to_owned(),
+			|storage| format!("{} of storage", size_text(storage))
+		),
+		if state.forwards {
+			"forwarding"
+		} else {
+			"no forwarding"
+		},
+		state.ends.map_or_else(
+			|| "no end".to_owned(),
+			|ends| format!("ends {} UTC", moment_text(ends, &utc))
+		)
+	)?;
+	if let Some(ended) = nibkeep_node::PlanEnded::of(state) {
+		writeln!(output, "{}", ended_text(&ended, true))?;
+	}
+	Ok(())
+}
+
+/// Prints a mailbox's records moved to another relay.
+pub(crate) fn mailbox_moved(
+	(used, to): (
+		&nibkeep_node::UsedMailbox,
+		&([u8; 32], nibkeep_node::Address),
+	),
+	moved: &nibkeep_node::MailboxMoved,
+	names: &[(nibkeep_base::SpaceId, String)],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"mailbox": used.mailbox.to_string(),
+				"relay": nibkeep_node::endpoint_text(&to.0),
+				"at": to.1.to_string(),
+				"moved": moved.moved.iter().map(ToString::to_string).collect::<Vec<_>>(),
+				"left": moved.left.iter().map(ToString::to_string).collect::<Vec<_>>(),
+				"old": through_json(&moved.old),
+			}),
+			output,
+		);
+	}
+	let listed = |spaces: &[nibkeep_base::SpaceId]| {
+		spaces
+			.iter()
+			.map(|space| {
+				names
+					.iter()
+					.find(|(named, _)| named == space)
+					.map_or_else(|| space.to_string(), |(_, name)| shown(name))
+			})
+			.collect::<Vec<_>>()
+			.join(", ")
+	};
+	writeln!(
+		output,
+		"Your mailbox {} answers at {}: its records name it there now in {}.",
+		used.mailbox,
+		to.1,
+		listed(&moved.moved)
+	)?;
+	if !moved.left.is_empty() {
+		writeln!(
+			output,
+			"Another admin wrote its record in {}, which names the old relay until an admin there moves it with nib mailbox move.",
+			listed(&moved.left)
+		)?;
+	}
+	match &moved.old.synced {
+		Ok(_) => writeln!(
+			output,
+			"Left the new records at the old relay too, for your devices that sync only through the mailbox."
+		)?,
+		Err(error) => writeln!(
+			output,
+			"The old relay was not synced with ({error}): your other devices learn of the move at their next sync with this one."
+		)?,
+	}
+	Ok(())
+}
+
+/// Prints the syncs with the user's other devices, then with the mailboxes: in JSON, one
+/// array, whose mailboxes' entries have `mailbox` where the devices' have `replica`.
+pub(crate) fn synced_with_all(
+	(synced, through): (
+		&[nibkeep_node::SyncedWith],
+		&[nibkeep_node::MailboxSyncedWith],
+	),
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let mut buffer = Vec::new();
+		synced_with(synced, true, &mut buffer)?;
+		let mut value: Vec<serde_json::Value> =
+			serde_json::from_slice(&buffer).map_err(std::io::Error::from)?;
+		value.extend(through.iter().map(through_json));
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	synced_with(synced, false, output)?;
+	through_lines(through, output)
+}
+
+/// How the person's mailboxes took a device that just brought the library back, or why it
+/// could not ask them.
+pub(crate) type Joined = Result<Vec<nibkeep_node::MailboxSyncedWith>, CliError>;
+
+/// Prints the status of a library just made, with how the person's mailboxes took a device
+/// that brought it back: in JSON, as `mailboxes`, or `mailboxes_error`, which
+/// [`joined_after_recovery`] tells people.
+pub(crate) fn made(
+	status: (
+		&Status,
+		&[Checkout],
+		&std::collections::BTreeMap<nibkeep_base::SpaceId, nibkeep_node::ThumbnailCounts>,
+	),
+	checks: Checks<'_>,
+	joined: Option<&Joined>,
+	folder: &std::path::Path,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let Some(joined) = joined.filter(|_| json) else {
+		return self::status(status, (checks, &[], &[]), folder, json, output);
+	};
+	let mut buffer = Vec::new();
+	self::status(status, (checks, &[], &[]), folder, true, &mut buffer)?;
+	let mut value: serde_json::Value =
+		serde_json::from_slice(&buffer).map_err(std::io::Error::from)?;
+	match joined {
+		Ok(joined) => value["mailboxes"] = joined.iter().map(through_json).collect(),
+		Err(error) => value["mailboxes_error"] = json!(error.to_string()),
+	}
+	print_json(&value, output)
+}
+
+/// What becomes of the mailboxes that a device could not join with the recovery code: how to
+/// try again.
+const JOIN_AGAIN: &str = "Your library is whole here, but that mailbox does not know this device yet: run nib mailbox join, with your recovery code, once it is reached.";
+
+/// The same of a mailbox that does not take the code, which one that keeps nothing never does.
+const CODE_NOT_TAKEN: &str = "Your library is whole here, but that mailbox does not know this device yet. One that keeps files for you takes your code once another device of yours has synced with it: then run nib mailbox join, with your recovery code. One that keeps nothing, as its relay only forwards, never takes a code: sync this device directly with another one that the mailbox knows, which adds it there, or, if you have none left, ask the relay's operator for the link of a new mailbox and open it with nib mailbox open.";
+
+/// What to do about each mailbox that did not take this device with the recovery code.
+fn join_again(
+	joined: &[nibkeep_node::MailboxSyncedWith],
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	let refused = |with: &nibkeep_node::MailboxSyncedWith| {
+		matches!(
+			with.synced,
+			Err(nibkeep_node::NodeError::NoMailboxForCode(_))
+		)
+	};
+	if joined.iter().any(refused) {
+		writeln!(output, "{CODE_NOT_TAKEN}")?;
+	}
+	if joined
+		.iter()
+		.any(|with| with.synced.is_err() && !refused(with))
+	{
+		writeln!(output, "{JOIN_AGAIN}")?;
+	}
+	Ok(())
+}
+
+/// Prints how the person's mailboxes took a device that just brought the library back.
+pub(crate) fn joined_after_recovery(
+	joined: &Joined,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return Ok(());
+	}
+	match joined {
+		Ok(joined) => {
+			through_lines(joined, output)?;
+			join_again(joined, output)?;
+		}
+		Err(error) => writeln!(
+			output,
+			"Your mailboxes were not joined: {error}. {JOIN_AGAIN}"
+		)?,
+	}
+	output.flush()?;
+	Ok(())
+}
+
+/// Prints the person's mailboxes that this device joined with their recovery code.
+pub(crate) fn mailboxes_joined(
+	joined: &[nibkeep_node::MailboxSyncedWith],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return synced_through(joined, true, output);
+	}
+	for with in joined.iter().filter(|with| with.synced.is_ok()) {
+		writeln!(
+			output,
+			"This device syncs with {} again.",
+			mailbox_text(&with.mailbox)
+		)?;
+	}
+	through_lines(joined, output)?;
+	join_again(joined, output)
+}
+
+fn capitalized(text: &str) -> String {
+	let mut chars = text.chars();
+	chars.next().map_or_else(String::new, |first| {
+		first.to_uppercase().chain(chars).collect()
+	})
+}
+
+fn numbers_text(numbers: &[u64]) -> String {
+	numbers
+		.iter()
+		.map(ToString::to_string)
+		.collect::<Vec<_>>()
+		.join(", ")
+}
+
+/// What an order asks, for people, after "to".
+fn order_text(order: &nibkeep_node::mailbox::Order) -> String {
+	use nibkeep_node::mailbox::Order;
+	match order {
+		Order::Purge { log, change } => format!("carry out the purge {change} in {log}"),
+		Order::BadItems { log, items } => format!(
+			"destroy {} in {log}",
+			count(items.len(), "bad item", "bad items")
+		),
+		Order::Release { log, blobs } => format!(
+			"release {} kept in {log}",
+			count(blobs.len(), "file", "files")
+		),
+		Order::ReleaseRecipes { log, changes } => format!(
+			"release the {} in {log}, which a pack replaced",
+			count(changes.len(), "recipe", "recipes")
+		),
+		Order::RemoveLog { log } => format!("destroy what it holds of {log}"),
+		Order::Close => "close, destroying all it holds".to_owned(),
+	}
+}
+
+fn order_json(order: &nibkeep_node::mailbox::Order) -> serde_json::Value {
+	use nibkeep_node::mailbox::Order;
+	match order {
+		Order::Purge { log, change } => {
+			json!({"kind": "purge", "log": log.to_string(), "change": change.to_string()})
+		}
+		Order::BadItems { log, items } => json!({
+			"kind": "bad_items",
+			"log": log.to_string(),
+			"items": items.len(),
+		}),
+		Order::Release { log, blobs } => json!({
+			"kind": "release",
+			"log": log.to_string(),
+			"files": blobs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		}),
+		Order::ReleaseRecipes { log, changes } => json!({
+			"kind": "release_recipes",
+			"log": log.to_string(),
+			"changes": changes.iter().map(ToString::to_string).collect::<Vec<_>>(),
+		}),
+		Order::RemoveLog { log } => json!({"kind": "remove_log", "log": log.to_string()}),
+		Order::Close => json!({"kind": "close"}),
+	}
+}
+
+/// Prints a mailbox opened, and the sync with it that followed; `keeps` says whether its plan
+/// keeps anything.
+pub(crate) fn mailbox_opened(
+	(record, keeps): (&nibkeep_node::MailboxRecord, bool),
+	synced: &[nibkeep_node::MailboxSyncedWith],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"mailbox": record.mailbox.to_string(),
+				"relay": nibkeep_node::endpoint_text(&record.relay),
+				"at": record.at.to_string(),
+				"kept": record.kept,
+				"synced": synced.iter().map(through_json).collect::<Vec<_>>(),
+			}),
+			output,
+		);
+	}
+	if keeps {
+		writeln!(
+			output,
+			"Opened the mailbox {} at {}, and put your personal space in it: it keeps files of up to {} until you release them, larger ones for 30 days at most.",
+			record.mailbox,
+			record.at,
+			size_text(record.kept)
+		)?;
+	} else {
+		writeln!(
+			output,
+			"Opened the mailbox {} at {}, which keeps nothing: its relay forwards between your devices while they are online together.",
+			record.mailbox, record.at
+		)?;
+	}
+	through_lines(synced, output)?;
+	writeln!(
+		output,
+		"Your other devices use it once they learn of it, at their next sync with this one. Put a shared space in it with nib mailbox add."
+	)?;
+	Ok(())
+}
+
+/// Prints a space put in a mailbox.
+pub(crate) fn mailbox_named(
+	(name, space): (&str, nibkeep_base::SpaceId),
+	used: &nibkeep_node::UsedMailbox,
+	kept: u64,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		return print_json(
+			&json!({
+				"space": space.to_string(),
+				"mailbox": mailbox_json(used),
+				"kept": kept,
+			}),
+			output,
+		);
+	}
+	writeln!(
+		output,
+		"Put {} in {}, which keeps its files of up to {} until they are released. Its devices sync through it from their next sync.",
+		shown(name),
+		mailbox_text(used),
+		size_text(kept)
+	)?;
+	Ok(())
+}
+
+/// Prints a space taken out of a mailbox, and the order to destroy what the mailbox held of
+/// it, if one was given, or why it failed.
+pub(crate) fn mailbox_unnamed(
+	(name, mailbox): (&str, nibkeep_base::MailboxId),
+	ordered: Option<&Result<Vec<u64>, nibkeep_node::NodeError>>,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let ordered = match ordered {
+			None => serde_json::Value::Null,
+			Some(Ok(made)) => json!({ "orders": made }),
+			Some(Err(error)) => json!({ "error": error.to_string() }),
+		};
+		return print_json(
+			&json!({ "mailbox": mailbox.to_string(), "ordered": ordered }),
+			output,
+		);
+	}
+	writeln!(output, "Took {} out of the mailbox {mailbox}.", shown(name))?;
+	match ordered {
+		Some(Ok(made)) if !made.is_empty() => writeln!(
+			output,
+			"Ordered the mailbox to destroy what it holds of it, which it does after its wait (order {}).",
+			numbers_text(made)
+		)?,
+		Some(Err(error)) => writeln!(
+			output,
+			"The mailbox was not told to destroy what it holds of it: {error}. Your devices tell it at their next sync with it, while it holds another space of yours; or close it with nib mailbox close."
+		)?,
+		_ => {}
+	}
+	Ok(())
+}
+
+/// Prints what a mailbox of the person's was asked.
+pub(crate) fn mailbox_asked(
+	used: &nibkeep_node::UsedMailbox,
+	ask: &nibkeep_node::MailboxAsk,
+	made: &[u64],
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	use nibkeep_node::MailboxAsk;
+	if json {
+		return print_json(
+			&json!({ "mailbox": mailbox_json(used), "orders": made }),
+			output,
+		);
+	}
+	let mailbox = mailbox_text(used);
+	match ask {
+		MailboxAsk::Cancel(number) => {
+			writeln!(output, "Cancelled the order {number} of {mailbox}.")?;
+		}
+		MailboxAsk::Lift(number) => writeln!(
+			output,
+			"Lifted the objections to the order {number} of {mailbox}: it waits its time again."
+		)?,
+		MailboxAsk::Wait(days) => writeln!(
+			output,
+			"{} waits {} before it carries out an order.",
+			capitalized(&mailbox),
+			count(usize::try_from(*days).unwrap_or(usize::MAX), "day", "days")
+		)?,
+		MailboxAsk::Close => writeln!(
+			output,
+			"Ordered {mailbox} to close, which it does after its wait (order {}); nib mailbox cancel keeps it.",
+			numbers_text(made)
+		)?,
+		MailboxAsk::RemoveLogs(_) => writeln!(
+			output,
+			"Ordered {mailbox} to destroy what it holds of those spaces (order {}).",
+			numbers_text(made)
+		)?,
+	}
+	Ok(())
+}
+
+/// Prints the mailboxes that the device uses, as `nib mailbox list` shows them.
+pub(crate) fn mailboxes(
+	listed: &[ListedMailbox],
+	zone: &jiff::tz::TimeZone,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let value = listed.iter().map(listed_mailbox_json).collect();
+		return print_json(&serde_json::Value::Array(value), output);
+	}
+	if listed.is_empty() {
+		writeln!(
+			output,
+			"You use no mailbox. Open one with the link that a relay's operator gives you: nib mailbox open LINK."
+		)?;
+		return Ok(());
+	}
+	for (n, listed) in listed.iter().enumerate() {
+		if n > 0 {
+			writeln!(output)?;
+		}
+		listed_text(listed, zone, output)?;
+	}
+	Ok(())
+}
+
+/// A mailbox as `nib mailbox list --json` shows it.
+fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
+	let mut value = mailbox_json(&listed.mailbox);
+	value["spaces"] = listed
+		.spaces
+		.iter()
+		.map(|(used, name)| {
+			json!({
+				"space": used.space.to_string(),
+				"name": name,
+				"kept": used.kept,
+				"chosen_by_another": used.by_other,
+			})
+		})
+		.collect();
+	value["sync"] = listed
+		.record
+		.as_ref()
+		.map_or(serde_json::Value::Null, mailbox_record_json);
+	match &listed.state {
+		Ok((welcome, state)) => {
+			// Only of a mailbox of the person's own, whatever its relay answers.
+			value["owner_device"] = json!(welcome.owner && listed.mailbox.own);
+			value["storage"] = json!(state.storage);
+			value["plan"] = plan_json(state);
+			value["used"] = json!(state.used);
+			value["wait_days"] = json!(state.wait);
+			value["orders"] = state
+				.orders
+				.iter()
+				.map(|open| {
+					json!({
+						"number": open.number,
+						"order": order_json(&open.order),
+						"made": moment_json(open.made),
+						"due": open.due.map(moment_json),
+						"objections": open.objections.len(),
+					})
+				})
+				.collect();
+			notices_json(&listed.notices, &mut value);
+		}
+		Err(error) => value["error"] = json!(error.to_string()),
+	}
+	value
+}
+
+/// Prints a mailbox as `nib mailbox list` shows it.
+fn listed_text(
+	listed: &ListedMailbox,
+	zone: &jiff::tz::TimeZone,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	writeln!(output, "{}", capitalized(&mailbox_text(&listed.mailbox)))?;
+	for (used, name) in &listed.spaces {
+		let chosen = if used.by_other {
+			", chosen by another person"
+		} else {
+			""
+		};
+		writeln!(
+			output,
+			"  {}: files of up to {} kept{chosen}",
+			shown(name),
+			size_text(used.kept)
+		)?;
+	}
+	match &listed.record {
+		Some(record) => match &record.error {
+			Some(error) => writeln!(
+				output,
+				"  Last sync failed {}: {error}",
+				moment_text(record.synced, zone)
+			)?,
+			None => writeln!(output, "  Synced {}", moment_text(record.synced, zone))?,
+		},
+		None => writeln!(output, "  Not synced from this device yet")?,
+	}
+	let (welcome, state) = match &listed.state {
+		Ok(answered) => answered,
+		Err(error) => {
+			writeln!(output, "  Not reached: {error}")?;
+			return Ok(());
+		}
+	};
+	if welcome.owner && listed.mailbox.own {
+		writeln!(
+			output,
+			"  {}; waits {} before it carries out an order",
+			match state.storage {
+				Some(storage) =>
+					format!("Uses {} of {}", amount_text(state.used), size_text(storage)),
+				None => "Keeps nothing: its relay only forwards".to_owned(),
+			},
+			count(
+				usize::try_from(state.wait).unwrap_or(usize::MAX),
+				"day",
+				"days"
+			)
+		)?;
+		if let (Some(ends), None) = (state.ends, state.destroys) {
+			writeln!(output, "  Its plan ends {}", moment_text(ends, zone))?;
+		}
+		if !state.forwards {
+			writeln!(
+				output,
+				"  Its relay forwards for its devices only where it forwards for any"
+			)?;
+		}
+	}
+	for line in notices_text(&listed.notices, listed.mailbox.own) {
+		writeln!(output, "  {}", line.trim_end_matches('.'))?;
+	}
+	for open in &state.orders {
+		let when = open.due.map_or_else(
+			|| {
+				format!(
+					"stopped by {}",
+					count(open.objections.len(), "objection", "objections")
+				)
+			},
+			|due| format!("due {}", moment_text(due, zone)),
+		);
+		writeln!(
+			output,
+			"  Order {}: to {}, {when}",
+			open.number,
+			order_text(&open.order)
 		)?;
 	}
 	Ok(())

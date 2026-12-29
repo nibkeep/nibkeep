@@ -3,7 +3,7 @@
 
 use std::collections::BTreeSet;
 
-use crate::common::{Replica, sync};
+use crate::common::{Replica, move_blobs, sync, sync_apart};
 use nibkeep_log::SpaceKeys;
 use nibkeep_testkit::TestRng;
 
@@ -37,4 +37,42 @@ fn the_later_record_comes_with_its_parts_whoever_connects() {
 	assert!(a.blobs.contains_key(&later));
 	assert_eq!(a.asks.last(), Some(&0));
 	assert_eq!(b.asks.last(), Some(&0));
+}
+
+/// Syncs two replicas over two connections, as over the network; returns whether the second
+/// one followed.
+fn sync_in_two(a: &mut Replica, b: &mut Replica, rng: &mut TestRng) -> bool {
+	let (initiated, responded) = sync_apart(a, b, rng.bytes(), None);
+	let synced = initiated.expect("synced");
+	assert!(responded.is_ok());
+	if synced.blobs_follow {
+		let (initiated, responded) = move_blobs(a, b, rng.bytes(), None, &synced);
+		assert!(initiated.is_ok() && responded.is_ok());
+	}
+	synced.blobs_follow
+}
+
+#[test]
+fn the_parts_of_a_record_move_apart_as_blobs_do() {
+	let mut rng = TestRng::new("drafts apart");
+	let space = rng.space_id();
+	let keys = SpaceKeys::new(0, rng.key());
+	let mut a = Replica::new(&mut rng, space, &keys);
+	let mut b = Replica::new(&mut rng, space, &keys);
+	a.peers.insert(*b.key.id().as_bytes());
+	b.peers.insert(*a.key.id().as_bytes());
+
+	// The side that connects offers the part, then reads one.
+	let part = a.tell_drafts(10, 1);
+	assert!(sync_in_two(&mut a, &mut b, &mut rng));
+	assert_eq!(b.drafts, a.drafts);
+	assert!(b.blobs.contains_key(&part));
+	let later = b.tell_drafts(11, 2);
+	assert!(sync_in_two(&mut a, &mut b, &mut rng));
+	assert_eq!(a.drafts, b.drafts);
+	assert!(a.blobs.contains_key(&later));
+	// Each connection says which spaces it is of, and none follows once nothing is lacked.
+	assert_eq!(a.agreed, vec![BTreeSet::from([space]); 4]);
+	assert_eq!(b.agreed, a.agreed);
+	assert!(!sync_in_two(&mut a, &mut b, &mut rng));
 }

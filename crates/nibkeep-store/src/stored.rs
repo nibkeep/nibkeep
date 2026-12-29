@@ -36,11 +36,13 @@ use crate::{Found, StateFile, StoreError, version1};
 pub use packs::{By, Counts, Loose, Made, Packed, Packs, Spare};
 use purges::Naming;
 pub use purges::{Going, Left, StalePack};
+pub use releases::PackReadBack;
 pub use versions::{Before, ContentReader};
 use versions::{Prepared, Text, Version, With};
 
 mod packs;
 mod purges;
+mod releases;
 mod versions;
 
 /// The context of the key that seals the state file's own key, derived from the replica's
@@ -2573,6 +2575,71 @@ impl StoredLog {
 		self.receive_into(keys, &sealed, size, bytes)
 	}
 
+	/// How many bytes of a sealed blob the replica holds as a part, which a transfer through
+	/// `nibkeep/blob/1` left as it stopped: 0 if it holds none.
+	#[must_use]
+	pub fn sealed_part_len(&self, sealed: &Hash) -> u64 {
+		crate::parts::part_len(self.blobs.replica(), sealed)
+	}
+
+	/// Whether a program writes the part of a sealed blob now, as it receives the blob.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the blob lock or the part cannot be opened.
+	pub fn sealed_part_in_use(&self, sealed: &Hash) -> Result<bool, StoreError> {
+		Ok(crate::parts::part_in_use(self.blobs.replica(), sealed)?)
+	}
+
+	/// Receives the bytes of a sealed blob of `size` bytes from byte `offset` to its end,
+	/// from another replica through `nibkeep/blob/1`, and writes them after the part of it
+	/// that the replica holds, as they come, or from the start if `offset` is 0
+	/// ([storage: parts]). Once the blob is whole, keeps it as
+	/// [`StoredLog::receive_sealed_blob`] does, if its bytes have the sealed hash, and drops
+	/// the part either way. A small one that comes from its start is held in memory in place
+	/// of a part, and saved with others ([`StoredLog::gather_blobs`]). Writes nothing if the
+	/// replica holds or purged the blob, if another program writes its part, or if `offset` is
+	/// neither 0 nor the part's length. Returns whether the blob was kept.
+	///
+	/// [storage: parts]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#3-blobs
+	///
+	/// # Errors
+	///
+	/// Returns an error if reading `bytes` fails, or reading or writing the part does; the
+	/// part keeps what was written.
+	pub fn receive_sealed_blob_from(
+		&mut self,
+		keys: &SpaceKeys,
+		sealed: Hash,
+		(size, offset): (u64, u64),
+		bytes: impl Read,
+	) -> Result<bool, StoreError> {
+		self.check_usable()?;
+		self.check_not_in_batch()?;
+		let replica = self.blobs.replica().to_owned();
+		if self.blobs.has(&sealed) || self.log.is_blob_purged(&sealed)? {
+			crate::parts::drop_part(&replica, &sealed)?;
+			return Ok(false);
+		}
+		if offset == 0 && size <= crate::small::LARGEST as u64 {
+			crate::parts::drop_part(&replica, &sealed)?;
+			return self.receive_into(keys, &sealed, size, bytes);
+		}
+		let Some(part) = crate::parts::Part::open(&replica, &sealed)? else {
+			return Ok(false);
+		};
+		match part.receive((size, offset), bytes)? {
+			crate::parts::Came::Whole(part) => {
+				let staged = part.stage(&self.blobs)?;
+				self.blobs.place(&staged, &sealed)?;
+				Ok(true)
+			}
+			crate::parts::Came::Short
+			| crate::parts::Came::NotWritten
+			| crate::parts::Came::Wrong => Ok(false),
+		}
+	}
+
 	/// Reads the replica's copy of a sealed blob in full against its sealed hash, as a
 	/// regular check does, without a key: again if its bytes differ, so that one bad read is
 	/// not taken for damage. `stop` is asked between chunks.
@@ -2917,7 +2984,7 @@ impl StoredLog {
 		}
 		match output.end()? {
 			Written::File(file) => {
-				let staged = self.blobs.stage(&file, sealed)?;
+				let staged = self.blobs.stage(file.path(), sealed)?;
 				self.blobs.place(&staged, sealed)?;
 			}
 			Written::Small(bytes) => {
@@ -3073,7 +3140,7 @@ impl StoredLog {
 			// Named after its sealed hash, the file is put in place when the space is opened
 			// again if a crash comes after its key is saved.
 			Written::File(file) => {
-				let staged = self.blobs.stage(&file, &sealed.sealed)?;
+				let staged = self.blobs.stage(file.path(), &sealed.sealed)?;
 				if let Err(error) = self.save_blob_key(sealed.sealed, own, keys, (wall_millis, rng))
 				{
 					let _ = fs::remove_file(&staged);

@@ -1,6 +1,7 @@
 //! Every field of NibKeep's own that the programs define is one that this version knows, so
 //! that a governing change that states it is not taken for one that a later version made
-//! (`docs/spec/log.md`, section 1).
+//! (`docs/spec/log.md`, section 1); or one that came after version 1 of the formats, which a
+//! governing change keeps as from a later version.
 
 use std::path::{Path, PathBuf};
 
@@ -56,7 +57,11 @@ fn every_field_of_nibkeep_own_is_known() {
 		let source = std::fs::read_to_string(&file).expect("reads the source");
 		for name in defined(&source) {
 			let field: FieldName = name.parse().expect("a field name");
-			assert!(fields::is_known(&field), "{name}, in {}", file.display());
+			assert!(
+				fields::is_known(&field) || fields::ADDED_LATER.contains(&field),
+				"{name}, in {}",
+				file.display()
+			);
 			count += 1;
 		}
 	}
@@ -77,4 +82,23 @@ fn a_field_that_nibkeep_does_not_define_is_not_known() {
 	for known in [fields::NAME, fields::SIGNING_KEY, fields::MIGRATED_FROM] {
 		assert!(fields::is_known(&known), "{known}");
 	}
+}
+
+#[test]
+fn a_field_added_after_version_1_is_kept_as_from_a_later_version() {
+	for field in fields::ADDED_LATER {
+		assert!(!fields::is_known(&field), "{field}");
+		assert!(fields::is_later_governing(&field), "{field}");
+		assert!(!fields::is_governing(&field), "{field}");
+	}
+	// Only a mailbox's record is stated in governing changes, where it counts by the rules
+	// for fields that version 1 does not know: an admin's alone, in a space with members.
+	for field in fields::ADDED_LATER {
+		assert_eq!(
+			fields::is_stated_governing(&field),
+			field == fields::MAILBOX,
+			"{field}"
+		);
+	}
+	assert!(fields::is_stated_governing(&fields::ROLE));
 }

@@ -39,6 +39,32 @@ pub trait Transport {
 	fn peer_endpoint(&self) -> [u8; 32];
 }
 
+impl<T: Transport + ?Sized> Transport for &mut T {
+	fn send(&mut self, message: &[u8]) -> Result<(), TransportError> {
+		(**self).send(message)
+	}
+
+	fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
+		(**self).receive()
+	}
+
+	fn has_message(&mut self) -> bool {
+		(**self).has_message()
+	}
+
+	fn binding(&self) -> [u8; 32] {
+		(**self).binding()
+	}
+
+	fn own_endpoint(&self) -> [u8; 32] {
+		(**self).own_endpoint()
+	}
+
+	fn peer_endpoint(&self) -> [u8; 32] {
+		(**self).peer_endpoint()
+	}
+}
+
 /// Why a connection failed.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("{0}")]

@@ -56,8 +56,13 @@ pub(crate) enum InviteMessage {
 /// A thing a space holds, as it travels.
 #[derive(Debug)]
 pub(crate) enum Item {
-	/// `[4, space, 0, change, payload, keys, recipe]`.
-	Change(Box<Parcel>),
+	/// `[4, space, 0, change, payload, keys, recipe]`. To a mailbox alone, `true` in place of
+	/// the recipe says that the sender does without it: it neither holds the recipe that the
+	/// header names nor lacks it.
+	Change {
+		parcel: Box<Parcel>,
+		does_without: bool,
+	},
 	/// `[4, space, 1, statement, wrapped key]`.
 	RecordKey(StatementId, WrappedKey),
 	/// `[4, space, 2, sealed hash, wrapped blob key]`.
@@ -109,7 +114,7 @@ pub(crate) enum SyncMessage {
 }
 
 /// A message's items, if it is an array that starts with an unsigned integer: its kind.
-fn kind_and_items(bytes: &[u8]) -> Result<(u64, Vec<Value>), SyncError> {
+pub(crate) fn kind_and_items(bytes: &[u8]) -> Result<(u64, Vec<Value>), SyncError> {
 	let value = cbor::decode(bytes).map_err(|error| SyncError::protocol(error.to_string()))?;
 	kind_and_items_of(value)
 }
@@ -127,7 +132,7 @@ fn kind_and_items_of(value: Value) -> Result<(u64, Vec<Value>), SyncError> {
 }
 
 #[expect(clippy::needless_pass_by_value, reason = "for map_err")]
-fn protocol(error: cbor::Error) -> SyncError {
+pub(crate) fn protocol(error: cbor::Error) -> SyncError {
 	SyncError::protocol(error.to_string())
 }
 
@@ -141,13 +146,15 @@ fn tag_of(value: &Value) -> Result<[u8; 32], SyncError> {
 		.map_err(|_| SyncError::protocol("a tag that is not 32 bytes"))
 }
 
-fn reason_of(value: &Value) -> Result<Reason, SyncError> {
+pub(crate) fn reason_of(value: &Value) -> Result<Reason, SyncError> {
 	let number = u8::from_cbor(value).map_err(protocol)?;
 	Reason::of_number(number).ok_or_else(|| SyncError::protocol("an unknown reason"))
 }
 
-/// The message that ends a connection, `[0, reason]`, in either protocol.
-pub(crate) fn end_message(reason: Reason) -> Vec<u8> {
+/// The message that ends a connection, `[0, reason]`, in any protocol: for a side that
+/// refuses a connection before it says anything else.
+#[must_use]
+pub fn end_message(reason: Reason) -> Vec<u8> {
 	message(0, vec![reason.number().to_cbor()])
 }
 
@@ -177,7 +184,7 @@ pub(crate) fn bytes_message(bytes: &[u8]) -> Vec<u8> {
 	message
 }
 
-fn message(kind: u8, mut items: Vec<Value>) -> Vec<u8> {
+pub(crate) fn message(kind: u8, mut items: Vec<Value>) -> Vec<u8> {
 	items.insert(0, kind.to_cbor());
 	cbor::encode(&Value::Array(items))
 }
@@ -189,7 +196,7 @@ fn pake_message(bytes: &[u8], tag: Option<&[u8; 32]>) -> Vec<u8> {
 	message(1, items)
 }
 
-fn wrong_form(kind: u64) -> SyncError {
+pub(crate) fn wrong_form(kind: u64) -> SyncError {
 	SyncError::protocol(format!("a message of kind {kind} of the wrong form"))
 }
 
@@ -329,12 +336,19 @@ impl SyncMessage {
 			Self::Item(space, item) => {
 				let mut items = vec![space.to_cbor()];
 				match item {
-					Item::Change(parcel) => items.extend([
+					Item::Change {
+						parcel,
+						does_without,
+					} => items.extend([
 						0_u8.to_cbor(),
 						parcel.change.to_cbor(),
 						parcel.payload.as_ref().map_or(Value::Null, ToCbor::to_cbor),
 						Value::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect()),
-						parcel.recipe.as_ref().map_or(Value::Null, ToCbor::to_cbor),
+						match &parcel.recipe {
+							Some(recipe) => recipe.to_cbor(),
+							None if *does_without => Value::Bool(true),
+							None => Value::Null,
+						},
 					]),
 					Item::RecordKey(statement, key) => {
 						items.extend([1_u8.to_cbor(), statement.to_cbor(), key.to_cbor()]);
@@ -565,21 +579,25 @@ fn item_of(items: &[Value]) -> Result<Item, SyncError> {
 	Ok(match (u8::from_cbor(kind).map_err(protocol)?, rest) {
 		// A change in a backup of an earlier version comes without the last item.
 		(0, [change, payload, Value::Array(keys), recipe @ ..]) if recipe.len() <= 1 => {
-			Item::Change(Box::new(Parcel {
+			let parcel = Parcel {
 				change: Change::from_cbor(change).map_err(protocol)?,
 				payload: match payload {
 					Value::Null => None,
 					payload => Some(SealedPayload::from_cbor(payload).map_err(protocol)?),
 				},
 				recipe: match recipe {
-					[] | [Value::Null] => None,
+					[] | [Value::Null | Value::Bool(true)] => None,
 					[recipe, ..] => Some(SealedRecipe::from_cbor(recipe).map_err(protocol)?),
 				},
 				keys: keys
 					.iter()
 					.map(|key| WrappedChangeKey::from_cbor(key).map_err(protocol))
 					.collect::<Result<Vec<_>, SyncError>>()?,
-			}))
+			};
+			Item::Change {
+				parcel: Box::new(parcel),
+				does_without: matches!(recipe, [Value::Bool(true)]),
+			}
 		}
 		(1, [statement, key]) => Item::RecordKey(
 			StatementId::from_cbor(statement).map_err(protocol)?,
@@ -638,7 +656,7 @@ mod tests {
 	}
 
 	#[test]
-	fn a_change_travels_with_its_recipe_and_one_of_an_earlier_backup_reads_without() {
+	fn a_change_travels_with_its_recipe_or_says_why_not_and_one_of_an_earlier_backup_reads() {
 		let mut rng = nibkeep_testkit::TestRng::new("a change with its recipe");
 		let (space, author) = (rng.space_id(), rng.signing_key());
 		let keys = nibkeep_log::SpaceKeys::new(0, rng.key());
@@ -654,26 +672,43 @@ mod tests {
 			recipe: None,
 			..parcel.clone()
 		};
-		for parcel in [parcel, without.clone()] {
-			let encoded = SyncMessage::Item(space, Item::Change(Box::new(parcel.clone()))).encode();
-			let Ok(SyncMessage::Item(_, Item::Change(read))) = SyncMessage::decode(&encoded) else {
-				panic!("a change");
-			};
-			assert_eq!(*read, parcel);
+		let item = |parcel: &Parcel, does_without| {
+			let parcel = Box::new(parcel.clone());
+			SyncMessage::Item(
+				space,
+				Item::Change {
+					parcel,
+					does_without,
+				},
+			)
+			.encode()
+		};
+		let read = |encoded: &[u8]| match SyncMessage::decode(encoded) {
+			Ok(SyncMessage::Item(
+				_,
+				Item::Change {
+					parcel,
+					does_without,
+				},
+			)) => (*parcel, does_without),
+			_ => panic!("a change"),
+		};
+		for (parcel, does_without) in [(&parcel, false), (&without, false), (&without, true)] {
+			let encoded = item(parcel, does_without);
+			assert_eq!(read(&encoded), (parcel.clone(), does_without));
 		}
 		// Before version 4, an item ended with the keys.
-		let encoded = SyncMessage::Item(space, Item::Change(Box::new(without.clone()))).encode();
+		let encoded = item(&without, false);
 		let Ok(Value::Array(mut items)) = cbor::decode(&encoded) else {
 			panic!("an array");
 		};
 		assert_eq!(items.pop(), Some(Value::Null));
 		let earlier = cbor::encode(&Value::Array(items.clone()));
-		let Ok(SyncMessage::Item(_, Item::Change(read))) = SyncMessage::decode(&earlier) else {
-			panic!("a change");
-		};
-		assert_eq!(*read, without);
-		items.extend([Value::Null, Value::Null]);
-		assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
+		assert_eq!(read(&earlier), (without, false));
+		for wrong in [vec![Value::Null, Value::Null], vec![Value::Bool(false)]] {
+			let items = [items.clone(), wrong].concat();
+			assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
+		}
 	}
 
 	#[test]

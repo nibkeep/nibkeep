@@ -2104,6 +2104,46 @@ impl LogFile {
 			.map_err(|error| self.failed(error))
 	}
 
+	/// The number of the change accepted last, or 0 if there is none.
+	pub(crate) fn last_change(&self) -> Result<i64, StoreError> {
+		self.connection()
+			.prepare_cached("SELECT IFNULL(MAX(n), 0) FROM changes")
+			.and_then(|mut query| query.query_row([], |row| row.get(0)))
+			.map_err(|error| self.failed(error))
+	}
+
+	/// The packs that the replica read back, held still or not, by the statements that refer to
+	/// them, each with its sealed copy and whether the replica holds it, but those that nothing
+	/// came back from.
+	pub(crate) fn packs_read_back(&self) -> Result<Vec<(StatementId, Hash, bool)>, StoreError> {
+		let connection = self.connection();
+		let mut query = connection
+			.prepare_cached(
+				"SELECT statement, sealed, held FROM packs
+				WHERE sealed IS NOT NULL AND versions != x''",
+			)
+			.map_err(|error| self.failed(error))?;
+		let rows = query
+			.query_map([], |row| {
+				Ok((
+					row.get::<_, Vec<u8>>(0)?,
+					row.get::<_, Vec<u8>>(1)?,
+					row.get::<_, bool>(2)?,
+				))
+			})
+			.map_err(|error| self.failed(error))?;
+		let mut packs = Vec::new();
+		for row in rows {
+			let (statement, sealed, held) = row.map_err(|error| self.failed(error))?;
+			packs.push((
+				self.noted(statement_id(&statement))?,
+				self.noted(hash(&sealed))?,
+				held,
+			));
+		}
+		Ok(packs)
+	}
+
 	/// Whether the recipe of the change with this number went for good, so that this replica
 	/// needs it from nobody.
 	pub(crate) fn is_recipe_gone(&self, n: i64) -> Result<bool, StoreError> {

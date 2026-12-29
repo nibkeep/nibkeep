@@ -13,8 +13,12 @@ fn a_new_library_lists_this_device_alone() {
 	let mut test = library("devices listed");
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	let lines: Vec<&str> = listed.lines().collect();
-	assert_eq!(lines.len(), 1, "{listed}");
+	assert_eq!(lines.len(), 2, "{listed}");
 	assert!(lines[0].ends_with("  nib on laptop (this one)"), "{listed}");
+	assert!(
+		lines[1].starts_with("This device's endpoint ID, which a relay's list names: "),
+		"{listed}"
+	);
 	let json = test.json(&["device", "list"]);
 	assert_eq!(json[0]["name"], "nib");
 	assert_eq!(json[0]["device_name"], "laptop");
@@ -35,7 +39,7 @@ fn a_device_is_marked_as_an_archive_node_and_away_from_home() {
 	);
 	let listed = test.nib(&["device", "list"]).expect("lists");
 	assert!(
-		listed.ends_with("  nib on laptop (this one; an archive node; away from home)\n"),
+		listed.contains("  nib on laptop (this one; an archive node; away from home)\n"),
 		"{listed}"
 	);
 	let json = test.json(&["device", "list"]);
@@ -156,8 +160,106 @@ fn this_device_cannot_be_revoked_from_itself() {
 	);
 	// Nothing changed: the device is listed as before.
 	let listed = test.nib(&["device", "list"]).expect("lists");
-	assert!(listed.ends_with("  nib on laptop (this one)\n"), "{listed}");
+	assert!(
+		listed.starts_with(&format!(
+			"{}  nib on laptop (this one)\nThis device's endpoint ID",
+			&listed[..8]
+		)),
+		"{listed}"
+	);
 	assert_eq!(test.json(&["device", "list"])[0]["revoked"], false);
+}
+
+#[test]
+fn a_device_states_its_addresses_and_a_relay() {
+	let mut test = library("addresses stated");
+	assert_eq!(
+		test.nib(&["device", "address"]).expect("says"),
+		"This device states no address: other devices reach it on their network alone.\n"
+	);
+	assert_eq!(
+		test.nib(&[
+			"device",
+			"address",
+			"nas.example.org:53300",
+			"https://relay.example.org:8443"
+		])
+		.expect("states"),
+		"Devices that do not find this device on their network reach it at \
+		 nas.example.org:53300, and through the relay https://relay.example.org:8443.\n"
+	);
+	let json = test.json(&["device", "address"]);
+	assert_eq!(
+		json,
+		serde_json::json!({
+			"addresses": ["nas.example.org:53300"],
+			"relay": "https://relay.example.org:8443",
+		})
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.lines().next().is_some_and(|line| line.ends_with(
+			"  nib on laptop (this one; reached at nas.example.org:53300 and through \
+			 https://relay.example.org:8443)"
+		)),
+		"{listed}"
+	);
+	let json = test.json(&["device", "list"]);
+	assert_eq!(
+		(&json[0]["addresses"], &json[0]["relay"]),
+		(
+			&serde_json::json!(["nas.example.org:53300"]),
+			&"https://relay.example.org:8443".into()
+		)
+	);
+	// Its endpoint ID, which a relay's list names, as a link does.
+	let endpoint = json[0]["endpoint"].as_str().expect("an endpoint ID");
+	assert_eq!(endpoint.len(), 52, "{endpoint}");
+	assert!(
+		listed.ends_with(&format!(
+			"\nThis device's endpoint ID, which a relay's list names: {endpoint}.\n"
+		)),
+		"{listed}"
+	);
+	// A relay alone, at HTTPS's own port, which goes unsaid.
+	assert_eq!(
+		test.nib(&["device", "address", "https://relay.example.org:443"])
+			.expect("states"),
+		"Devices that do not find this device on their network reach it through the relay \
+		 https://relay.example.org.\n"
+	);
+	let listed = test.nib(&["device", "list"]).expect("lists");
+	assert!(
+		listed.lines().next().is_some_and(|line| line
+			.ends_with("  nib on laptop (this one; reached through https://relay.example.org)")),
+		"{listed}"
+	);
+	// One relay at most, and only https:// with a host.
+	let two = test.nib(&[
+		"device",
+		"address",
+		"https://relay.example.org",
+		"https://other.example.org",
+	]);
+	assert_eq!(
+		two.err().map(|error| error.to_string()).as_deref(),
+		Some("a device states at most 4 addresses and one relay")
+	);
+	for wrong in ["http://relay.example.org", "https://relay.example.org/path"] {
+		let refused = test.nib(&["device", "address", wrong]);
+		assert!(
+			matches!(refused, Err(CliError::NotAnAddress(_))),
+			"{wrong}: {refused:?}"
+		);
+	}
+	assert_eq!(
+		test.json(&["device", "address"])["relay"],
+		"https://relay.example.org"
+	);
+	assert_eq!(
+		test.json(&["device", "address", "--clear"]),
+		serde_json::json!({ "addresses": [], "relay": null })
+	);
 }
 
 #[test]
@@ -194,6 +296,43 @@ fn the_secrets_go_with_a_device_paired_only_as_asked() {
 	assert!(!parses(&["init", "--name", "Ada", "--secrets"]));
 }
 
+#[test]
+fn a_link_is_asked_for_beside_a_code_and_taken_with_one() {
+	let parses = |arguments: &[&str]| {
+		nibkeep_cli::Cli::try_parse_from(std::iter::once("nib").chain(arguments.iter().copied()))
+			.is_ok()
+	};
+	let relay = "https://relay.example.org";
+	// The endpoint is Ed25519's base point.
+	let link = "nibkeep:pair/mbugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3ugc3uy?at=https://relay.example.org";
+	assert!(parses(&["device", "pair", "--link"]));
+	assert!(parses(&["device", "pair", "--link", "--relay", relay]));
+	assert!(parses(&[
+		"space",
+		"invite",
+		"Household",
+		"--link",
+		"--relay",
+		relay
+	]));
+	// A relay names nothing without a link, and is https:// and a host.
+	assert!(!parses(&["device", "pair", "--relay", relay]));
+	assert!(!parses(&["space", "invite", "Household", "--relay", relay]));
+	assert!(!parses(&[
+		"device",
+		"pair",
+		"--link",
+		"--relay",
+		"relay.example.org"
+	]));
+	// A link goes with a code.
+	assert!(parses(&["init", "--join", "37-482-177", "--link", link]));
+	assert!(parses(&["space", "join", "37-482-177", "--link", link]));
+	assert!(!parses(&["init", "--link", link]));
+	assert!(!parses(&["init", "--join", "37-482-177", "--link", relay]));
+	assert!(!parses(&["space", "join", "37-482-177", "--link", relay]));
+}
+
 /// Holds the sync role of the library in `directory`, whose keys the mock keystore holds,
 /// on `port`, with the other replica at `other`, or nowhere it finds, until `stop` is set.
 fn hold(
@@ -217,6 +356,7 @@ fn hold(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.map(|(endpoint, port)| {
@@ -405,6 +545,107 @@ fn nib_sync_asks_the_program_that_syncs_this_device() {
 		"{:?}",
 		test.notes
 	);
+}
+
+/// What a mailbox tells the person reaches them too where another program syncs this device.
+#[test]
+fn nib_sync_tells_what_the_mailboxes_said_to_the_program_that_syncs() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	use nibkeep_node::mailbox::{Caller, Mailboxes as _};
+	let relay = nibkeep_net::testing::TestMailbox::start(&[35; 32]);
+	let mailbox = nibkeep_base::MailboxId::from_bytes([8; 16]);
+	let link = relay.link(relay.token(mailbox, 1 << 30)).to_string();
+	let mut test = library("asks the holder of a mailbox");
+	test.nib(&["mailbox", "open", &link]).expect("opens");
+	let laptop = test.here.join(".nib");
+	let open =
+		|| nibkeep_node::Library::open(&laptop, &nibkeep_node::Unlocker::Keystore).expect("opens");
+	// Another device of the person's, which this one does not know, took it off the mailbox.
+	let mut memory = relay.mailboxes().clone();
+	let caller = |key| Caller {
+		mailbox,
+		key,
+		endpoint: [0; 32],
+	};
+	let own = open()
+		.replicas()
+		.expect("lists")
+		.into_iter()
+		.find(|replica| replica.this)
+		.and_then(|replica| replica.signing)
+		.expect("its key")
+		.short();
+	let thief = nibkeep_testkit::TestRng::new("a thief at a mailbox")
+		.signing_key()
+		.short_key();
+	for (by, owners) in [(own, vec![thief.id(), own.id()]), (thief, vec![thief.id()])] {
+		memory
+			.set_owners(&caller(by), &owners)
+			.expect("sets")
+			.expect("may");
+	}
+	let stop = AtomicBool::new(false);
+	let (port, now) = (free_port(), test.now);
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&laptop, port, None, &stop, now));
+		let records = open()
+			.sync_records(nibkeep_testkit::TestRng::new("a reader"))
+			.expect("records");
+		let waited = std::time::Instant::now();
+		while records.holder().expect("reads").is_none() {
+			assert!(
+				waited.elapsed() < std::time::Duration::from_secs(30),
+				"held"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		let synced = test.nib(&["sync", "--wait", "0"]);
+		let json = test.nib(&["--json", "sync", "--wait", "0"]);
+		let closing = memory.order(&caller(thief), &nibkeep_node::mailbox::Order::Close);
+		stop.store(true, Ordering::SeqCst);
+		closing.expect("orders").expect("may");
+		let synced = synced.expect("syncs");
+		assert!(synced.contains("Asking a test to sync"), "{synced}");
+		assert!(
+			synced.contains(&format!("Your mailbox {mailbox} at {}: synced", relay.at())),
+			"{synced}"
+		);
+		assert!(
+			synced.contains(
+				"A device that this library does not list took this device off your mailbox: it takes nothing from this device"
+			),
+			"{synced}"
+		);
+		let json: serde_json::Value = serde_json::from_str(&json.expect("syncs")).expect("JSON");
+		assert_eq!(json[0]["mailbox"]["mailbox"], mailbox.to_string(), "{json}");
+		assert_eq!(json[0]["error"], serde_json::Value::Null, "{json}");
+		assert_eq!(json[0]["taken_off"]["by"], thief.id().to_text(), "{json}");
+	});
+	// A mailbox that is not reached fails the sync there as it does where nib syncs itself.
+	drop(relay);
+	let stop = AtomicBool::new(false);
+	std::thread::scope(|scope| {
+		scope.spawn(|| hold(&laptop, port, None, &stop, now + 60_000));
+		let records = open()
+			.sync_records(nibkeep_testkit::TestRng::new("a later reader"))
+			.expect("records");
+		let waited = std::time::Instant::now();
+		while records.holder().expect("reads").is_none() {
+			assert!(
+				waited.elapsed() < std::time::Duration::from_secs(30),
+				"held"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(50));
+		}
+		test.now = now + 60_000;
+		let synced = test.nib(&["sync", "--wait", "0"]);
+		stop.store(true, Ordering::SeqCst);
+		assert!(
+			matches!(synced, Err(nibkeep_cli::CliError::SyncsFailed(1))),
+			"{synced:?}"
+		);
+	});
 }
 
 #[test]

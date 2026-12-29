@@ -9,10 +9,13 @@ mod clients;
 mod environment;
 mod escapes;
 mod folders;
+mod mailboxes;
 mod mcp;
 mod output;
+mod panics;
 mod plugins;
 mod saves;
+pub mod service;
 mod types;
 
 pub use folders::FolderCommand;
@@ -25,6 +28,7 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use clap::builder::{PathBufValueParser, TypedValueParser as _};
 use clap::{Args, Parser, Subcommand, ValueEnum};
 use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
@@ -33,7 +37,7 @@ use nibkeep_crypto::RecoveryCode;
 use nibkeep_model::{FieldName, Languages, ParseLanguagesError, Tag, TypeName};
 use nibkeep_node::{
 	Backup, BackupEdit, DeviceRole, Kept, MoveHistory, MoveSecrets, Needs, NewBackup, NewRule,
-	Place, PolicyEdit, at_login,
+	Place, PolicyEdit, RecoveryMailbox, RecoveryRelay, RecoverySource, at_login,
 };
 use nibkeep_node::{Checkout, Dating, Edit, EntityView, LanguagesFor, NewLibrary};
 use nibkeep_node::{
@@ -52,6 +56,7 @@ use nibkeep_node::pointer::{
 	self, Found, LIBRARY_DATA, PointerError, holds_library,
 	resolved_as_far_as_it_exists as resolved,
 };
+pub use panics::pass_over_missing_android_context;
 
 /// The service name under which the platform's keystore holds the keys of libraries.
 use nibkeep_node::KEYSTORE_SERVICE;
@@ -107,12 +112,28 @@ pub struct Cli {
 		env = "NIBKEEP_PASSPHRASE_FILE"
 	)]
 	pub passphrase_file: Option<PathBuf>,
+	/// Unlocks the library with the key file that nib init --key-file made, in place of a
+	/// passphrase, for a server that nobody types at, such as a NAS. nib init, and nib init
+	/// --join, make the file, readable by you alone, with a random key, and refuse one that is
+	/// there. Anyone who reads the file has the library's keys. It never unlocks the library's
+	/// secrets. Over --passphrase-file.
+	#[arg(long, global = true, value_name = "FILE", env = "NIBKEEP_KEY_FILE")]
+	pub key_file: Option<PathBuf>,
 	/// What to do.
 	#[command(subcommand)]
 	pub command: Command,
 }
 
 impl Cli {
+	/// The file that unlocks the library in place of a passphrase typed, if one is given: a
+	/// key file over a passphrase file.
+	fn given(&self) -> Option<Given<'_>> {
+		self.key_file
+			.as_deref()
+			.map(Given::Key)
+			.or(self.passphrase_file.as_deref().map(Given::Passphrase))
+	}
+
 	/// How the endpoint of nib starts: on the home network, taking connections at the port
 	/// that the command asks for, or only making them, from any free port.
 	fn network(&self, accept: bool) -> nibkeep_node::NetworkOptions {
@@ -130,8 +151,58 @@ impl Cli {
 			discovery: true,
 			port: (port != 0).then_some(port),
 			accept,
+			direct: true,
 		}
 	}
+}
+
+/// A link that a command that shows a code shows beside it, which reaches this device from
+/// another network.
+#[derive(Debug, Args)]
+pub struct LinkArgs {
+	/// Shows a link beside the code too, which reaches this device from another network,
+	/// through a relay: give the link as you like, and the code apart from it, such as by a
+	/// call. This device waits at the relay while it shows the code.
+	#[arg(long)]
+	pub link: bool,
+	/// With --link, the relay that the link names, `https://` and its host, such as
+	/// `https://relay.example.org`. Without it, the one that this device states with nib
+	/// device address, or else the newest that your other devices state.
+	#[arg(long, value_name = "https://HOST", value_parser = parse_relay, requires = "link")]
+	pub relay: Option<nibkeep_node::Relay>,
+}
+
+impl LinkArgs {
+	/// The link that `library` shows beside a code of `kind`, if one is asked for.
+	fn of(
+		&self,
+		library: &Library,
+		kind: nibkeep_node::LinkKind,
+	) -> Result<Option<nibkeep_node::Link>, CliError> {
+		if !self.link {
+			return Ok(None);
+		}
+		Ok(Some(library.link_for(kind, self.relay.clone())?))
+	}
+}
+
+/// What `nib space join` takes.
+#[derive(Debug, Args)]
+pub struct SpaceJoin {
+	/// The code, as nib space invite shows it.
+	pub code: PairingCode,
+	/// The link that nib space invite --link shows beside the code, which reaches that
+	/// device from another network: this device connects there instead of looking for it on
+	/// its network.
+	#[arg(long, value_name = "LINK", value_parser = parse_link)]
+	pub link: Option<nibkeep_node::Link>,
+	/// Agrees, without asking, to be the person whom the invitation names you.
+	#[arg(long)]
+	pub yes: bool,
+	/// Gives the space to that device of yours too, by its name or ID, as nib space new --on
+	/// does; give it once for each.
+	#[arg(long = "on", value_name = "DEVICE")]
+	pub on: Vec<String>,
 }
 
 /// The UDP port that a command takes connections on.
@@ -177,7 +248,10 @@ const OVERVIEW: &[(&str, &[&str])] = &[
 		],
 	),
 	("Files and secrets", &["file", "policy", "secret"]),
-	("Devices and sharing", &["sync", "device", "space", "mcp"]),
+	(
+		"Devices and sharing",
+		&["sync", "device", "space", "mailbox", "mcp"],
+	),
 	("Plugins", &["plugin"]),
 	("Safekeeping", &["backup", "recovery", "purges"]),
 ];
@@ -331,8 +405,8 @@ pub enum Command {
 		#[arg(long)]
 		device: Option<String>,
 		/// Protects the library's keys with a passphrase instead of the platform's keystore.
-		/// Giving it makes a library.
-		#[arg(long)]
+		/// Giving it makes a library. Not with --key-file.
+		#[arg(long, conflicts_with = "key_file")]
 		passphrase: bool,
 		/// The languages you read, ranked, such as `en, *-Latn, ru`: English first, then
 		/// anything in the Latin script, then Russian. Without it, the system's. Giving it
@@ -345,9 +419,14 @@ pub enum Command {
 		)]
 		languages: Option<Languages>,
 		/// Joins the library of another device of yours, which shows this code: nib device
-		/// pair shows it there. Both devices must be on the same network.
+		/// pair shows it there. Both devices must be on the same network, but with --link.
 		#[arg(long, value_name = "CODE", value_parser = parse_code, conflicts_with = "name")]
 		join: Option<PairingCode>,
+		/// With --join, the link that nib device pair --link shows beside the code, which
+		/// reaches that device from another network: this device connects there instead of
+		/// looking for it on its network.
+		#[arg(long, value_name = "LINK", value_parser = parse_link, requires = "join")]
+		link: Option<nibkeep_node::Link>,
 		/// With --join, asks the device that shows the code for the library's secrets too,
 		/// with a passphrase of their own here, asked for twice before the code is used. It
 		/// gives them if its secrets are unlocked, as nib device pair --give-secrets does;
@@ -730,6 +809,19 @@ pub enum Command {
 		#[command(subcommand)]
 		command: DeviceCommand,
 	},
+	/// Works with mailboxes, where devices leave changes for each other.
+	///
+	/// Through a mailbox, your devices, and the members of your spaces, sync when they are
+	/// never online at the same time. A mailbox is a store on a relay, which a relay's operator opens for you with a link.
+	/// Your devices leave your spaces' changes and files there sealed, as on a backup: the
+	/// relay holds no keys, and reads none of it. They sync with it as with each other, every
+	/// few minutes while one syncs for all, and as nib sync runs. A space names at most two
+	/// mailboxes, which only its admins choose.
+	Mailbox {
+		/// What to do with mailboxes.
+		#[command(subcommand)]
+		command: mailboxes::MailboxCommand,
+	},
 	/// Works with your backups on drives and network shares.
 	///
 	/// A backup is a folder on a USB drive, a drive kept away from home, or a network share,
@@ -745,8 +837,8 @@ pub enum Command {
 	///
 	/// A recovery code is on paper, and brings the library back when every device is lost,
 	/// from a backup, or when this computer's library no longer unlocks. It holds keys and no
-	/// data. Whoever has the code and a backup reads everything, so keep it as safely as a
-	/// passport.
+	/// data. Whoever has the code and a backup, or knows your mailbox's relay, reads
+	/// everything, so keep it as safely as a passport.
 	Recovery {
 		/// What to do with recovery codes.
 		#[command(subcommand)]
@@ -1179,8 +1271,8 @@ pub enum SpaceCommand {
 	///
 	/// It shows a code to give to nib space join on their device, which then gets the space
 	/// and syncs it with yours. The code works once, for ten minutes, and both devices must
-	/// be on the same network. It shows who asks to join before they are added, and asks
-	/// you to confirm, but with --yes.
+	/// be on the same network, but with --link. It shows who asks to join before they are
+	/// added, and asks you to confirm, but with --yes.
 	Invite {
 		/// The space, by its name or the start of its ID.
 		space: String,
@@ -1194,6 +1286,9 @@ pub enum SpaceCommand {
 		/// Adds whoever joins with the code, without asking.
 		#[arg(long)]
 		yes: bool,
+		/// A link beside the code.
+		#[command(flatten)]
+		link: LinkArgs,
 		/// The port to take the connection on.
 		#[command(flatten)]
 		port: Port,
@@ -1203,17 +1298,7 @@ pub enum SpaceCommand {
 	/// Their device shows the code: this device gets the space, and those of your other
 	/// devices that take new spaces get it when they sync. If the invitation names the
 	/// person in the space whom you are, it asks whether you are.
-	Join {
-		/// The code, as nib space invite shows it.
-		code: PairingCode,
-		/// Agrees, without asking, to be the person whom the invitation names you.
-		#[arg(long)]
-		yes: bool,
-		/// Gives the space to that device of yours too, by its name or ID, as nib space new
-		/// --on does; give it once for each.
-		#[arg(long = "on", value_name = "DEVICE")]
-		on: Vec<String>,
-	},
+	Join(SpaceJoin),
 	/// Says whether a space allows AI agents, or sets it as an admin.
 	///
 	/// An AI agent's copy of the library is listed there, by nib device pair --ai-agent
@@ -1473,19 +1558,21 @@ pub enum RecoveryCommand {
 	/// Brings your library back on this computer with your recovery code.
 	///
 	/// nib asks for the code, after you lost your devices, or the means to unlock them. The
-	/// library comes from the backup or the library in the folder given, or without one,
+	/// library comes from the backup or the library in the folder given, from your mailbox,
+	/// by the link that you wrote down with the code, or without either,
 	/// from the library here, in the current folder or the one --library names, which no
 	/// longer unlocks, as after a forgotten passphrase. This computer becomes a new device of
 	/// yours, and your other devices are revoked, but those you keep: unless --keep names
 	/// them, nib asks about each where it can ask, at a terminal and without --json, and
 	/// otherwise revokes every one. A library here that no longer unlocks is replaced, and
 	/// its old folder set aside for you to delete; a library elsewhere is left as it was. A
-	/// backup must have been updated since the code was made. If the code holds your secrets,
+	/// backup must have been updated, and a mailbox synced with, since the code was made. If the code holds your secrets,
 	/// nib asks twice for a passphrase for them here, not the library's.
 	Restore {
-		/// The backup, or the folder of a library, to bring the library back from.
-		#[arg(value_name = "SOURCE")]
-		source: Option<PathBuf>,
+		/// The backup, or the folder of a library, to bring the library back from, or the
+		/// link of your mailbox's relay, which starts with nibkeep:recover/.
+		#[arg(value_name = "SOURCE", value_parser = PathBufValueParser::new().try_map(restore_source))]
+		source: Option<RestoreSource>,
 		/// Keeps a device of yours that you still have, rather than revoke it as lost, by its
 		/// name or ID, or an AI agent by its name, as nib device list showed them; give it
 		/// once for each. Then nib asks about no other device. The library that no longer
@@ -1627,9 +1714,9 @@ pub enum DeviceCommand {
 	///
 	/// It shows a code to give to nib init --join on the device, which then gets a copy of
 	/// the library. The code works for ten minutes, three wrong tries end it, and both
-	/// devices must be on the same network. A computer gets every space of this device's,
-	/// and takes the spaces made later; a phone, with --phone, gets your personal space
-	/// alone, and asks before it takes a space made later. The new device gets no secrets,
+	/// devices must be on the same network, but with --link. A computer gets every space of
+	/// this device's, and takes the spaces made later; a phone, with --phone, gets your
+	/// personal space alone, and asks before it takes a space made later. The new device gets no secrets,
 	/// but with --give-secrets.
 	Pair {
 		/// Adds a copy of the library for an AI agent instead, named after it, such as
@@ -1655,6 +1742,9 @@ pub enum DeviceCommand {
 		/// the code.
 		#[arg(long, conflicts_with = "ai_agent")]
 		give_secrets: bool,
+		/// A link beside the code.
+		#[command(flatten)]
+		link: LinkArgs,
 		/// The port to take the connection on.
 		#[command(flatten)]
 		port: Port,
@@ -1662,7 +1752,8 @@ pub enum DeviceCommand {
 	/// Lists your devices: the copies of the library on them.
 	///
 	/// Each copy is kept by an app; those revoked are listed too, with how many of their
-	/// changes wait for review.
+	/// changes wait for review. After the list comes this device's endpoint ID, by which a
+	/// relay that forwards only for the devices it lists names it.
 	List,
 	/// Revokes a device of yours, such as a lost phone.
 	///
@@ -1725,6 +1816,28 @@ pub enum DeviceCommand {
 		/// it, and by each app's copy for itself.
 		#[arg(long, value_enum, value_name = "take|ask")]
 		new_spaces: Option<NewSpacesArg>,
+	},
+	/// Says where other devices reach this one over the Internet.
+	///
+	/// Your other devices, and the members of your spaces, connect there when they do not
+	/// find this device on their network. Give up to four addresses, each a host and a port:
+	/// a name, such as `nas.example.org:53300`, or an IP address, such as `203.0.113.7:53300`
+	/// or `[2001:db8::7]:53300`. Give them only on a device that takes connections there,
+	/// such as a NAS whose router forwards the port to it. A device that no other can reach
+	/// at an address of its own, such as one behind a router that forwards no port, gives a
+	/// relay instead, or beside them: `https://` and its host, such as
+	/// `https://relay.example.org`, with a port after a colon if it is not 443. This device
+	/// keeps a connection to its relay, and the others reach it through there; the relay
+	/// passes on what they send, which it cannot read. Every member of a space that this
+	/// device holds sees them. Without entries, it says those that this device states;
+	/// --clear takes them all away.
+	Address {
+		/// The addresses, each a host and a port, and at most one relay.
+		#[arg(value_name = "HOST:PORT|https://HOST", conflicts_with = "clear")]
+		addresses: Vec<String>,
+		/// Takes the addresses and the relay away.
+		#[arg(long)]
+		clear: bool,
 	},
 	/// Lists the changes of revoked devices that were set aside.
 	///
@@ -2580,17 +2693,53 @@ pub enum CliError {
 	/// The passphrase is empty.
 	#[error("the passphrase is empty")]
 	EmptyPassphrase,
-	/// The file that gives the passphrase cannot be read.
-	#[error("the passphrase file {} cannot be read: {error}", path.display())]
-	PassphraseFile {
+	/// The file that gives the passphrase, or the key file, cannot be read.
+	#[error("the {what} {} cannot be read: {error}", path.display())]
+	UnlockingFile {
+		/// What the file is: a passphrase file or a key file.
+		what: &'static str,
 		/// The file.
 		path: PathBuf,
 		/// Why not.
 		error: io::Error,
 	},
-	/// The file that gives the passphrase can be read by others.
-	#[error("others can read the passphrase file {}; make it yours alone, such as with chmod 600", .0.display())]
-	PassphraseFileOpen(PathBuf),
+	/// The file that gives the passphrase, or the key file, can be read by others.
+	#[error("others can read the {what} {}; make it yours alone, such as with chmod 600", path.display())]
+	UnlockingFileOpen {
+		/// What the file is: a passphrase file or a key file.
+		what: &'static str,
+		/// The file.
+		path: PathBuf,
+	},
+	/// A key file to make, where a file is.
+	#[error(
+		"the key file {} is there already; nib makes a new one, and never replaces a file, which may unlock another library",
+		.0.display()
+	)]
+	KeyFileThere(PathBuf),
+	/// A key file that could not be made.
+	#[error("the key file {} cannot be made: {error}", path.display())]
+	KeyFileNotMade {
+		/// The file.
+		path: PathBuf,
+		/// Why not.
+		error: io::Error,
+	},
+	/// The secrets, asked for by a device that a key file unlocks.
+	#[error(
+		"a device that a key file unlocks never holds the library's secrets; nib init --join takes --key-file or --secrets, not both"
+	)]
+	KeyFileSecrets,
+	/// A key file for a library brought back.
+	#[error(
+		"nib recovery brings a library back under a passphrase or the keystore, not a key file; bring it back on a computer, then join the server to it with nib init --join CODE --key-file FILE"
+	)]
+	KeyFileRecovery,
+	/// A new library, with no keystore to keep its keys and nobody to type a passphrase.
+	#[error(
+		"there is no platform keystore here for the library's keys, nor a terminal to type a passphrase at; nib init --key-file FILE protects them with a new key file, as on a server, and --passphrase with a passphrase typed at a terminal"
+	)]
+	NoKeystoreToStart,
 	/// Syncing from login, for a library whose keys a passphrase protects.
 	#[error(
 		"syncing from login needs the library's keys in the keystore, as nobody is there to type a passphrase at login; nib protect puts them there"
@@ -2869,6 +3018,15 @@ pub enum CliError {
 		plugin: String,
 		/// Each, with its app, author and approval.
 		which: String,
+	},
+	/// What was given as an address of this device is no address.
+	#[error("{0}")]
+	NotAnAddress(String),
+	/// More addresses, or relays, were given than a device states.
+	#[error("a device states at most {most} addresses and one relay")]
+	TooManyAddresses {
+		/// How many a device states at most.
+		most: usize,
 	},
 	/// Whether another device takes new spaces, which only that device says.
 	#[error("only {0} says whether it takes new spaces: run nib device mark --new-spaces there")]
@@ -3225,7 +3383,7 @@ fn run_command<E: Environment>(
 		return mcp::serve(cli, environment, output);
 	}
 	if making {
-		let library = new_library(&directory, cli, environment, timings, output)?;
+		let (library, joined) = new_library(&directory, cli, environment, timings, output)?;
 		let zone = environment.time_zone();
 		let checks = output::Checks {
 			status: None,
@@ -3237,7 +3395,7 @@ fn run_command<E: Environment>(
 			&[][..],
 			&std::collections::BTreeMap::new(),
 		);
-		return output::status(status, (checks, &[], &[]), &folder, cli.json, output);
+		return output::made(status, checks, joined.as_ref(), &folder, cli.json, output);
 	}
 	take_word_on_place(&directory, &cli.command)?;
 	if let Command::Sync {
@@ -3247,12 +3405,7 @@ fn run_command<E: Environment>(
 	{
 		return at_login_command(*switch, &directory, cli, environment, timings, output);
 	}
-	let opened = open(
-		&directory,
-		cli.passphrase_file.as_deref(),
-		environment,
-		timings,
-	);
+	let opened = open(&directory, cli.given(), environment, timings);
 	let mut library = opened.map_err(|error| opened_error(error, &directory))?;
 	check_found(&library, &found, cli, environment)?;
 	if library.told_of_syncing()? {
@@ -3294,6 +3447,9 @@ fn run_command<E: Environment>(
 		),
 		Command::Migrate { yes } => {
 			migrate_command(&mut library, *yes, cli.json, environment, output)
+		}
+		Command::Mailbox { command } => {
+			mailboxes::command(&mut library, command, cli, environment, output)
 		}
 		_ => library_command(&mut library, cli, &folder, environment, timings, output),
 	};
@@ -3820,13 +3976,51 @@ const PAIRING_MINUTES: u64 = 10;
 /// How long a new device looks for the one that shows its code.
 const FIND_SPONSOR: Duration = Duration::from_mins(1);
 
+/// How long a device that shows a code with a link waits for the link's relay to answer,
+/// before it shows the code all the same.
+const RELAY_WAIT: Duration = Duration::from_secs(10);
+
+/// Has the endpoint of a device that shows a code wait at the link's relay, if there is a
+/// link, and tells if the relay does not answer, or does not forward for this device: the code
+/// still works on this network.
+fn wait_at_link<E: Environment>(
+	network: &nibkeep_node::Network,
+	link: Option<&nibkeep_node::Link>,
+	environment: &mut E,
+) -> Result<(), CliError> {
+	let Some(link) = link else {
+		return Ok(());
+	};
+	nibkeep_node::keep_link_relay(network, link)?;
+	if let Some(relay) = &link.addresses.relay
+		&& let Err(why) = network.wait_for_relay(RELAY_WAIT)
+	{
+		environment.note(&relay_away_note(&relay.to_string(), &why));
+	}
+	Ok(())
+}
+
+/// What a link's relay that this device is away from means for the device that is given the
+/// link.
+fn relay_away_note(relay: &str, away: &nibkeep_node::RelayAway) -> String {
+	match away {
+		nibkeep_node::RelayAway::Refused(reason) => format!(
+			"the relay {relay} does not forward for this device ({reason}): a device away from this network cannot reach this one through it"
+		),
+		nibkeep_node::RelayAway::NotReached(why) => format!(
+			"the relay {relay} does not answer ({why}): a device away from this network may not reach this one through it"
+		),
+	}
+}
+
 /// Runs `nib device pair`: shows a code, and waits for a new device, or an AI agent's
 /// replica, to pair with it and to sync for the first time.
 fn pair_command<E: Environment>(
 	library: &mut Library,
-	((ai_agent, spaces, give_secrets), device): (
+	((ai_agent, spaces, give_secrets), device, link): (
 		(Option<&str>, &[nibkeep_base::SpaceId], bool),
 		&nibkeep_node::NewDevice,
+		&LinkArgs,
 	),
 	cli: &Cli,
 	environment: &mut E,
@@ -3839,6 +4033,8 @@ fn pair_command<E: Environment>(
 	if ai_agent.is_none() {
 		library.check_new_device(device)?;
 	}
+	// Where the link names, before a code is shown.
+	let link = link.of(library, nibkeep_node::LinkKind::Pair)?;
 	// Unlocked first, the secrets are given to a new device that asks for them.
 	if give_secrets {
 		unlock_secrets(library, false, environment, timings)?;
@@ -3849,8 +4045,14 @@ fn pair_command<E: Environment>(
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	let mut link = link;
+	if let Some(link) = link.as_mut() {
+		nibkeep_node::give_guest_pass(library, &network, link, &clock(environment));
+	}
+	// It waits at the link's relay, through which the new device reaches it.
+	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
-	output::pairing_code(&code, PAIRING_MINUTES, json, output)?;
+	output::pairing_code((&code, link.as_ref()), PAIRING_MINUTES, json, output)?;
 	let now = clock(environment);
 	// Each try that fails before the code matched shows as the code waits on; one that cannot
 	// be shown stops nothing.
@@ -3883,7 +4085,34 @@ fn pair_command<E: Environment>(
 		),
 	};
 	library.lock_secrets();
-	output::paired(&paired?, json, printing.into_inner())
+	let paired = paired?;
+	let through = synced_mailboxes_after_joining(library, &network, environment);
+	output::paired(&paired, &through, json, printing.into_inner())
+}
+
+/// Syncs with the mailboxes that the library uses once a device paired with it, or a member
+/// joined one of its spaces, so that an owner device names the new device to them at once
+/// ([sync, section 8]), and it can use them from its first sync, whether or not this device is
+/// online then. The joining is done whatever comes of it: a failure to read which mailboxes
+/// the library uses shows at its next sync.
+///
+/// [sync, section 8]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes
+fn synced_mailboxes_after_joining<E: Environment>(
+	library: &mut Library,
+	network: &nibkeep_node::Network,
+	environment: &mut E,
+) -> Vec<nibkeep_node::MailboxSyncedWith> {
+	let Ok(records) = library.sync_records(UnwrapErr(SysRng)) else {
+		return Vec::new();
+	};
+	nibkeep_node::sync_with_mailboxes(
+		library,
+		network,
+		Some(&records),
+		&clock(environment),
+		environment.rng(),
+	)
+	.unwrap_or_default()
 }
 
 /// Runs `nib device`.
@@ -3903,7 +4132,11 @@ fn device_command<E: Environment>(
 			let holder = records.and_then(|records| records.holder().ok().flatten());
 			let zone = environment.time_zone();
 			let synced = (holder.as_ref(), recorded.as_ref());
-			let replicas = library.replicas()?;
+			let mut replicas = library.replicas()?;
+			// This replica's endpoint ID, which its record states only once it has synced.
+			for replica in replicas.iter_mut().filter(|replica| replica.this) {
+				replica.endpoint = Some(library.endpoint());
+			}
 			let this = replicas
 				.iter()
 				.find(|replica| replica.this)
@@ -3917,6 +4150,7 @@ fn device_command<E: Environment>(
 			phone,
 			spaces,
 			give_secrets,
+			link,
 			..
 		} => {
 			let mut chosen = Vec::new();
@@ -3930,7 +4164,7 @@ fn device_command<E: Environment>(
 			let pairing = (ai_agent.as_deref(), &chosen[..], *give_secrets);
 			pair_command(
 				library,
-				(pairing, &device),
+				(pairing, &device, link),
 				cli,
 				environment,
 				timings,
@@ -3946,6 +4180,23 @@ fn device_command<E: Environment>(
 			output,
 		),
 		DeviceCommand::Mark { .. } => mark_command(library, command, cli.json, environment, output),
+		DeviceCommand::Address { addresses, clear } => {
+			let entries = addresses
+				.iter()
+				.map(|entry| entry.parse::<nibkeep_node::Entry>())
+				.collect::<Result<Vec<_>, _>>()
+				.map_err(|error| CliError::NotAnAddress(error.to_string()))?;
+			let given = nibkeep_node::Addresses::from_entries(entries).map_err(|_| {
+				CliError::TooManyAddresses {
+					most: nibkeep_node::MOST_ADDRESSES,
+				}
+			})?;
+			if *clear || !given.is_empty() {
+				let now = environment.now();
+				library.state_addresses(&given, now, environment.rng())?;
+			}
+			output::addresses(&library.own_addresses()?, cli.json, output)
+		}
 		DeviceCommand::Review => output::set_aside(
 			&library.set_aside()?,
 			&library.replicas()?,
@@ -4218,8 +4469,9 @@ fn sync_command<E: Environment>(
 	let json = cli.json;
 	// A device that sees itself revoked still syncs: a revocation it learns of may set that
 	// one aside.
-	// Without another device, there is nothing to look for on the network.
-	if library.peers()?.is_empty() {
+	// Without another device, or a mailbox, there is nothing to sync with.
+	let alone = library.peers()?.is_empty();
+	if alone && library.mailboxes_in_use()?.is_empty() {
 		return Err(NodeError::NoOtherReplicas.into());
 	}
 	// A program that syncs this device for all is asked to sync now; one that holds the role
@@ -4243,10 +4495,23 @@ fn sync_command<E: Environment>(
 	// It only connects, so that a device that connects to it learns at once to wait for
 	// another that answers, with nib sync --serve.
 	let network = library.network(cli.network(false))?;
-	output::progress("Looking for your other devices…", json, output)?;
 	let now = clock(environment);
-	let synced = nibkeep_node::sync_with_others(library, &network, wait, &now, environment.rng())?;
-	output::synced_with(&synced, json, output)?;
+	let synced = if alone {
+		Vec::new()
+	} else {
+		output::progress("Looking for your other devices…", json, output)?;
+		nibkeep_node::sync_with_others(library, &network, wait, &now, environment.rng())?
+	};
+	// Then the mailboxes, which hold what devices that are away left there.
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	let through = nibkeep_node::sync_with_mailboxes(
+		library,
+		&network,
+		Some(&records),
+		&now,
+		environment.rng(),
+	)?;
+	output::synced_with_all((&synced, &through), json, output)?;
 	// None found: they may be away, or kept out.
 	if !synced.is_empty()
 		&& synced
@@ -4258,17 +4523,18 @@ fn sync_command<E: Environment>(
 	if library.is_revoked()? {
 		return Err(NodeError::Revoked.into());
 	}
-	// A device not found is away, as a library's devices often are, and gets the changes
-	// once it syncs with one that has them: only a device found that could not be synced
-	// with fails the sync.
+	// A device not found, or not reached at its addresses, is away, as a library's devices
+	// often are, and gets the changes once it syncs with one that has them: only a device
+	// found that could not be synced with fails the sync.
 	let failed = synced
 		.iter()
 		.filter(|with| {
-			with.synced
-				.as_ref()
-				.is_err_and(|error| !matches!(error, NodeError::NotFound))
+			with.synced.as_ref().is_err_and(|error| {
+				!matches!(error, NodeError::NotFound | NodeError::NotReached { .. })
+			})
 		})
-		.count();
+		.count()
+		+ through.iter().filter(|with| with.synced.is_err()).count();
 	match failed {
 		0 => Ok(()),
 		failed => Err(CliError::SyncsFailed(failed)),
@@ -4356,7 +4622,9 @@ fn ask_to_sync<E: Environment>(
 	library.catch_up()?;
 	let peers = library.peers()?;
 	let synced = records.synced_since(asked)?;
-	let failed = output::asked(&peers, &synced, json, output)?;
+	let used = library.mailboxes_in_use()?;
+	let through = records.mailboxes_synced_since(asked)?;
+	let failed = output::asked((&peers, &synced), (&used, &through), json, output)?;
 	if !peers.is_empty() && peers.iter().all(|peer| !synced.contains_key(&peer.id)) {
 		note_firewall_blocks(environment);
 	}
@@ -4373,14 +4641,32 @@ fn ask_to_sync<E: Environment>(
 enum Making<'a> {
 	/// A new library, `nib init`, with the user's name, if given, and languages.
 	New(Option<&'a str>, Option<&'a Languages>),
-	/// A copy of a library on another device, `nib init --join`, and whether to ask for its
-	/// secrets.
-	Join(&'a PairingCode, bool),
+	/// A copy of a library on another device, `nib init --join`, at the link given, if one
+	/// is, and whether to ask for its secrets.
+	Join(&'a PairingCode, Option<&'a nibkeep_node::Link>, bool),
 	/// The library brought back with a recovery code, `nib recovery restore`, from a source,
 	/// keeping these devices.
-	Recover(Option<&'a Path>, &'a [String]),
+	Recover(Option<&'a RestoreSource>, &'a [String]),
 	/// A device of its own from a copy, `nib recovery from-copy`.
 	FromCopy,
+}
+
+/// Makes the key file that `--key-file` names, if it does, for the library that `making`
+/// makes: only for a library of its own, and never with the secrets.
+fn make_key_file_for<'a, E: Environment>(
+	making: &Making<'_>,
+	path: Option<&'a Path>,
+	environment: &mut E,
+) -> Result<Option<&'a Path>, CliError> {
+	match (making, path) {
+		(_, None) => Ok(None),
+		(Making::Join(_, _, true), Some(_)) => Err(CliError::KeyFileSecrets),
+		(Making::Recover(..) | Making::FromCopy, Some(_)) => Err(CliError::KeyFileRecovery),
+		(Making::New(..) | Making::Join(..), Some(path)) => {
+			make_key_file(path, environment)?;
+			Ok(Some(path))
+		}
+	}
 }
 
 /// Runs `nib init` that makes a library or joins one, or `nib recovery` that brings one back,
@@ -4391,7 +4677,7 @@ fn new_library<E: Environment>(
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
-) -> Result<Library, CliError> {
+) -> Result<(Library, Option<output::Joined>), CliError> {
 	let (making, device, passphrase, allow_fat) = match &cli.command {
 		Command::Init {
 			name,
@@ -4399,12 +4685,13 @@ fn new_library<E: Environment>(
 			passphrase,
 			languages,
 			join,
+			link,
 			secrets,
 			allow_fat,
 			..
 		} => {
 			let making = match (join, name) {
-				(Some(code), _) => Making::Join(code, *secrets),
+				(Some(code), _) => Making::Join(code, link.as_ref(), *secrets),
 				(None, name) => Making::New(name.as_deref(), languages.as_ref()),
 			};
 			(making, device.as_deref(), *passphrase, *allow_fat)
@@ -4412,7 +4699,7 @@ fn new_library<E: Environment>(
 		Command::Recovery {
 			command: RecoveryCommand::Restore { source, keep, new },
 		} => (
-			Making::Recover(source.as_deref(), keep),
+			Making::Recover(source.as_ref(), keep),
 			new.device.as_deref(),
 			new.passphrase,
 			new.allow_fat,
@@ -4437,11 +4724,14 @@ fn new_library<E: Environment>(
 	) {
 		Library::check_place(directory).map_err(|error| no_journal(error.into(), directory))?;
 	}
-	let protection = (passphrase, cli.passphrase_file.as_deref());
-	match making {
-		Making::Join(code, secrets) => join_command(
+	let made_key = make_key_file_for(&making, cli.key_file.as_deref(), environment)?;
+	let there = Library::protection(directory).is_ok();
+	let protection = (passphrase, cli.given());
+	let mut joined = None;
+	let made = match making {
+		Making::Join(code, link, secrets) => join_command(
 			directory,
-			(code, device, secrets),
+			(code, link, device, secrets),
 			protection,
 			cli,
 			environment,
@@ -4463,7 +4753,11 @@ fn new_library<E: Environment>(
 			environment,
 			timings,
 			output,
-		),
+		)
+		.map(|(library, mailboxes)| {
+			joined = Some(mailboxes);
+			library
+		}),
 		Making::FromCopy => from_copy_command(
 			directory,
 			device,
@@ -4474,7 +4768,15 @@ fn new_library<E: Environment>(
 			output,
 		),
 	}
-	.map_err(|error| no_journal(error, directory))
+	.map_err(|error| no_journal(error, directory));
+	// A key file that protects no new library goes, so that trying again makes it anew.
+	if made.is_err()
+		&& let Some(path) = made_key
+		&& (there || Library::protection(directory).is_err())
+	{
+		let _ = std::fs::remove_file(path);
+	}
+	made.map(|library| (library, joined))
 }
 
 /// Runs `nib sync --at-login on` or `off`: turns syncing this library from login on or off
@@ -4713,8 +5015,13 @@ fn serve_command<E: Environment>(
 /// library here, and syncs with it.
 fn join_command<E: Environment>(
 	directory: &Path,
-	(code, device, secrets): (&PairingCode, Option<&str>, bool),
-	(passphrase, file): (bool, Option<&Path>),
+	(code, link, device, secrets): (
+		&PairingCode,
+		Option<&nibkeep_node::Link>,
+		Option<&str>,
+		bool,
+	),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -4763,18 +5070,29 @@ fn join_command<E: Environment>(
 		joining = joining.asking_for_secrets(protection, environment.rng());
 	}
 	let network = joining.network(cli.network(false))?;
-	output::progress("Looking for the device that shows the code…", json, output)?;
+	output::looking(link, json, output)?;
 	let now = clock(environment);
-	let joined = nibkeep_node::join(
-		directory,
-		joining,
-		&network,
-		code,
-		&protection,
-		FIND_SPONSOR,
-		&now,
-		environment.rng(),
-	)
+	let joined = match link {
+		Some(link) => nibkeep_node::join_by_link(
+			directory,
+			joining,
+			&network,
+			(code, link),
+			&protection,
+			&now,
+			environment.rng(),
+		),
+		None => nibkeep_node::join(
+			directory,
+			joining,
+			&network,
+			code,
+			&protection,
+			FIND_SPONSOR,
+			&now,
+			environment.rng(),
+		),
+	}
 	.map_err(|error| match error {
 		error @ NodeError::Keys(KeysError::Keystore(_)) => CliError::Keystore(error),
 		other => CliError::Node(other),
@@ -4903,7 +5221,7 @@ fn from_copy_secrets_command<E: Environment>(
 fn from_copy_command<E: Environment>(
 	directory: &Path,
 	device: Option<&str>,
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
@@ -4991,28 +5309,54 @@ fn from_copy_command<E: Environment>(
 	Ok(library)
 }
 
+/// What `nib recovery restore` brings a library back from, as given.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RestoreSource {
+	/// The folder of a backup or of a library.
+	Folder(PathBuf),
+	/// The relay that keeps a mailbox of the person's.
+	Relay(nibkeep_node::mailbox::RecoveryLink),
+}
+
+/// Reads the source of a recovery from the command line: a link of NibKeep's, or else a
+/// folder.
+fn restore_source(given: PathBuf) -> Result<RestoreSource, NodeError> {
+	match given.to_str() {
+		Some(text) if text.trim_start().starts_with("nibkeep:") => {
+			nibkeep_node::read_recovery_link(text).map(RestoreSource::Relay)
+		}
+		_ => Ok(RestoreSource::Folder(given)),
+	}
+}
+
 /// Runs `nib recovery restore`: brings the library back on this computer, as a new device of
-/// the person's, from the backup or the library in `source`, or else the library here, and
-/// the recovery code that the person types, checked against the source before anything else
-/// is asked; the other devices are revoked, but those that `keep` names, or else those that
-/// the person says they still have.
+/// the person's, from the backup or the library in `source`, the mailboxes of theirs at the
+/// relay that it names, or else the library here, and the recovery code that the person
+/// types, checked against the source before anything else is asked; the other devices are
+/// revoked, but those that `keep` names, or else those that the person says they still have.
+/// Then the new device takes its place at the person's mailboxes, by the code: how that went
+/// comes with the library, which is whole whatever it is.
 fn recover_command<E: Environment>(
 	directory: &Path,
-	(source, device, keep): (Option<&Path>, Option<&str>, &[String]),
-	(passphrase, file): (bool, Option<&Path>),
+	(source, device, keep): (Option<&RestoreSource>, Option<&str>, &[String]),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	cli: &Cli,
 	environment: &mut E,
 	timings: &mut Timings,
 	output: &mut dyn Write,
-) -> Result<Library, CliError> {
+) -> Result<(Library, output::Joined), CliError> {
 	// Without a source, the library here, which no longer unlocks.
-	let source = match source {
-		Some(source) => absolute(source, environment)?,
-		None => directory.to_owned(),
+	let folder = match source {
+		Some(RestoreSource::Folder(folder)) => Some(absolute(folder, environment)?),
+		Some(RestoreSource::Relay(_)) => None,
+		None => Some(directory.to_owned()),
 	};
 	// Before anything is asked: a library here stays, but for what a recovery cut short left,
 	// or the library that the recovery replaces.
-	let replaces = Library::exists(directory) && Library::recovery_replaces(directory, &source);
+	let replaces = Library::exists(directory)
+		&& folder
+			.as_deref()
+			.is_some_and(|folder| Library::recovery_replaces(directory, folder));
 	if Library::exists(directory) && !replaces {
 		match Library::protection(directory) {
 			Err(NodeError::Copied | NodeError::RecoveryCutShort) => {}
@@ -5033,7 +5377,15 @@ fn recover_command<E: Environment>(
 		return Err(CliError::StillUnlocks);
 	}
 	let code = typed_recovery_code("Your recovery code: ", environment, cli.json, output)?;
-	Library::check_recovery_source(&source, &code)?;
+	let network;
+	let source: RecoverySource<'_> = match (&folder, source) {
+		(None, Some(RestoreSource::Relay(link))) => {
+			network = nibkeep_node::recovery_network(environment.rng())?;
+			RecoverySource::Relay(RecoveryRelay::new(&network, link)?)
+		}
+		(folder, _) => folder.as_deref().unwrap_or(directory).into(),
+	};
+	Library::check_recovery_source(source.clone(), &code)?;
 	let device = device_name(device, environment);
 	let new_passphrase = new_passphrase((passphrase, file), environment, timings)?;
 	let protection = match &new_passphrase {
@@ -5046,7 +5398,7 @@ fn recover_command<E: Environment>(
 	let now = clock(environment);
 	let mut recovering = Library::start_recovery(
 		directory,
-		(&source, &code),
+		(source, &code),
 		joining,
 		&protection,
 		&now,
@@ -5079,7 +5431,8 @@ fn recover_command<E: Environment>(
 		nibkeep_node::RecoveredFrom::Library {
 			set_aside, folder, ..
 		} => folder_size(set_aside.as_ref().unwrap_or(folder)),
-		nibkeep_node::RecoveredFrom::Backup { .. } => 0,
+		nibkeep_node::RecoveredFrom::Backup { .. }
+		| nibkeep_node::RecoveredFrom::Mailboxes { .. } => 0,
 	};
 	output::recovered(
 		&recovered,
@@ -5087,7 +5440,10 @@ fn recover_command<E: Environment>(
 		cli.json,
 		output,
 	)?;
-	Ok(library)
+	// The library is back, whatever becomes of this.
+	let joined = mailboxes::join_own(&mut library, &code, environment);
+	output::joined_after_recovery(&joined, cli.json, output)?;
+	Ok((library, joined))
 }
 
 /// The replicas of the person's other devices that a recovery keeps: those of the devices
@@ -5273,6 +5629,18 @@ fn device_name<E: Environment>(given: Option<&str>, environment: &E) -> String {
 		},
 		str::to_owned,
 	)
+}
+
+/// Reads a link to pair or to invite from the command line.
+fn parse_link(text: &str) -> Result<nibkeep_node::Link, String> {
+	text.parse()
+		.map_err(|error: nibkeep_node::NotALink| error.to_string())
+}
+
+/// Reads a relay, `https://` and its host, from the command line.
+fn parse_relay(text: &str) -> Result<nibkeep_node::Relay, String> {
+	text.parse()
+		.map_err(|error: nibkeep_node::NotAnAddress| error.to_string())
 }
 
 /// Reads a pairing code from the command line.
@@ -5785,7 +6153,7 @@ fn show_added(
 fn init_command<E: Environment>(
 	directory: &Path,
 	(name, device, languages): (Option<&str>, Option<&str>, Option<&Languages>),
-	passphrase: (bool, Option<&Path>),
+	passphrase: (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -7671,7 +8039,8 @@ fn recovery_new_command<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let code = RecoveryCode::generate(environment.rng());
-	output::recovery_shown(&code, json, output)?;
+	let mailboxes = recovery_mailboxes(library)?;
+	output::recovery_shown(&code, &mailboxes, json, output)?;
 	// With --json, a program asked: the person confirms the code another time.
 	let mut stands = None;
 	for _ in 0..if json { 0 } else { CODE_TRIES } {
@@ -7703,7 +8072,17 @@ fn recovery_new_command<E: Environment>(
 	};
 	let codes = library.recovery_codes()?;
 	let made = (stands.as_ref(), output::CodeSecrets::of(here, true));
-	output::recovery_made(&code, made, (&replaced, &codes), json, output)
+	output::recovery_made(&code, made, (&replaced, &codes, &mailboxes), json, output)
+}
+
+/// The person's mailboxes that a recovery code brings the library back from, with the codes
+/// that each opens to, as this device's last sync with it left it.
+fn recovery_mailboxes(library: &Library) -> Result<Vec<RecoveryMailbox>, CliError> {
+	if library.mailboxes_in_use()?.is_empty() {
+		return Ok(Vec::new());
+	}
+	let records = library.sync_records(UnwrapErr(SysRng))?;
+	Ok(library.recovery_mailboxes(&records)?)
 }
 
 /// Runs `nib recovery`.
@@ -7769,11 +8148,14 @@ fn recovery_command<E: Environment>(
 				library.revoke_replaced_recovery_codes(at_once, now, environment.rng())?;
 			let codes = library.recovery_codes()?;
 			let told = (already, output::CodeSecrets::of(here, made_here));
-			output::recovery_confirmed(&named, told, (&replaced, &codes), json, output)
+			let mailboxes = recovery_mailboxes(library)?;
+			let others = (replaced.as_slice(), codes.as_slice(), mailboxes.as_slice());
+			output::recovery_confirmed(&named, told, others, json, output)
 		}
 		RecoveryCommand::List => {
 			let zone = environment.time_zone();
-			output::recovery_list(&library.recovery_codes()?, &zone, json, output)
+			let codes = (library.recovery_codes()?, recovery_mailboxes(library)?);
+			output::recovery_list((&codes.0, &codes.1), &zone, json, output)
 		}
 		RecoveryCommand::Check { .. } => {
 			let code = typed_recovery_code(TYPE_IT, environment, json, output)?;
@@ -9338,6 +9720,7 @@ fn space_command<E: Environment>(
 			role,
 			person,
 			yes,
+			link,
 			..
 		} => {
 			let space = library.find_space(space)?;
@@ -9350,12 +9733,9 @@ fn space_command<E: Environment>(
 				role: role.role(),
 				person,
 			};
-			invite_command(library, (&invitation, *yes), cli, environment, output)
+			invite_command(library, (&invitation, *yes, link), cli, environment, output)
 		}
-		SpaceCommand::Join { code, yes, on } => {
-			let also = devices_named(library, on)?;
-			join_space_command(library, (code, *yes, &also), cli, environment, output)
-		}
+		SpaceCommand::Join(join) => join_space_command(library, join, cli, environment, output),
 		SpaceCommand::AiAgents { space, switch } => {
 			let space = library.find_space(space)?;
 			if let Some(switch) = switch {
@@ -9907,7 +10287,7 @@ const INVITATION_MINUTES: u64 = 10;
 /// the person confirms, or at once with `confirmed`, as a member of `space` with `role`.
 fn invite_command<E: Environment>(
 	library: &mut Library,
-	(invitation, confirmed): (&nibkeep_node::Invitation, bool),
+	(invitation, confirmed, link): (&nibkeep_node::Invitation, bool, &LinkArgs),
 	cli: &Cli,
 	environment: &mut E,
 	output: &mut dyn Write,
@@ -9923,15 +10303,22 @@ fn invite_command<E: Environment>(
 		.space_name(space)?
 		.unwrap_or_else(|| space.to_string());
 	let suggest = role != MemberRole::Admin && library.suggests_second_admin(space)?;
+	// Before showing a code: where the link names.
+	let link = link.of(library, nibkeep_node::LinkKind::Invite)?;
 	// The program that syncs this device stops its endpoint while this one invites; nib
 	// stops waiting for it only as it ends.
 	let _borrowed =
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let code = PairingCode::generate(environment.rng());
 	let network = library.network(cli.network(true))?;
+	let mut link = link;
+	if let Some(link) = link.as_mut() {
+		nibkeep_node::give_guest_pass(library, &network, link, &clock(environment));
+	}
+	wait_at_link(&network, link.as_ref(), environment)?;
 	output::port_taken(&network, json, output)?;
 	output::invitation_code(
-		&code,
+		(&code, link.as_ref()),
 		(&name, role),
 		(INVITATION_MINUTES, suggest),
 		json,
@@ -9970,39 +10357,60 @@ fn invite_command<E: Environment>(
 	);
 	match invited {
 		Err(NodeError::Declined) if unasked => Err(CliError::UnconfirmedInvite),
-		invited => output::invited(&invited?, (&name, role), json, printing.into_inner()),
+		invited => {
+			let invited = invited?;
+			let through = synced_mailboxes_after_joining(library, &network, environment);
+			output::invited(
+				&invited,
+				&through,
+				(&name, role),
+				json,
+				printing.into_inner(),
+			)
+		}
 	}
 }
 
-/// Runs `nib space join`: joins the space that the device showing `code` invites to, and, if
-/// the invitation names the person whom the user is, links them once they agree, or at once
-/// with `confirmed`.
+/// Runs `nib space join`: joins the space that the device showing the code invites to, at the
+/// link if one is given, and, if the invitation names the person whom the user is, links them
+/// once they agree, or at once with --yes.
 fn join_space_command<E: Environment>(
 	library: &mut Library,
-	(code, confirmed, also): (&PairingCode, bool, &[EntityId]),
+	join: &SpaceJoin,
 	cli: &Cli,
 	environment: &mut E,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let json = cli.json;
+	let (code, link, confirmed) = (&join.code, join.link.as_ref(), join.yes);
+	let also = devices_named(library, &join.on)?;
 	library.check_not_ai_agent("join spaces")?;
 	let _borrowed =
 		nibkeep_node::borrow_network(library, &AtomicBool::new(false), UnwrapErr(SysRng))?;
 	let network = library.network(cli.network(false))?;
-	output::progress("Looking for the device that shows the code…", json, output)?;
+	output::looking(link, json, output)?;
 	let now = clock(environment);
-	let joined = nibkeep_node::join_space(
-		library,
-		&network,
-		code,
-		FIND_SPONSOR,
-		&now,
-		environment.rng(),
-	)?;
+	let joined = match link {
+		Some(link) => nibkeep_node::join_space_by_link(
+			library,
+			&network,
+			(code, link),
+			&now,
+			environment.rng(),
+		),
+		None => nibkeep_node::join_space(
+			library,
+			&network,
+			code,
+			FIND_SPONSOR,
+			&now,
+			environment.rng(),
+		),
+	}?;
 	// The devices of the person's chosen besides those that take new spaces.
 	if !also.is_empty() {
 		let now = environment.now();
-		library.give_space(joined.space, also, now, environment.rng())?;
+		library.give_space(joined.space, &also, now, environment.rng())?;
 	}
 	let linked = match &joined.person {
 		None => None,
@@ -10049,7 +10457,7 @@ fn no_journal(error: CliError, directory: &Path) -> CliError {
 fn init<E: Environment>(
 	directory: &Path,
 	new: &NewLibrary<'_>,
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -10078,32 +10486,74 @@ fn init<E: Environment>(
 	}
 }
 
-/// The passphrase in the first line of a file, which nobody else may be able to read.
 /// The passphrase that protects a new library's keys, where the person asked for one with
 /// `passphrase` or in `file`, or this computer has no keystore: read from the file, or
-/// asked for twice. `None` for the keystore.
+/// asked for twice. `None` for the keystore. Without a keystore, a passphrase that cannot
+/// be asked for, as with no terminal, is [`CliError::NoKeystoreToStart`].
 fn new_passphrase<E: Environment>(
-	(passphrase, file): (bool, Option<&Path>),
+	(passphrase, file): (bool, Option<Given<'_>>),
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Option<zeroize::Zeroizing<String>>, CliError> {
-	if !(passphrase || file.is_some() || !environment.keystore()) {
+	let asked_for = passphrase || file.is_some();
+	if !asked_for && environment.keystore() {
 		return Ok(None);
 	}
 	Ok(Some(match file {
-		Some(file) => passphrase_in(file)?,
+		Some(file) => file.read()?,
 		None => ask_twice(
 			environment,
 			timings,
 			("A passphrase for the library: ", "The passphrase again: "),
 			(|| CliError::EmptyPassphrase, || CliError::PassphrasesDiffer),
-		)?,
+		)
+		.map_err(|error| match error {
+			CliError::Io(_) if !asked_for => CliError::NoKeystoreToStart,
+			other => other,
+		})?,
 	}))
 }
 
-fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
+/// A file that gives what unlocks a library's keys, in place of a passphrase typed.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Given<'a> {
+	/// A passphrase file, which the person wrote: `--passphrase-file`.
+	Passphrase(&'a Path),
+	/// A key file, which `nib init --key-file` wrote: `--key-file`.
+	Key(&'a Path),
+}
+
+impl Given<'_> {
+	/// What the file is, as errors name it.
+	fn what(self) -> &'static str {
+		match self {
+			Self::Passphrase(_) => "passphrase file",
+			Self::Key(_) => "key file",
+		}
+	}
+
+	/// What unlocks the keys: the first line of the file, which nobody else may be able to
+	/// read.
+	fn read(self) -> Result<zeroize::Zeroizing<String>, CliError> {
+		let (Self::Passphrase(path) | Self::Key(path)) = self;
+		read_unlocking(path, self.what())
+	}
+}
+
+/// Reads the key in a key file, which `nib init --key-file` wrote, and which nobody else
+/// may be able to read: for `nibsync --service`.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be read, others can read it, or it is empty.
+pub fn read_key_file(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
+	Given::Key(path).read()
+}
+
+fn read_unlocking(path: &Path, what: &'static str) -> Result<zeroize::Zeroizing<String>, CliError> {
 	use std::io::Read;
-	let unreadable = |error: io::Error| CliError::PassphraseFile {
+	let unreadable = |error: io::Error| CliError::UnlockingFile {
+		what,
 		path: path.to_owned(),
 		error,
 	};
@@ -10113,7 +10563,10 @@ fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
 	{
 		use std::os::unix::fs::PermissionsExt;
 		if metadata.permissions().mode() & 0o077 != 0 {
-			return Err(CliError::PassphraseFileOpen(path.to_owned()));
+			return Err(CliError::UnlockingFileOpen {
+				what,
+				path: path.to_owned(),
+			});
 		}
 	}
 	// Room for all of it at once, so that growing leaves no copies behind.
@@ -10126,6 +10579,66 @@ fn passphrase_in(path: &Path) -> Result<zeroize::Zeroizing<String>, CliError> {
 		return Err(CliError::EmptyPassphrase);
 	}
 	Ok(text)
+}
+
+/// How many random bytes a key file holds: 256 bits, written as 64 hexadecimal digits.
+const KEY_FILE_BYTES: usize = 32;
+
+/// Makes a key file at `path`, readable by its owner alone, with a new random key, which
+/// then protects a new library's keys as a passphrase would. Refuses a file that is there.
+/// The file and its folder are synchronized, as a library whose key file is lost cannot be
+/// opened.
+fn make_key_file<E: Environment>(path: &Path, environment: &mut E) -> Result<(), CliError> {
+	use nibkeep_crypto::rand_core::Rng as _;
+	use std::fmt::Write as _;
+	let mut bytes = zeroize::Zeroizing::new([0; KEY_FILE_BYTES]);
+	environment.rng().fill_bytes(&mut bytes[..]);
+	// Room for all of it at once, so that growing leaves no copies behind.
+	let mut text = zeroize::Zeroizing::new(String::with_capacity(2 * KEY_FILE_BYTES + 1));
+	for byte in bytes.iter() {
+		let _ = write!(text, "{byte:02x}");
+	}
+	text.push('\n');
+	let mut options = std::fs::OpenOptions::new();
+	options.write(true).create_new(true);
+	#[cfg(unix)]
+	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+	let not_made = |error: io::Error| match error.kind() {
+		io::ErrorKind::AlreadyExists => CliError::KeyFileThere(path.to_owned()),
+		_ => CliError::KeyFileNotMade {
+			path: path.to_owned(),
+			error,
+		},
+	};
+	let mut file = options.open(path).map_err(not_made)?;
+	let written = file
+		.write_all(text.as_bytes())
+		.and_then(|()| file.sync_all())
+		.and_then(|()| synchronize_folder(path));
+	if let Err(error) = written {
+		drop(file);
+		let _ = std::fs::remove_file(path);
+		return Err(not_made(error));
+	}
+	Ok(())
+}
+
+/// Synchronizes the folder that holds `path`, so that a new file in it stays after a power
+/// cut: on Unix; elsewhere, synchronizing the file is enough.
+fn synchronize_folder(path: &Path) -> io::Result<()> {
+	#[cfg(unix)]
+	{
+		let folder = match path.parent() {
+			Some(parent) if !parent.as_os_str().is_empty() => parent,
+			_ => Path::new("."),
+		};
+		std::fs::File::open(folder)?.sync_all()
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = path;
+		Ok(())
+	}
 }
 
 fn create<E: Environment>(
@@ -10143,7 +10656,7 @@ fn create<E: Environment>(
 /// Opens the library, asking for its passphrase if it has one, unless a file gives it.
 fn open<E: Environment>(
 	directory: &Path,
-	passphrase_file: Option<&Path>,
+	given: Option<Given<'_>>,
 	environment: &mut E,
 	timings: &mut Timings,
 ) -> Result<Library, CliError> {
@@ -10151,8 +10664,8 @@ fn open<E: Environment>(
 	let mut waited = Duration::ZERO;
 	let (mut library, opening) = match Library::protection(directory)? {
 		Protection::Passphrase { .. } => {
-			let passphrase = if let Some(file) = passphrase_file {
-				passphrase_in(file)?
+			let passphrase = if let Some(file) = given {
+				file.read()?
 			} else {
 				let asked = Instant::now();
 				let passphrase = environment.passphrase("Passphrase: ")?;

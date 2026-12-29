@@ -146,6 +146,7 @@ pub(crate) fn run_holder_telling(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.into_iter()
@@ -372,6 +373,7 @@ fn hold_for_a_while(
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 		known: other
 			.into_iter()
@@ -472,6 +474,7 @@ fn a_holder_for_a_while_ends_a_sync_under_way_at_its_end() {
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		})
 		.expect("starts");
 	let stop = AtomicBool::new(false);
@@ -514,6 +517,7 @@ fn a_holder_refused_by_a_device_that_only_connects_records_no_failed_sync() {
 			discovery: false,
 			port: Some(ports[1]),
 			accept: false,
+			direct: true,
 		})
 		.expect("starts");
 	network.remember(
@@ -618,6 +622,7 @@ fn background(closed: &Closed, program: &str, port: u16, other: ([u8; 32], u16))
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 	);
 	options.known = vec![(
@@ -736,6 +741,7 @@ fn a_holder_updates_a_backup_that_it_finds() {
 				discovery: false,
 				port: Some(free_port()),
 				accept: true,
+				direct: true,
 			},
 			known: Vec::new(),
 			quiet: Duration::from_millis(200),

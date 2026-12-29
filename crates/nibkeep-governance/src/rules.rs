@@ -485,6 +485,14 @@ impl Fact {
 		self.root
 	}
 
+	/// The statements that it retracts or replaces, each with the entity that the operation
+	/// is scoped to, whose statements alone it removes: `None` for an operation of the
+	/// earlier form, which removes statements of any entity.
+	#[must_use]
+	pub fn retracted(&self) -> &[(Option<EntityId>, StatementId)] {
+		&self.retracts
+	}
+
 	/// The devices' choices of the space that it states, which verify on the records they
 	/// name: each key, its choice's number and whether it holds the space.
 	#[must_use]
@@ -785,6 +793,14 @@ impl Governance {
 			(Some(first), Some(second)) => first < second,
 			_ => false,
 		}
+	}
+
+	/// When `key` was added, as decides which of two keys that revoke each other stays: of two
+	/// keys, the smaller was added before the other, as [`Governance::added_before`] says.
+	/// `None` if no listing gave it a time.
+	#[must_use]
+	pub fn added(&self, key: &KeyBytes) -> Option<&(bool, (Timestamp, ChangeId))> {
+		self.added.get(key)
 	}
 
 	/// The counting changes that make a field secret for good, if any does.

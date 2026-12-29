@@ -51,8 +51,9 @@ fn messages_go_both_ways_over_a_bound_connection() {
 	});
 }
 
-/// A peer whose TLS offers only classical key exchanges, as iroh's own provider does, finds
-/// no key exchange in common: replicas take X25519MLKEM768 alone.
+/// A peer whose TLS offers only classical key exchanges finds no key exchange in common:
+/// replicas take X25519MLKEM768 alone. It names its provider, as iroh's own offers the
+/// hybrid too where a build of iroh's relay server, as the relay's tests are, turns it on.
 #[test]
 fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 	let server = Network::start(&[5; 32], Options::LOCAL).expect("starts");
@@ -61,6 +62,10 @@ fn a_peer_without_the_hybrid_key_exchange_cannot_connect() {
 	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
 	let connected = runtime.block_on(async {
 		let classical = iroh::Endpoint::builder(iroh::endpoint::presets::Minimal)
+			.crypto_provider(std::sync::Arc::new(rustls::crypto::CryptoProvider {
+				kx_groups: vec![rustls::crypto::ring::kx_group::X25519],
+				..rustls::crypto::ring::default_provider()
+			}))
 			.secret_key(iroh::SecretKey::from_bytes(&[6; 32]))
 			.bind()
 			.await
@@ -132,6 +137,7 @@ fn endpoints_find_each_other_by_what_they_announce() {
 			discovery: true,
 			port: None,
 			accept: true,
+			direct: true,
 		},
 	)
 	.expect("starts");
@@ -141,6 +147,7 @@ fn endpoints_find_each_other_by_what_they_announce() {
 			discovery: true,
 			port: None,
 			accept: true,
+			direct: true,
 		},
 	)
 	.expect("starts");
@@ -185,6 +192,7 @@ fn an_endpoint_takes_its_port_or_the_next_free_one() {
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 	)
 	.expect("starts");
@@ -202,6 +210,7 @@ fn an_endpoint_takes_its_port_or_the_next_free_one() {
 			discovery: false,
 			port: Some(port),
 			accept: true,
+			direct: true,
 		},
 	)
 	.expect("starts all the same");
@@ -295,6 +304,7 @@ fn a_search_for_what_others_announce_passes_by_those_tried() {
 		discovery: false,
 		port: None,
 		accept: false,
+		direct: true,
 	};
 	let looking = Network::start(&[11; 32], options).expect("starts");
 	let mut found: Vec<[u8; 32]> = [12, 13]

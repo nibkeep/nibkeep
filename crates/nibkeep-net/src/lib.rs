@@ -1,30 +1,43 @@
-//! Connections between NibKeep replicas on the home network: iroh's QUIC with TLS, whose
-//! only key exchange is the post-quantum hybrid X25519MLKEM768, no relays and nothing
-//! published to DNS, and replicas found by mDNS on the interfaces of home
-//! networks alone, which announces an endpoint's key and addresses and no names. The API
-//! blocks, so that the engine stays synchronous: a [`Network`] runs its own Tokio runtime,
-//! and a [`Connection`] carries the messages of `nibkeep-sync` as its [`Transport`].
+//! Connections between NibKeep replicas: iroh's QUIC with TLS, whose only key exchange is the
+//! post-quantum hybrid X25519MLKEM768, and nothing published to DNS. Replicas find each other
+//! by mDNS on the interfaces of home networks alone, which announces an endpoint's key and
+//! addresses and no names; further away, at the addresses that they state, and through the
+//! relays that they state, which forward what QUIC sends sealed. The API blocks, so that the
+//! engine stays synchronous: a [`Network`] runs its own Tokio runtime, and a [`Connection`]
+//! carries the messages of `nibkeep-sync` as its [`Transport`].
 //!
-//! The connections are specified in `docs/spec/sync.md`, and the reasons for them are in
-//! `docs/Technical-design.md`, section 10.
+//! A relay that keeps mailboxes runs an endpoint of another kind, which speaks
+//! `nibkeep/mailbox/1` alone ([`Network::start_mailboxes`]), and serves its mailboxes there
+//! with a [`MailboxServer`].
+//!
+//! The connections are specified in `docs/spec/sync.md` and `docs/spec/mailbox.md`, and the
+//! reasons for them are in `docs/Technical-design.md`, section 10.
 
 mod discovery;
-mod kx;
+mod mailboxes;
+mod relays;
+#[cfg(feature = "testing")]
+pub mod testing;
 
 pub use discovery::home_interfaces;
+pub use mailboxes::MailboxServer;
+pub use relays::{
+	TEST_RELAY_VARIABLE, trust_test_relay, trust_test_relay_from_environment,
+	trust_test_relay_given,
+};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use iroh::address_lookup::MemoryLookup;
 use iroh::endpoint::{
-	ConnectError, ConnectOptions, ConnectingError, Connection as Quic, ConnectionError, RecvStream,
-	SendStream, TransportErrorCode, presets,
+	ConnectError, ConnectOptions, ConnectingError, Connection as Quic, ConnectionError,
+	QuicTransportConfig, RecvStream, SendStream, TransportErrorCode, presets,
 };
-use iroh::{Endpoint, EndpointAddr, EndpointId, SecretKey, TransportAddr};
+use iroh::{Endpoint, EndpointAddr, EndpointId, RelayMap, RelayMode, SecretKey, TransportAddr};
 use nibkeep_sync::{MAX_MESSAGE_LEN, Transport, TransportError};
 use tokio::runtime::Runtime;
 
@@ -37,6 +50,16 @@ const SYNC: &[u8] = b"nibkeep/sync/4";
 /// The ALPN of invitations to a space.
 const INVITE: &[u8] = b"nibkeep/invite/4";
 
+/// The ALPN of moving sealed blobs apart from a sync.
+const BLOB: &[u8] = b"nibkeep/blob/1";
+
+/// The ALPN of a relay's mailboxes, which its mailbox endpoint speaks alone.
+const MAILBOX: &[u8] = b"nibkeep/mailbox/1";
+
+/// The TLS alert that a peer sends when it speaks none of the protocols offered,
+/// `no_application_protocol`, as QUIC carries it.
+const NO_APPLICATION_PROTOCOL: u8 = 120;
+
 /// The label of the bytes exported from TLS that bind what is signed to one connection.
 const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
 
@@ -44,12 +67,32 @@ const BINDING: &[u8] = b"EXPORTER-nibkeep-2026-10";
 /// earlier name for.
 const NEWER: u32 = 1;
 
-/// How long a side waits for the next message: long enough for the other to save what it
-/// received before it answers.
+/// How long a side waits for the next message to begin: long enough for the other to save
+/// what it received before it answers.
 const RECEIVE_TIMEOUT: Duration = Duration::from_mins(5);
 
-/// How long a side that was connected to waits for the other to open its stream.
-const STREAM_TIMEOUT: Duration = Duration::from_secs(10);
+/// How long a side that was connected to waits for the other to open its stream and send its
+/// first message, whole: the side that connects speaks first, at once.
+const FIRST_MESSAGE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How long a message that has begun to come may pause: once the other side sends a message,
+/// its bytes come as fast as the link carries them.
+const STALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How many connections from endpoints that this one does not know may wait for their first
+/// message at once; others that come meanwhile are closed at once.
+pub const MOST_WAITING: usize = 64;
+
+/// How many bytes the first messages of connections from endpoints that this one does not
+/// know take at most, all together, while they come and until they are taken: room for the
+/// longest, so that strangers cannot fill the memory with messages.
+const FIRST_ROOM: u32 = 32 * 1024 * 1024;
+
+const _: () = assert!(MAX_MESSAGE_LEN <= FIRST_ROOM as usize);
+
+/// The code with which a side closes a connection that sent no first message in time, or
+/// that came while too many others waited for theirs.
+const NOT_TAKEN: u32 = 2;
 
 /// How long closing waits for the other side to read what was sent.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -66,10 +109,21 @@ pub enum Protocol {
 	Sync,
 	/// Inviting a user to a space.
 	Invite,
+	/// Moving sealed blobs apart from a sync.
+	Blob,
+	/// A replica's connection to a relay's mailboxes, which only a relay's mailbox endpoint
+	/// takes ([`Network::start_mailboxes`]).
+	Mailbox,
 }
 
 impl Protocol {
-	const ALL: [Self; 3] = [Self::Pair, Self::Sync, Self::Invite];
+	const ALL: [Self; 5] = [
+		Self::Pair,
+		Self::Sync,
+		Self::Invite,
+		Self::Blob,
+		Self::Mailbox,
+	];
 
 	/// The protocol's earlier names, by which programs of different versions find out which
 	/// of them needs an update.
@@ -78,6 +132,7 @@ impl Protocol {
 			Self::Pair => &[b"nibkeep/pair/3", b"nibkeep/pair/2"],
 			Self::Sync => &[b"nibkeep/sync/3", b"nibkeep/sync/2"],
 			Self::Invite => &[b"nibkeep/invite/3", b"nibkeep/invite/2"],
+			Self::Blob | Self::Mailbox => &[],
 		}
 	}
 
@@ -86,6 +141,8 @@ impl Protocol {
 			Self::Pair => PAIR,
 			Self::Sync => SYNC,
 			Self::Invite => INVITE,
+			Self::Blob => BLOB,
+			Self::Mailbox => MAILBOX,
 		}
 	}
 }
@@ -110,6 +167,17 @@ pub struct Options {
 	/// Whether it takes connections; one that only connects refuses them at once, so that
 	/// a peer that connects to it learns so, rather than waiting for an answer.
 	pub accept: bool,
+	/// Whether it sends and takes packets over IP itself, as replicas do; without, only
+	/// through relays, so that peers never learn its IP addresses, as tests use to show that
+	/// a relay carries a connection. Discovery needs it.
+	pub direct: bool,
+}
+
+/// What an endpoint is: a replica's, or a relay's mailbox endpoint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Role {
+	Replica,
+	Mailboxes,
 }
 
 impl Options {
@@ -118,6 +186,7 @@ impl Options {
 		discovery: true,
 		port: Some(DEFAULT_PORT),
 		accept: true,
+		direct: true,
 	};
 
 	/// For tests: no discovery, any free port, taking connections.
@@ -125,11 +194,12 @@ impl Options {
 		discovery: false,
 		port: None,
 		accept: true,
+		direct: true,
 	};
 }
 
-/// A connection that another endpoint opened, with its stream, once its handshake is done.
-type Incoming = (Quic, SendStream, RecvStream, Protocol);
+/// A connection that another endpoint opened, with its stream, once its first message came.
+type Incoming = (Quic, SendStream, RecvStream, Protocol, Vec<u8>);
 
 /// Why networking failed.
 #[derive(Debug, thiserror::Error)]
@@ -154,6 +224,10 @@ pub enum NetError {
 	/// Nothing came in time.
 	#[error("no device answered in time")]
 	Timeout,
+	/// The other endpoint does not speak the protocol, as a relay's mailbox endpoint speaks
+	/// its own alone.
+	#[error("the other device does not speak this protocol")]
+	Unsupported,
 }
 
 pub(crate) fn start_error(error: impl std::fmt::Display) -> NetError {
@@ -177,11 +251,19 @@ fn connecting_error(error: ConnectError) -> NetError {
 	};
 	if closed.is_some_and(refused) {
 		NetError::Refused
+	} else if closed.is_some_and(unsupported) {
+		NetError::Unsupported
 	} else if closed.is_some_and(newer) {
 		NetError::Newer
 	} else {
 		connect_error(error)
 	}
+}
+
+/// Whether a connection ended as the other endpoint speaks none of the protocols offered.
+fn unsupported(error: &ConnectionError) -> bool {
+	matches!(error, ConnectionError::ConnectionClosed(close)
+		if close.error_code == TransportErrorCode::crypto(NO_APPLICATION_PROTOCOL))
 }
 
 /// Whether a connection ended as the program at its other end is newer.
@@ -196,8 +278,38 @@ fn refused(error: &ConnectionError) -> bool {
 		if close.error_code == TransportErrorCode::CONNECTION_REFUSED)
 }
 
+/// How an endpoint stands with its home relay.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RelayState {
+	/// It is not connected yet, and no try failed.
+	Connecting,
+	/// It is connected, so its peers reach it there.
+	Connected,
+	/// The relay answers, but does not forward for this endpoint, with the reason that the
+	/// relay gives, as one that forwards only for the devices that its operator lists; the
+	/// endpoint tries again, as the operator may list it meanwhile.
+	Refused(String),
+	/// It is not connected, as the last try failed, with why; it tries again.
+	Failed(String),
+}
+
+/// Why an endpoint is not connected to its home relay.
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum RelayAway {
+	/// The relay answers, but does not forward for this endpoint, with the reason that the
+	/// relay gives.
+	#[error("it does not forward for this device: {0}")]
+	Refused(String),
+	/// The relay was not reached, with why, as far as the endpoint knows.
+	#[error("{0}")]
+	NotReached(String),
+}
+
 /// What mDNS found: each endpoint seen on the network, with what it announces.
 pub(crate) type Seen = Arc<Mutex<BTreeMap<[u8; 32], Option<String>>>>;
+
+/// The endpoints that this one knows, as [`Network::know`] says.
+type Known = Arc<RwLock<BTreeSet<[u8; 32]>>>;
 
 /// This replica's endpoint on the network, which connects to others and takes their
 /// connections.
@@ -217,14 +329,25 @@ pub struct Network {
 	port: Option<u16>,
 	/// The port asked for, and why it could not be had, if the endpoint took another.
 	port_refused: Option<(u16, String)>,
+	/// The endpoints that may call it, whose connections wait for their first message
+	/// beside any number of others.
+	callers: Known,
+	/// Its home relay, as given and as iroh takes it, which it keeps a connection to.
+	home: Mutex<Option<(String, iroh::RelayUrl)>>,
 }
 
-/// The names of the protocols that an endpoint takes connections by, the earlier ones last,
-/// so that two programs of this version never agree on one of those.
+/// The names of the protocols that a replica's endpoint takes connections by, the earlier
+/// ones last, so that two programs of this version never agree on one of those.
 fn alpns() -> Vec<Vec<u8>> {
-	let current = Protocol::ALL.map(|protocol| protocol.alpn().to_vec());
-	let earlier = Protocol::ALL.into_iter().flat_map(earlier_alpns);
-	current.into_iter().chain(earlier).collect()
+	let protocols = [
+		Protocol::Pair,
+		Protocol::Sync,
+		Protocol::Invite,
+		Protocol::Blob,
+	];
+	let current = protocols.iter().map(|protocol| protocol.alpn().to_vec());
+	let earlier = protocols.iter().copied().flat_map(earlier_alpns);
+	current.chain(earlier).collect()
 }
 
 /// The earlier names of a protocol.
@@ -237,13 +360,22 @@ fn earlier_alpns(protocol: Protocol) -> Vec<Vec<u8>> {
 const WAITING_CONNECTIONS: usize = 16;
 
 /// Takes in the connections that others open, doing each handshake on its own, until the
-/// endpoint closes; or refuses them all, without `queue`.
-async fn take_in(endpoint: Endpoint, queue: Option<tokio::sync::mpsc::Sender<Incoming>>) {
+/// endpoint closes; or refuses them all, without `queue`. A connection is taken once its
+/// first message came, within [`FIRST_MESSAGE_TIMEOUT`]; one from an endpoint not `known`
+/// waits only while fewer than [`MOST_WAITING`] such do.
+async fn take_in(
+	endpoint: Endpoint,
+	queue: Option<tokio::sync::mpsc::Sender<Incoming>>,
+	known: Known,
+) {
+	let waiting = Arc::new(tokio::sync::Semaphore::new(MOST_WAITING));
+	let room = Arc::new(tokio::sync::Semaphore::new(FIRST_ROOM as usize));
 	while let Some(incoming) = endpoint.accept().await {
 		let Some(queue) = queue.clone() else {
 			incoming.refuse();
 			continue;
 		};
+		let (known, waiting, room) = (known.clone(), waiting.clone(), room.clone());
 		tokio::spawn(async move {
 			let Ok(accepting) = incoming.accept() else {
 				return;
@@ -251,21 +383,124 @@ async fn take_in(endpoint: Endpoint, queue: Option<tokio::sync::mpsc::Sender<Inc
 			let Ok(quic) = accepting.await else {
 				return;
 			};
-			let known = Protocol::ALL
+			let named = Protocol::ALL
 				.into_iter()
 				.find(|protocol| protocol.alpn() == quic.alpn());
-			let Some(protocol) = known else {
+			let Some(protocol) = named else {
 				// An older program, which knows an earlier name alone.
 				quic.close(NEWER.into(), b"a newer version");
 				return;
 			};
-			if let Ok(Ok((send, receive))) =
-				tokio::time::timeout(STREAM_TIMEOUT, quic.accept_bi()).await
-			{
-				let _ = queue.send((quic, send, receive, protocol)).await;
+			let peer = *quic.remote_id().as_bytes();
+			let is_known = known
+				.read()
+				.unwrap_or_else(PoisonError::into_inner)
+				.contains(&peer);
+			let place = if is_known {
+				None
+			} else if let Ok(place) = waiting.try_acquire_owned() {
+				Some(place)
+			} else {
+				quic.close(NOT_TAKEN.into(), b"too many connections wait");
+				return;
+			};
+			let first = tokio::time::timeout(FIRST_MESSAGE_TIMEOUT, async {
+				let (send, mut receive) = quic.accept_bi().await.ok()?;
+				let length = read_length(&mut receive, false).await.ok()??;
+				let (first, share) = if place.is_some() {
+					read_first(&mut receive, length, &room).await?
+				} else {
+					let mut first = vec![0; length as usize];
+					read_part(&mut receive, &mut first, false).await.ok()?;
+					(first, None)
+				};
+				Some((send, receive, first, share))
+			})
+			.await;
+			match first {
+				// It keeps its place, and its share of the room, while it waits to be taken.
+				Ok(Some((send, receive, first, share))) => {
+					let _ = queue.send((quic, send, receive, protocol, first)).await;
+					drop(share);
+				}
+				_ => quic.close(NOT_TAKEN.into(), b"no first message in time"),
 			}
+			drop(place);
 		});
 	}
+}
+
+/// How many bytes of a first message from an endpoint not known come at a time, each part
+/// taking its share of the room only once the part before it came.
+const FIRST_PART: u32 = 64 * 1024;
+
+/// Reads the first message, `length` bytes long, of a connection from an endpoint not known
+/// off `stream`, taking its share of `room` part by part as the bytes come: so that only
+/// what was sent takes room, not what a length announces. `None` if it fails or the room
+/// is closed.
+async fn read_first(
+	stream: &mut RecvStream,
+	length: u32,
+	room: &Arc<tokio::sync::Semaphore>,
+) -> Option<(Vec<u8>, Option<tokio::sync::OwnedSemaphorePermit>)> {
+	let mut first = Vec::new();
+	let mut share: Option<tokio::sync::OwnedSemaphorePermit> = None;
+	let mut left = length;
+	while left > 0 {
+		let part = left.min(FIRST_PART);
+		let taken = room.clone().acquire_many_owned(part).await.ok()?;
+		match &mut share {
+			Some(share) => share.merge(taken),
+			None => share = Some(taken),
+		}
+		let start = first.len();
+		first.resize(start + part as usize, 0);
+		read_part(stream, &mut first[start..], false).await.ok()?;
+		left -= part;
+	}
+	Some((first, share))
+}
+
+/// Reads `buffer` whole off `stream`, waiting at most [`STALL_TIMEOUT`] for each part of it,
+/// but for its first byte if `first_waits`. `Ok(false)` if the stream ended before that
+/// byte, where it may end.
+async fn read_part(
+	stream: &mut RecvStream,
+	buffer: &mut [u8],
+	first_waits: bool,
+) -> Result<bool, String> {
+	let mut filled = 0;
+	while filled < buffer.len() {
+		let read = stream.read(&mut buffer[filled..]);
+		let read = if filled == 0 && first_waits {
+			read.await
+		} else {
+			tokio::time::timeout(STALL_TIMEOUT, read)
+				.await
+				.map_err(|_| "the other device stopped sending in the middle of a message")?
+		};
+		match read.map_err(|error| error.to_string())? {
+			Some(count) => filled += count,
+			None if filled == 0 && first_waits => return Ok(false),
+			None => return Err("the stream ended in the middle of a message".to_owned()),
+		}
+	}
+	Ok(true)
+}
+
+/// Reads the next message's length off `stream`: `None` where the stream ended, as it may
+/// between messages. Only its first byte waits as long as the other side takes to begin it,
+/// if `first_waits`.
+async fn read_length(stream: &mut RecvStream, first_waits: bool) -> Result<Option<u32>, String> {
+	let mut length = [0; 4];
+	if !read_part(stream, &mut length, first_waits).await? {
+		return Ok(None);
+	}
+	let length = u32::from_be_bytes(length);
+	if usize::try_from(length).map_or(true, |length| length > MAX_MESSAGE_LEN) {
+		return Err("a message too long".to_owned());
+	}
+	Ok(Some(length))
 }
 
 impl Network {
@@ -275,25 +510,74 @@ impl Network {
 	///
 	/// Returns an error if the runtime or the endpoint cannot start.
 	pub fn start(secret: &[u8; 32], options: Options) -> Result<Self, NetError> {
+		Self::launch(secret, options, Role::Replica)
+	}
+
+	/// Starts a relay's mailbox endpoint with the 32-byte secret of its key: it takes
+	/// connections that speak `nibkeep/mailbox/1`, and no other, at exactly `port` on every
+	/// address, or at any free port with `None`, as in tests. It finds no one, and keeps no
+	/// relay; [`MailboxServer`] serves its connections.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the runtime or the endpoint cannot start, as when another program
+	/// has the port.
+	pub fn start_mailboxes(secret: &[u8; 32], port: Option<u16>) -> Result<Self, NetError> {
+		let options = Options {
+			discovery: false,
+			port,
+			accept: true,
+			direct: true,
+		};
+		Self::launch(secret, options, Role::Mailboxes)
+	}
+
+	fn launch(secret: &[u8; 32], options: Options, role: Role) -> Result<Self, NetError> {
 		let runtime = tokio::runtime::Builder::new_multi_thread()
 			.worker_threads(2)
 			.thread_name("nibkeep-net")
 			.enable_all()
 			.build()
 			.map_err(start_error)?;
+		if options.discovery && !options.direct {
+			return Err(NetError::Start(
+				"discovery needs an endpoint that connects directly".to_owned(),
+			));
+		}
 		let seen: Seen = Arc::default();
 		let known = MemoryLookup::new();
 		let endpoint = runtime.block_on(async {
+			// No relay of its own until it is given one; a peer's relay it reaches all the
+			// same, and its certificate chains to the public roots, or to a test relay's.
 			let builder = || {
-				Endpoint::builder(presets::Minimal)
-					.crypto_provider(kx::provider())
+				let builder = Endpoint::builder(presets::Minimal)
+					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(secret))
-					.alpns(alpns())
+					.alpns(match role {
+						Role::Replica => alpns(),
+						Role::Mailboxes => vec![MAILBOX.to_vec()],
+					})
 					.address_lookup(known.clone())
+					.transport_config(one_stream())
+					.relay_mode(RelayMode::Custom(RelayMap::empty()))
+					.ca_tls_config(relays::roots());
+				if options.direct {
+					builder
+				} else {
+					builder.clear_ip_transports()
+				}
 			};
+			if !options.direct {
+				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
+			}
 			let Some(first) = options.port else {
 				return Ok::<_, NetError>((builder().bind().await.map_err(start_error)?, None));
 			};
+			// A relay's mailbox endpoint is at the port that its links name, or nowhere.
+			if role == Role::Mailboxes {
+				let bound = at(builder(), first).map_err(start_error)?.bind().await;
+				return Ok((bound.map_err(start_error)?, None));
+			}
 			// The first free of the ports from the one asked for, as other libraries of the
 			// computer may have taken some, so that one firewall rule lets them all through.
 			let mut refused = None;
@@ -320,7 +604,8 @@ impl Network {
 		} else {
 			(None, None)
 		};
-		runtime.spawn(take_in(endpoint.clone(), queue));
+		let known_endpoints = Known::default();
+		runtime.spawn(take_in(endpoint.clone(), queue, known_endpoints.clone()));
 		let discovery = if options.discovery {
 			// The port it took, which is another than the one asked for if that was taken.
 			let port =
@@ -343,7 +628,135 @@ impl Network {
 			discovery,
 			port,
 			port_refused,
+			callers: known_endpoints,
+			home: Mutex::new(None),
 		})
+	}
+
+	/// Takes `relay` as its home relay, in place of any other, or none: it keeps a connection
+	/// to it, through which its peers reach it. `relay` is `https://` and a host, with a port
+	/// after a colon where it is not 443.
+	///
+	/// # Errors
+	///
+	/// Returns an error if `relay` does not read as a relay.
+	pub fn set_relay(&self, relay: Option<&str>) -> Result<(), NetError> {
+		let relay = relay
+			.map(|text| relays::parse(text).map(|url| (text.to_owned(), url)))
+			.transpose()?;
+		let mut home = self.home.lock().unwrap_or_else(PoisonError::into_inner);
+		if home.as_ref().map(|(text, _)| text) == relay.as_ref().map(|(text, _)| text) {
+			return Ok(());
+		}
+		self.runtime.block_on(async {
+			if let Some((_, old)) = home.as_ref() {
+				self.endpoint.remove_relay(old).await;
+			}
+			if let Some((_, url)) = &relay {
+				self.endpoint
+					.insert_relay(url.clone(), Arc::new(relays::config(url)))
+					.await;
+			}
+		});
+		*home = relay;
+		Ok(())
+	}
+
+	/// Its home relay, as it was given, if it has one.
+	#[must_use]
+	pub fn relay(&self) -> Option<String> {
+		self.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.as_ref()
+			.map(|(text, _)| text.clone())
+	}
+
+	/// Its home relay, as it was given, and how the endpoint stands with it, if it has one.
+	#[must_use]
+	pub fn relay_state(&self) -> Option<(String, RelayState)> {
+		use iroh::Watcher as _;
+		let (text, url) = self
+			.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.clone()?;
+		let statuses = self.endpoint.home_relay_status().get();
+		let status = statuses.iter().find(|status| *status.url() == url);
+		let state = match status {
+			Some(status) if status.is_connected() => RelayState::Connected,
+			Some(status) => match (status.auth_denied_reason(), status.last_error()) {
+				(Some(reason), _) => RelayState::Refused(relays::reason(reason)),
+				(None, Some(error)) => RelayState::Failed(error.to_string()),
+				(None, None) => RelayState::Connecting,
+			},
+			// iroh takes a relay as its home once it has measured it: one that does not
+			// answer is never taken.
+			None => RelayState::Connecting,
+		};
+		Some((text, state))
+	}
+
+	/// Waits up to `timeout` until the endpoint is connected to its home relay.
+	///
+	/// # Errors
+	///
+	/// Returns why it is not, as the last try to reach the relay failed, if it is not by
+	/// then, or has no relay. A relay that refuses it is waited for as long, as it may take
+	/// the endpoint meanwhile.
+	pub fn wait_for_relay(&self, timeout: Duration) -> Result<(), RelayAway> {
+		let started = Instant::now();
+		// Of the last try that ended: another may be under way when the time is up.
+		let mut why = RelayAway::NotReached("the relay did not answer in time".to_owned());
+		loop {
+			match self.relay_state() {
+				None => return Err(RelayAway::NotReached("it has no relay".to_owned())),
+				Some((_, RelayState::Connected)) => return Ok(()),
+				Some((_, RelayState::Refused(reason))) => why = RelayAway::Refused(reason),
+				Some((_, RelayState::Failed(error))) => why = RelayAway::NotReached(error),
+				Some((_, RelayState::Connecting)) => {}
+			}
+			if started.elapsed() >= timeout {
+				return Err(why);
+			}
+			std::thread::sleep(LOOK_EVERY);
+		}
+	}
+
+	/// Asks `relay`, `https://` and a host, whether it refuses to forward for this endpoint,
+	/// for up to `timeout`: the reason that the relay gives, or `None` if it forwards, was not
+	/// reached, or does not read as a relay. A connection through a relay that refuses only
+	/// ends without an answer, and iroh tells why of the home relay alone, so this asks any
+	/// other by connecting to it once more as this endpoint. Where the relay does forward, the
+	/// endpoint's own connection to it waits aside for that moment: so this is for after a
+	/// connection through the relay failed.
+	#[must_use]
+	pub fn relay_refusal(&self, relay: &str, timeout: Duration) -> Option<String> {
+		let url = relays::parse(relay).ok()?;
+		let home = self
+			.home
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+			.as_ref()
+			.is_some_and(|(_, home)| *home == url);
+		if home {
+			return match self.relay_state() {
+				Some((_, RelayState::Refused(reason))) => Some(reason),
+				_ => None,
+			};
+		}
+		let resolver = self.endpoint.dns_resolver().ok()?.clone();
+		let secret = self.endpoint.secret_key().clone();
+		self.runtime
+			.block_on(relays::refusal(url, secret, resolver, timeout))
+	}
+
+	/// Tells the endpoint which others it knows, such as those of the replicas that its
+	/// library syncs with: a connection from one of them waits for its first message however
+	/// many others do, while one from an endpoint not among them waits only while fewer than
+	/// [`MOST_WAITING`] such do, and is closed at once otherwise.
+	pub fn know(&self, endpoints: BTreeSet<[u8; 32]>) {
+		*self.callers.write().unwrap_or_else(PoisonError::into_inner) = endpoints;
 	}
 
 	/// The IPv4 port it takes connections on.
@@ -505,8 +918,32 @@ impl Network {
 		protocol: Protocol,
 		timeout: Duration,
 	) -> Result<Connection, NetError> {
+		self.connect_through(peer, addresses, None, protocol, timeout)
+	}
+
+	/// Connects to an endpoint at these addresses and through its relay, `https://` and a
+	/// host, all at once: the relay forwards what QUIC sends, sealed, and iroh makes the
+	/// connection direct where it can. A relay that does not read as one is passed over, as
+	/// an entry of another form is, and the addresses are tried all the same.
+	///
+	/// # Errors
+	///
+	/// As [`Network::connect`].
+	pub fn connect_through(
+		&self,
+		peer: [u8; 32],
+		addresses: &[SocketAddr],
+		relay: Option<&str>,
+		protocol: Protocol,
+		timeout: Duration,
+	) -> Result<Connection, NetError> {
 		let id = EndpointId::from_bytes(&peer).map_err(connect_error)?;
-		let addresses = addresses.iter().copied().map(TransportAddr::Ip);
+		let relay = relay.and_then(|relay| relays::parse(relay).ok());
+		let addresses = addresses
+			.iter()
+			.copied()
+			.map(TransportAddr::Ip)
+			.chain(relay.map(TransportAddr::Relay));
 		self.connect_to(EndpointAddr::from_parts(id, addresses), protocol, timeout)
 	}
 
@@ -552,6 +989,21 @@ impl Network {
 		)
 	}
 
+	/// Connects to a relay's mailbox endpoint, `relay`, at these addresses, through no relay,
+	/// speaking `nibkeep/mailbox/1`.
+	///
+	/// # Errors
+	///
+	/// As [`Network::connect`].
+	pub fn connect_mailbox(
+		&self,
+		relay: [u8; 32],
+		addresses: &[SocketAddr],
+		timeout: Duration,
+	) -> Result<Connection, NetError> {
+		self.connect_through(relay, addresses, None, Protocol::Mailbox, timeout)
+	}
+
 	/// Closes every connection of the endpoint at once, and takes no more: a sync under
 	/// way on one fails at its next message, as when the other device went. It tells the
 	/// other endpoints, without waiting for them; the endpoint goes once dropped.
@@ -560,6 +1012,13 @@ impl Network {
 		self.runtime.spawn(async move {
 			let _ = tokio::time::timeout(CLOSE_TIMEOUT, endpoint.close()).await;
 		});
+	}
+
+	/// Whether the endpoint was closed ([`Self::close_connections`]): it connects to none
+	/// any more.
+	#[must_use]
+	pub fn is_closed(&self) -> bool {
+		self.endpoint.is_closed()
 	}
 
 	/// Waits for another endpoint to connect, for up to `timeout`, or for as long as it
@@ -588,16 +1047,28 @@ impl Network {
 				.ok_or_else(|| NetError::Connect("the endpoint was closed".to_owned()))
 		})?;
 		accepted
-			.map(|(quic, send, receive, protocol)| {
-				Connection::new(
+			.map(|(quic, send, receive, protocol, first)| {
+				let mut connection = Connection::new(
 					self.runtime.clone(),
 					self.endpoint(),
 					(quic, send, receive),
 					protocol,
-				)
+				)?;
+				connection.pending = Some(first);
+				Ok(connection)
 			})
 			.transpose()
 	}
+}
+
+/// The transport's settings: the side that connects may open one bidirectional stream at a
+/// time, and no other, so that a connection holds at most one stream's worth of what was
+/// sent and not yet read.
+fn one_stream() -> QuicTransportConfig {
+	QuicTransportConfig::builder()
+		.max_concurrent_bidi_streams(1_u32.into())
+		.max_concurrent_uni_streams(0_u32.into())
+		.build()
 }
 
 /// A builder that binds `port` on every interface, IPv6 too where there is IPv6.
@@ -628,12 +1099,14 @@ pub struct Connection {
 	runtime: Arc<Runtime>,
 	quic: Quic,
 	send: SendStream,
+	/// The first message, which came before the connection was taken, until it is received.
+	pending: Option<Vec<u8>>,
 	/// The messages that came, read off the stream as soon as they come, so that the
 	/// connection holds no data unread while this side saves what came before; each with
 	/// its share of the room it takes.
 	received: tokio::sync::mpsc::UnboundedReceiver<Result<Received, String>>,
 	/// What reads the messages off the stream.
-	reader: tokio::task::JoinHandle<()>,
+	reader: Reader,
 	protocol: Protocol,
 	binding: [u8; 32],
 	own: [u8; 32],
@@ -645,6 +1118,16 @@ pub struct Connection {
 	failure: Option<String>,
 }
 
+/// What reads a connection's messages off its stream, which stops once this goes, so that
+/// a connection dropped unclosed, as on an error, can close.
+struct Reader(tokio::task::JoinHandle<()>);
+
+impl Drop for Reader {
+	fn drop(&mut self) {
+		self.0.abort();
+	}
+}
+
 /// How many bytes of messages that came wait to be taken, at most: room for the longest.
 const RECEIVED_ROOM: u32 = 32 * 1024 * 1024;
 
@@ -654,28 +1137,23 @@ const _: () = assert!(MAX_MESSAGE_LEN <= RECEIVED_ROOM as usize);
 type Received = (Vec<u8>, tokio::sync::OwnedSemaphorePermit);
 
 /// Reads messages off `stream` as they come, into `received`, while they take no more than
-/// `room`, until the stream ends or fails.
+/// `room`, until the stream ends or fails. A message's first byte may take as long as the
+/// other side takes to begin it; the rest of it comes without a pause of [`STALL_TIMEOUT`].
 async fn read_messages(
 	mut stream: RecvStream,
 	room: Arc<tokio::sync::Semaphore>,
 	received: tokio::sync::mpsc::UnboundedSender<Result<Received, String>>,
 ) {
 	loop {
-		let mut length = [0; 4];
-		match stream.read_exact(&mut length).await {
-			Ok(()) => {}
+		let length = match read_length(&mut stream, true).await {
+			Ok(Some(length)) => length,
 			// The end of the stream, where a message may start, is no failure.
-			Err(iroh::endpoint::ReadExactError::FinishedEarly(0)) => return,
+			Ok(None) => return,
 			Err(error) => {
-				let _ = received.send(Err(error.to_string()));
+				let _ = received.send(Err(error));
 				return;
 			}
-		}
-		let length = u32::from_be_bytes(length);
-		if usize::try_from(length).map_or(true, |length| length > MAX_MESSAGE_LEN) {
-			let _ = received.send(Err("a message too long".to_owned()));
-			return;
-		}
+		};
 		// The room a message takes is its size, within the room there is, so that one as
 		// large as the room still fits.
 		let Ok(share) = room
@@ -686,8 +1164,8 @@ async fn read_messages(
 			return;
 		};
 		let mut message = vec![0; length as usize];
-		if let Err(error) = stream.read_exact(&mut message).await {
-			let _ = received.send(Err(error.to_string()));
+		if let Err(error) = read_part(&mut stream, &mut message, false).await {
+			let _ = received.send(Err(error));
 			return;
 		}
 		if received.send(Ok((message, share))).is_err() {
@@ -709,11 +1187,12 @@ impl Connection {
 		let peer = *quic.remote_id().as_bytes();
 		let (sender, received) = tokio::sync::mpsc::unbounded_channel();
 		let room = Arc::new(tokio::sync::Semaphore::new(RECEIVED_ROOM as usize));
-		let reader = runtime.spawn(read_messages(receive, room, sender));
+		let reader = Reader(runtime.spawn(read_messages(receive, room, sender)));
 		let mut connection = Self {
 			runtime,
 			quic,
 			send,
+			pending: None,
 			received,
 			reader,
 			protocol,
@@ -763,6 +1242,14 @@ impl Connection {
 		self.peer
 	}
 
+	/// The first message of a connection that another endpoint opened, which came before the
+	/// connection was taken, until it is received: so that this side can tell who calls
+	/// before it does anything else.
+	#[must_use]
+	pub fn first_message(&self) -> Option<&[u8]> {
+		self.pending.as_deref()
+	}
+
 	/// Ends the connection, once the other side has read what this side sent, or after a
 	/// few seconds.
 	pub fn close(mut self) {
@@ -778,12 +1265,33 @@ impl Connection {
 			self.quic.close(0_u32.into(), b"done");
 		});
 	}
-}
 
-impl Drop for Connection {
-	fn drop(&mut self) {
-		// A connection dropped unclosed, as on an error, stops reading, which lets it close.
-		self.reader.abort();
+	/// Sends `message` as the last, and ends the connection as [`Connection::close`] does,
+	/// without waiting for it: for a side that refuses a connection at once, and goes on.
+	pub fn end_with(self, message: &[u8]) {
+		let Self {
+			runtime,
+			quic,
+			mut send,
+			mut received,
+			reader,
+			..
+		} = self;
+		let Ok(length) = u32::try_from(message.len()) else {
+			return;
+		};
+		let mut bytes = length.to_be_bytes().to_vec();
+		bytes.extend_from_slice(message);
+		runtime.spawn(async move {
+			let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
+				let _ = send.write_all(&bytes).await;
+				let _ = send.finish();
+				while received.recv().await.is_some() {}
+			})
+			.await;
+			quic.close(0_u32.into(), b"done");
+			drop(reader);
+		});
 	}
 }
 
@@ -805,6 +1313,9 @@ impl Transport for Connection {
 	}
 
 	fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
+		if let Some(first) = self.pending.take() {
+			return Ok(first);
+		}
 		if let Some(failure) = &self.failure {
 			return Err(self.failed(failure));
 		}
@@ -827,7 +1338,7 @@ impl Transport for Connection {
 
 	fn has_message(&mut self) -> bool {
 		// The reader passes on whole messages, or why it stopped.
-		self.failure.is_some() || !self.received.is_empty()
+		self.pending.is_some() || self.failure.is_some() || !self.received.is_empty()
 	}
 
 	fn binding(&self) -> [u8; 32] {
@@ -850,6 +1361,32 @@ pub fn endpoint_of(secret: &[u8; 32]) -> [u8; 32] {
 	*SecretKey::from_bytes(secret).public().as_bytes()
 }
 
+/// Whether `text` reads as a relay, as iroh reads it: `https://` and a host, with a port
+/// after a colon, and nothing else, where the host reads as it is written.
+#[must_use]
+pub fn reads_as_relay(text: &str) -> bool {
+	relays::parse(text).is_ok()
+}
+
+/// An endpoint ID as text: z-base-32, in lowercase, as the announcements and links name it.
+#[must_use]
+pub fn endpoint_text(endpoint: &[u8; 32]) -> String {
+	EndpointId::from_bytes(endpoint).map_or_else(
+		// Not a point of Ed25519: no endpoint has it, so no link names it.
+		|_| String::new(),
+		|endpoint| endpoint.to_z32(),
+	)
+}
+
+/// The endpoint ID that `text` names in z-base-32, as [`endpoint_text`] writes it; capitals
+/// read as lowercase. `None` if it names none.
+#[must_use]
+pub fn endpoint_from_text(text: &str) -> Option<[u8; 32]> {
+	EndpointId::from_z32(&text.to_ascii_lowercase())
+		.ok()
+		.map(|endpoint| *endpoint.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
 	use std::time::Duration;
@@ -858,7 +1395,7 @@ mod tests {
 	use iroh::{EndpointAddr, EndpointId, SecretKey, TransportAddr};
 	use nibkeep_sync::Transport as _;
 
-	use super::{NEWER, NetError, Network, Options, Protocol, alpns, kx, newer, presets};
+	use super::{NEWER, NetError, Network, Options, Protocol, alpns, newer, presets};
 
 	const TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -905,7 +1442,7 @@ mod tests {
 		let later = runtime
 			.block_on(
 				iroh::Endpoint::builder(presets::Minimal)
-					.crypto_provider(kx::provider())
+					.crypto_provider(nibkeep_tls::provider())
 					.secret_key(SecretKey::from_bytes(&[43; 32]))
 					.alpns(vec![b"nibkeep/sync/5".to_vec(), b"nibkeep/sync/4".to_vec()])
 					.bind(),
@@ -937,8 +1474,11 @@ mod tests {
 	#[test]
 	fn the_names_of_this_version_come_first() {
 		let names = alpns();
-		assert_eq!(names.len(), 9);
-		for (name, protocol) in names.iter().zip(Protocol::ALL) {
+		assert_eq!(names.len(), 10);
+		let replicas = Protocol::ALL
+			.into_iter()
+			.filter(|protocol| *protocol != Protocol::Mailbox);
+		for (name, protocol) in names.iter().zip(replicas) {
 			assert_eq!(name, protocol.alpn());
 		}
 		assert!(!newer(&ConnectionError::LocallyClosed));

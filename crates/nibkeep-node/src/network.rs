@@ -4,8 +4,10 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, SpaceId};
@@ -13,12 +15,13 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::PairingCode;
 use nibkeep_keys::NewProtection;
 use nibkeep_net::{Connection, NetError, Network, Options, Protocol};
-use nibkeep_sync::{Reason, SyncError, Synced};
+use nibkeep_sync::{Counts, Reason, SyncError, Synced};
 
 use crate::library::members::{Acceptor, Invitee, Inviter};
 use crate::library::removal::{Removals, Removed};
 use crate::library::sync::{AskedFor, Joining, Replica, Sponsor, Syncing};
 use crate::library::taking::NewDevice;
+use crate::link::{Link, LinkKind};
 use crate::role::Records;
 use crate::{Closed, Library, MemberRole, NodeError};
 
@@ -28,6 +31,13 @@ type AiAgent<'a> = (&'a str, &'a [SpaceId]);
 
 /// How long connecting to a replica found on the network may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// How long a replica gives each address that a peer states, when it connects to it there
+/// ([sync, section 1](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#1-connections)).
+pub const ADDRESS_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a lookup of a host looks whether the endpoint was closed meanwhile.
+const CLOSED_CHECK: Duration = Duration::from_millis(100);
 
 /// How long a sponsor waits for the new replica's first sync, after pairing.
 const FIRST_SYNC_TIMEOUT: Duration = Duration::from_mins(2);
@@ -184,17 +194,107 @@ fn try_each<T>(
 	}
 }
 
+/// Where a device that types a code finds the device that shows it.
+#[derive(Clone, Copy)]
+enum Finding<'a> {
+	/// On the network, by the announcement of the code's first two digits, waiting up to
+	/// this long for the first.
+	Announced(Duration),
+	/// At a link's endpoint, at its entries, and no other.
+	Link(&'a Link),
+}
+
+/// Calls `attempt` with the device that shows a code, as [`try_each`] does: with each that
+/// announces `announcement`, or with the link's endpoint alone.
+fn try_found<T>(
+	network: &Network,
+	announcement: &str,
+	finding: Finding<'_>,
+	mut attempt: impl FnMut([u8; 32]) -> Result<T, TryFailed>,
+) -> Result<T, NodeError> {
+	match finding {
+		Finding::Announced(timeout) => try_each(network, announcement, timeout, attempt),
+		Finding::Link(link) => attempt(link.endpoint)
+			.map_err(|(TryFailed::Unmatched(error) | TryFailed::Spent(error))| error),
+	}
+}
+
+/// Connects with `protocol` to `device`, which shows a code: where it was found on the
+/// network, or at a link's entries.
+fn connect_found(
+	network: &Network,
+	device: [u8; 32],
+	finding: Finding<'_>,
+	protocol: Protocol,
+) -> Result<Connection, NodeError> {
+	match finding {
+		Finding::Announced(_) => Ok(network.connect(device, protocol, CONNECT_TIMEOUT)?),
+		Finding::Link(link) => {
+			connect_by(network, device, &link.addresses, protocol).map_err(|error| match error {
+				NodeError::NotReached { addresses, why } => link_not_reached(network, link)
+					.unwrap_or(NodeError::LinkNotReached { addresses, why }),
+				error => error,
+			})
+		}
+	}
+}
+
+/// How long a device that did not reach a link's endpoint asks the link's relay whether it
+/// refuses the device.
+const ASK_RELAY: Duration = Duration::from_secs(5);
+
+/// Why the endpoint of `link` was not reached, if that is as its relay does not forward for
+/// this device: a connection through such a relay ends as if the other device were away.
+fn link_not_reached(network: &Network, link: &Link) -> Option<NodeError> {
+	let relay = link.addresses.relay.as_ref()?.to_string();
+	let reason = network.relay_refusal(&relay, ASK_RELAY)?;
+	Some(NodeError::RelayRefused { relay, reason })
+}
+
+/// Checks that a link given to join is of the kind `wanted`.
+fn check_link(link: &Link, wanted: LinkKind) -> Result<(), NodeError> {
+	if link.kind == wanted {
+		Ok(())
+	} else {
+		Err(NodeError::OtherLink { link: link.kind })
+	}
+}
+
 /// How often pairing with a closed library checks whether to stop waiting.
 const STOP_CHECK: Duration = Duration::from_millis(250);
 
 impl Library {
-	/// Starts this replica's endpoint, as `options` say.
+	/// Starts this replica's endpoint, as `options` say, with the relay that the replica
+	/// states as its home relay, if it states one.
 	///
 	/// # Errors
 	///
 	/// Returns an error if networking cannot start.
 	pub fn network(&self, options: Options) -> Result<Network, NodeError> {
-		start_network(&self.endpoint_secret(), options)
+		let network = start_network(&self.endpoint_secret(), options)?;
+		self.follow_relay(&network)?;
+		Ok(network)
+	}
+
+	/// Has `network` keep a connection to the relay that this replica states, as its home
+	/// relay, or to none if it states none: as it starts, and once a change of its statement
+	/// comes in. A relay that the network does not take is passed over, as an entry of
+	/// another form is, and the replica is reached at its addresses alone. Returns whether
+	/// the relay changed.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub fn follow_relay(&self, network: &Network) -> Result<bool, NodeError> {
+		let relay = self.own_addresses()?.relay.map(|relay| relay.to_string());
+		let before = network.relay();
+		if before == relay {
+			return Ok(false);
+		}
+		if network.set_relay(relay.as_deref()).is_err() {
+			network.set_relay(None)?;
+		}
+		Ok(network.relay() != before)
 	}
 }
 
@@ -592,14 +692,14 @@ fn accept_until(
 		if left.is_zero() {
 			return Ok(None);
 		}
-		let Some(mut connection) = network.accept(Some(left))? else {
+		let Some(connection) = network.accept(Some(left))? else {
 			return Ok(None);
 		};
 		if wanted(&connection) {
 			return Ok(Some(connection));
 		}
-		let _ = nibkeep_sync::refuse(&mut connection, Reason::Busy);
-		connection.close();
+		// Without waiting for the other side, so that many keep none from the one wanted.
+		connection.end_with(&nibkeep_sync::end_message(Reason::Busy));
 	}
 }
 
@@ -641,6 +741,61 @@ pub fn join(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<Joined, NodeError> {
+	join_found(
+		directory,
+		joining,
+		(network, Finding::Announced(timeout)),
+		code,
+		protection,
+		now,
+		rng,
+	)
+}
+
+/// Makes a library by pairing as [`join`] does, with the replica that shows `code` and
+/// `link` beside it, away from its network
+/// ([sync, section 2](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#2-pairing)):
+/// it connects to the link's endpoint at the link's entries, as to a peer's addresses, and
+/// to no other endpoint; and its first sync connects there too.
+///
+/// # Errors
+///
+/// Returns [`NodeError::OtherLink`] for a link to invite to a space,
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries,
+/// [`NodeError::RelayRefused`] if that is as the link's relay refuses this device, and
+/// the other errors of [`join`].
+pub fn join_by_link(
+	directory: &Path,
+	joining: Joining,
+	network: &Network,
+	(code, link): (&PairingCode, &Link),
+	protection: &NewProtection<'_>,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<Joined, NodeError> {
+	check_link(link, LinkKind::Pair)?;
+	present_guest(network, link);
+	join_found(
+		directory,
+		joining,
+		(network, Finding::Link(link)),
+		code,
+		protection,
+		now,
+		rng,
+	)
+}
+
+/// Makes a library by pairing with the replica that shows `code`, found as `finding` says.
+fn join_found(
+	directory: &Path,
+	joining: Joining,
+	(network, finding): (&Network, Finding<'_>),
+	code: &PairingCode,
+	protection: &NewProtection<'_>,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<Joined, NodeError> {
 	// Before the code is spent. Copies of replicas made elsewhere stay, and the new one
 	// goes beside them.
 	match Library::replica_folder(directory) {
@@ -653,10 +808,9 @@ pub fn join(
 	let asks_for_secrets = joining.asks_for_secrets();
 	let request = joining.request();
 	let announcement = code.announcement();
-	let (sponsor, mut connection, grant) = try_each(network, &announcement, timeout, |sponsor| {
-		let mut connection = network
-			.connect(sponsor, Protocol::Pair, CONNECT_TIMEOUT)
-			.map_err(|error| TryFailed::Unmatched(error.into()))?;
+	let (sponsor, mut connection, grant) = try_found(network, &announcement, finding, |sponsor| {
+		let mut connection = connect_found(network, sponsor, finding, Protocol::Pair)
+			.map_err(TryFailed::Unmatched)?;
 		match nibkeep_sync::join(&mut connection, &request, code, rng) {
 			Ok(grant) => Ok((sponsor, connection, grant)),
 			Err(error) => {
@@ -681,7 +835,7 @@ pub fn join(
 		.map_err(NodeError::from)
 		.and_then(|_| {
 			connection.close();
-			let mut connection = network.connect(sponsor, Protocol::Sync, CONNECT_TIMEOUT)?;
+			let mut connection = connect_found(network, sponsor, finding, Protocol::Sync)?;
 			let mut syncing = Syncing::new(&mut library, now).trusting(&grant.sponsor);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();
@@ -708,8 +862,7 @@ pub fn join(
 				let _ = library.set_takes_new_spaces(false, now(), rng);
 			}
 			if asks_for_secrets
-				&& let Ok(mut connection) =
-					network.connect(sponsor, Protocol::Sync, CONNECT_TIMEOUT)
+				&& let Ok(mut connection) = connect_found(network, sponsor, finding, Protocol::Sync)
 			{
 				let _ =
 					nibkeep_sync::initiate(&mut connection, &mut Syncing::new(&mut library, now));
@@ -970,14 +1123,64 @@ pub fn join_space(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<JoinedSpace, NodeError> {
+	join_space_found(
+		library,
+		(network, Finding::Announced(timeout)),
+		code,
+		now,
+		rng,
+	)
+}
+
+/// Joins a shared space as [`join_space`] does, invited by the replica that shows `code` and
+/// `link` beside it, away from its network
+/// ([sync, section 7](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#7-invitations)):
+/// it connects to the link's endpoint at the link's entries, and to no other endpoint; and
+/// its first sync of the space connects there too.
+///
+/// # Errors
+///
+/// Returns [`NodeError::OtherLink`] for a link to pair a device,
+/// [`NodeError::LinkNotReached`] if the link's endpoint was not reached at its entries,
+/// [`NodeError::RelayRefused`] if that is as the link's relay refuses this device, and
+/// the other errors of [`join_space`].
+pub fn join_space_by_link(
+	library: &mut Library,
+	network: &Network,
+	(code, link): (&PairingCode, &Link),
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<JoinedSpace, NodeError> {
+	check_link(link, LinkKind::Invite)?;
+	present_guest(network, link);
+	join_space_found(library, (network, Finding::Link(link)), code, now, rng)
+}
+
+/// Presents the link's guest pass, if it carries one, to the relay's mailbox endpoint, so
+/// that the relay forwards for this endpoint: one that it refuses, or that does not reach
+/// it, leaves the connection to try the relay all the same, as one that forwards for all
+/// needs no pass.
+fn present_guest(network: &Network, link: &Link) {
+	if let Some(guest) = &link.guest {
+		let _ = crate::present_guest_pass(network, guest);
+	}
+}
+
+/// Joins a shared space, invited by the replica that shows `code`, found as `finding` says.
+fn join_space_found(
+	library: &mut Library,
+	(network, finding): (&Network, Finding<'_>),
+	code: &PairingCode,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Result<JoinedSpace, NodeError> {
 	library.check_not_ai_agent("join spaces")?;
 	library.check_not_revoked(library.personal_space())?;
 	let request = library.invitation_request()?;
 	let announcement = code.invitation_announcement();
-	let (admin, invitation, back) = try_each(network, &announcement, timeout, |admin| {
-		let mut connection = network
-			.connect(admin, Protocol::Invite, CONNECT_TIMEOUT)
-			.map_err(|error| TryFailed::Unmatched(error.into()))?;
+	let (admin, invitation, back) = try_found(network, &announcement, finding, |admin| {
+		let mut connection = connect_found(network, admin, finding, Protocol::Invite)
+			.map_err(TryFailed::Unmatched)?;
 		let mut acceptor = Acceptor::new(library);
 		let accepted = nibkeep_sync::accept(&mut connection, &request, &mut acceptor, code, rng);
 		let (held, taken, back) = (acceptor.held, acceptor.taken, acceptor.back);
@@ -1014,10 +1217,8 @@ pub fn join_space(
 	})?;
 	let space = invitation.offer.space;
 	let started = now();
-	let synced = network
-		.connect(admin, Protocol::Sync, CONNECT_TIMEOUT)
-		.map_err(NodeError::from)
-		.and_then(|mut connection| {
+	let synced =
+		connect_found(network, admin, finding, Protocol::Sync).and_then(|mut connection| {
 			let mut syncing = Syncing::new(library, now).trusting(&invitation.grant.admin);
 			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
 			let refused = syncing.refused();
@@ -1099,8 +1300,10 @@ pub fn sync_with_others(
 /// Syncs once with each of `peers` whose endpoint is among those `found` on the network,
 /// one after the other, as [`sync_with_others`] does once it found them: so that a program
 /// can look for the others with the library closed, with [`Library::peers`] and
-/// [`Network::find`]. A peer that was not found is in the result as
-/// [`NodeError::NotFound`].
+/// [`Network::find`]. A peer that was not found it connects to at the addresses that it
+/// states, if any ([`connect_at_addresses`]). A peer that was not found and states none is
+/// in the result as [`NodeError::NotFound`]; one that was not reached there either, as
+/// [`NodeError::NotReached`].
 pub fn sync_with_found(
 	library: &mut Library,
 	network: &Network,
@@ -1115,8 +1318,119 @@ pub fn sync_with_found(
 		.collect()
 }
 
-/// Syncs once with `replica`, if its endpoint is among those `found`, putting to it the
-/// challenges that `removals` has for it, if a pass is given.
+/// Connects to the endpoint `peer` for a sync at the addresses it states, and through its
+/// relay: looks up the addresses' hosts at once, for up to [`ADDRESS_TIMEOUT`], then connects
+/// to it at all the addresses it got and through the relay at once, for up to
+/// [`ADDRESS_TIMEOUT`] more. TLS proves the endpoint, so an address or a relay where another
+/// answers does not reach it.
+///
+/// # Errors
+///
+/// Returns [`NodeError::NotReached`] if it does not connect, with why, and
+/// [`NodeError::Network`] with [`NetError::Refused`] if the peer refused.
+pub fn connect_at_addresses(
+	network: &Network,
+	peer: [u8; 32],
+	addresses: &crate::Addresses,
+) -> Result<Connection, NodeError> {
+	connect_by(network, peer, addresses, Protocol::Sync)
+}
+
+/// Connects to the endpoint `peer` with `protocol` at `addresses` and through their relay,
+/// as [`connect_at_addresses`] does.
+pub(crate) fn connect_by(
+	network: &Network,
+	peer: [u8; 32],
+	addresses: &crate::Addresses,
+	protocol: Protocol,
+) -> Result<Connection, NodeError> {
+	let not_reached = |why: String| NodeError::NotReached {
+		addresses: addresses
+			.entries()
+			.iter()
+			.map(ToString::to_string)
+			.collect::<Vec<_>>()
+			.join(", "),
+		why,
+	};
+	let (sockets, why) = look_up(network, &addresses.direct);
+	let relay = addresses.relay.as_ref().map(ToString::to_string);
+	if sockets.is_empty() && relay.is_none() {
+		return Err(not_reached(why));
+	}
+	match network.connect_through(peer, &sockets, relay.as_deref(), protocol, ADDRESS_TIMEOUT) {
+		Ok(connection) => Ok(connection),
+		Err(NetError::Refused) => Err(NetError::Refused.into()),
+		Err(error @ (NetError::Older | NetError::Newer | NetError::Unsupported)) => {
+			Err(error.into())
+		}
+		Err(NetError::Timeout) => Err(not_reached("no answer in time".to_owned())),
+		Err(error) => Err(not_reached(error.to_string())),
+	}
+}
+
+/// The addresses that the entries' hosts give, each looked up on a thread of its own, as the
+/// system's resolver may take long, for up to [`ADDRESS_TIMEOUT`] in all; and why the last
+/// entry that gave none failed. It gives none, at once, when `network` is closed, as a
+/// holder of the sync role does that lets go.
+pub(crate) fn look_up(
+	network: &Network,
+	addresses: &[crate::Address],
+) -> (Vec<SocketAddr>, String) {
+	look_up_until(addresses, crate::Address::resolve, &|| network.is_closed())
+}
+
+/// Looks the addresses up with `resolve`, as [`look_up`] does, until `closed` says so.
+fn look_up_until(
+	addresses: &[crate::Address],
+	resolve: fn(&crate::Address) -> std::io::Result<Vec<SocketAddr>>,
+	closed: &dyn Fn() -> bool,
+) -> (Vec<SocketAddr>, String) {
+	let ended = || (Vec::new(), "this device ended the sync".to_owned());
+	if closed() {
+		return ended();
+	}
+	let (send, receive) = mpsc::channel();
+	for (n, address) in addresses.iter().enumerate() {
+		let (send, address) = (send.clone(), address.clone());
+		std::thread::spawn(move || {
+			let _ = send.send((n, resolve(&address)));
+		});
+	}
+	drop(send);
+	let mut resolved: Vec<Option<std::io::Result<Vec<SocketAddr>>>> =
+		addresses.iter().map(|_| None).collect();
+	let until = Instant::now() + ADDRESS_TIMEOUT;
+	while let Some(left) = until.checked_duration_since(Instant::now()) {
+		match receive.recv_timeout(left.min(CLOSED_CHECK)) {
+			Ok((n, result)) => resolved[n] = Some(result),
+			Err(mpsc::RecvTimeoutError::Timeout) if closed() => return ended(),
+			Err(mpsc::RecvTimeoutError::Timeout) => {}
+			Err(mpsc::RecvTimeoutError::Disconnected) => break,
+		}
+	}
+	let mut sockets: Vec<SocketAddr> = Vec::new();
+	let mut why = "no address".to_owned();
+	for (address, result) in addresses.iter().zip(resolved) {
+		match result {
+			Some(Ok(found)) if found.is_empty() => why = format!("{address} has no address"),
+			Some(Ok(found)) => {
+				for socket in found {
+					if !sockets.contains(&socket) {
+						sockets.push(socket);
+					}
+				}
+			}
+			Some(Err(error)) => why = format!("{address}: {error}"),
+			None => why = format!("{address}: its name was not looked up in time"),
+		}
+	}
+	(sockets, why)
+}
+
+/// Syncs once with `replica`, if its endpoint is among those `found`, or else at the
+/// addresses that it states, putting to it the challenges that `removals` has for it, if a
+/// pass is given.
 fn sync_one(
 	library: &mut Library,
 	network: &Network,
@@ -1125,7 +1439,7 @@ fn sync_one(
 	(now, rng): (&dyn Fn() -> u64, &mut impl CryptoRng),
 	removals: Option<&mut Removals>,
 ) -> SyncedWith {
-	let Some(endpoint) = replica.endpoint.filter(|endpoint| found.contains(endpoint)) else {
+	let Some(endpoint) = replica.endpoint else {
 		return SyncedWith {
 			replica,
 			synced: Err(NodeError::NotFound),
@@ -1133,47 +1447,136 @@ fn sync_one(
 			deleted: Vec::new(),
 		};
 	};
+	let started = now();
+	let connected = connect_replica(network, (&replica, endpoint), found, Protocol::Sync);
 	let mut refused = 0;
 	let mut deleted = Vec::new();
-	let started = now();
-	let result = network
-		.connect(endpoint, Protocol::Sync, CONNECT_TIMEOUT)
-		.map_err(NodeError::from)
-		.and_then(|mut connection| {
-			// What the checkouts held before, to tell whether purges that arrive leave
-			// their copies unchanged.
-			let known = library.checkout_contents().unwrap_or_default();
-			let mut syncing = Syncing::new(library, now);
-			if let Some(removals) = removals {
-				syncing = syncing.proving(removals);
-			}
-			let synced = nibkeep_sync::initiate(&mut connection, &mut syncing);
-			refused = syncing.refused();
-			// Saves what a sync that failed received.
-			drop(syncing);
-			connection.close();
-			let synced = synced?;
-			library.settle_keys(now(), rng)?;
-			// What a restore that came brought back, and a wait that the marks changed.
-			let _ = library.settle_waiting(now());
-			// The sync is done; a later one settles what this one could not.
-			deleted = library
-				.settle_checkouts(&known, now(), rng)
-				.unwrap_or_default();
-			// What moves left behind, now that another device holds what moved.
-			deleted.extend(
-				library
-					.settle_moves(&synced, started, now(), rng)
-					.unwrap_or_default(),
-			);
-			Ok(synced)
-		});
+	let result = connected.and_then(|mut connection| {
+		// What the checkouts held before, to tell whether purges that arrive leave
+		// their copies unchanged.
+		let known = library.checkout_contents().unwrap_or_default();
+		let mut syncing = Syncing::new(library, now);
+		if let Some(removals) = removals {
+			syncing = syncing.proving(removals);
+		}
+		// The blobs move apart, through blob/1, which goes on from where a transfer stopped.
+		let synced = nibkeep_sync::initiate_apart(&mut connection, &mut syncing);
+		refused = syncing.refused();
+		// Saves what a sync that failed received.
+		drop(syncing);
+		connection.close();
+		let mut synced = synced?;
+		library.settle_keys(now(), rng)?;
+		// The files that the sync left apart move now, so that what follows finds them; if
+		// that fails, what came is settled all the same.
+		let moved = if synced.blobs_follow {
+			move_blobs(
+				library,
+				network,
+				(&replica, endpoint, found),
+				&mut synced,
+				now,
+			)
+		} else {
+			Ok(0)
+		};
+		// What a restore that came brought back, and a wait that the marks changed.
+		let _ = library.settle_waiting(now());
+		// The sync is done; a later one settles what this one could not.
+		deleted = library
+			.settle_checkouts(&known, now(), rng)
+			.unwrap_or_default();
+		// What moves left behind, now that another device holds what moved.
+		deleted.extend(
+			library
+				.settle_moves(&synced, started, now(), rng)
+				.unwrap_or_default(),
+		);
+		refused += moved?;
+		Ok(synced)
+	});
 	SyncedWith {
 		replica,
 		synced: result,
 		refused,
 		deleted,
 	}
+}
+
+/// Connects to `replica`, whose endpoint is `endpoint`, with `protocol`: on the network if
+/// its endpoint is among those `found` there, or else at the addresses that it states.
+fn connect_replica(
+	network: &Network,
+	(replica, endpoint): (&Replica, [u8; 32]),
+	found: &BTreeSet<[u8; 32]>,
+	protocol: Protocol,
+) -> Result<Connection, NodeError> {
+	if found.contains(&endpoint) {
+		network
+			.connect(endpoint, protocol, CONNECT_TIMEOUT)
+			.map_err(NodeError::from)
+	} else if replica.addresses.is_empty() {
+		Err(NodeError::NotFound)
+	} else {
+		connect_by(network, endpoint, &replica.addresses, protocol)
+	}
+}
+
+/// Moves the sealed blobs that `synced`, a sync with `replica` that left them apart, left,
+/// through `nibkeep/blob/1`, and adds what moved to `synced` ([Sync: blobs apart]). First, it
+/// deletes the parts of blobs that are of no more use. Returns how many blobs it refused, as
+/// the disk would have had less than 1 GiB free.
+///
+/// [Sync: blobs apart]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#3-syncing
+///
+/// # Errors
+///
+/// Returns an error if the connection fails or the other side breaks the protocol, or the
+/// library cannot be read or written. What came is kept, the parts of blobs included.
+fn move_blobs(
+	library: &mut Library,
+	network: &Network,
+	(replica, endpoint, found): (&Replica, [u8; 32], &BTreeSet<[u8; 32]>),
+	synced: &mut Synced,
+	now: &dyn Fn() -> u64,
+) -> Result<usize, NodeError> {
+	let _ = library.drop_stale_parts(now());
+	let mut connection = connect_replica(network, (replica, endpoint), found, Protocol::Blob)?;
+	let mut syncing = Syncing::new(library, now);
+	let moved = nibkeep_sync::initiate_blobs(&mut connection, &mut syncing, synced);
+	connection.close();
+	let refused = syncing.refused();
+	// Saves what came, also of an exchange that failed.
+	drop(syncing);
+	add_moved(synced, moved?);
+	Ok(refused)
+}
+
+/// Adds to `synced`, a sync that left the blobs apart, what moved after it.
+fn add_moved(synced: &mut Synced, moved: Synced) {
+	for space in moved.spaces {
+		match synced
+			.spaces
+			.iter_mut()
+			.find(|synced| synced.space == space.space)
+		{
+			Some(synced) => {
+				add_counts(&mut synced.sent, &space.sent);
+				add_counts(&mut synced.received, &space.received);
+			}
+			None => synced.spaces.push(space),
+		}
+	}
+	synced.left.clear();
+	synced.blobs_follow = false;
+}
+
+/// Adds what `more` counts to `counts`.
+fn add_counts(counts: &mut Counts, more: &Counts) {
+	counts.changes += more.changes;
+	counts.keys += more.keys;
+	counts.blobs += more.blobs;
+	counts.blob_bytes += more.blob_bytes;
 }
 
 /// A pass of removals, and the syncs that it ran for proofs.
@@ -1194,12 +1597,15 @@ pub struct RemovalPass {
 /// Removes, a little at a time, the copies that this replica no longer keeps, once other
 /// disks have proven theirs ([technical design: the planner]): plans a pass
 /// ([`Library::plan_removals`]) among the replicas whose endpoints were `found` on the
-/// network, syncs with each that is to prove its copies, one after the other, putting the
-/// challenges to it, and removes the copies whose proofs came in time
-/// ([`Library::remove_proven`]), marked in `records` while they go, and of two copies of one
-/// content that it holds the larger, which it reads until `stop` says to stop; then purges the
-/// thumbnails that it made twice ([`Library::purge_thumbnails_made_twice`]). First, it
-/// destroys what purges destroyed whose wait has ended ([`Library::destroy_due`]).
+/// network and those that state addresses, syncs with each that is to prove its copies, one
+/// after the other, on the network or at its addresses, putting the challenges to it, and
+/// removes the copies whose proofs came in time ([`Library::remove_proven`]), marked in
+/// `records` while they go, and of two copies of one content that it holds the larger, which it
+/// reads until `stop` says to stop; then purges the thumbnails that it made twice
+/// ([`Library::purge_thumbnails_made_twice`]). A replica not found whose endpoint is among
+/// those `unreached` at their addresses at the last try is not connected to, and proves
+/// nothing in this pass. First, it destroys what purges destroyed whose wait has ended
+/// ([`Library::destroy_due`]).
 ///
 /// [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 ///
@@ -1212,7 +1618,7 @@ pub fn remove_unkept(
 	library: &mut Library,
 	network: &Network,
 	records: &Records,
-	found: &BTreeSet<[u8; 32]>,
+	(found, unreached): (&BTreeSet<[u8; 32]>, &BTreeSet<[u8; 32]>),
 	(now, stop): (&dyn Fn() -> u64, &dyn Fn() -> bool),
 	rng: &mut impl CryptoRng,
 ) -> Result<RemovalPass, NodeError> {
@@ -1220,7 +1626,18 @@ pub fn remove_unkept(
 	let destroyed = library.destroy_due(now());
 	let mut removals = library.plan_removals(records, found, now(), rng)?;
 	let mut synced = Vec::new();
+	// One not found that was not reached at its addresses at the last try is left to the
+	// holder's syncs, which try there again, so that a device away and off does not hold
+	// every pass up.
+	let left = |replica: &Replica| {
+		replica
+			.endpoint
+			.is_some_and(|endpoint| !found.contains(&endpoint) && unreached.contains(&endpoint))
+	};
 	for replica in removals.provers().to_vec() {
+		if left(&replica) {
+			continue;
+		}
 		synced.push(sync_one(
 			library,
 			network,
@@ -1271,7 +1688,9 @@ pub struct Answered {
 /// and closed after it, so that other programs can use it in between. A replica that
 /// connects while another program has the library open is told to try again later. After a
 /// sync, the keys of the spaces are settled, as [`Library::settle_keys`] says, and then the
-/// checkouts, as [`Library::settle_checkouts`] says. `None` if none came in time.
+/// checkouts, as [`Library::settle_checkouts`] says. A sync that left its blobs to
+/// `nibkeep/blob/1` is followed by their exchange, which is answered too, and adds to what
+/// the sync did. `None` if none came in time.
 ///
 /// # Errors
 ///
@@ -1286,7 +1705,51 @@ pub fn answer(
 	let Some(connection) = network.accept(timeout)? else {
 		return Ok(None);
 	};
-	Ok(Some(answer_connection(Some(closed), connection, now, rng)))
+	let mut answered = answer_connection(Some(closed), connection, now, rng);
+	if answered
+		.synced
+		.as_ref()
+		.is_ok_and(|synced| synced.blobs_follow)
+	{
+		answer_blobs_after(closed, network, &mut answered, now, rng);
+	}
+	Ok(Some(answered))
+}
+
+/// How long a replica that answers one sync waits for the exchange of blobs that the sync
+/// said follows it.
+const BLOBS_FOLLOW_WAIT: Duration = Duration::from_secs(30);
+
+/// Answers the exchange of blobs through `nibkeep/blob/1` that follows `answered`, a sync
+/// that left them apart, from the same replica, if it comes within [`BLOBS_FOLLOW_WAIT`], and
+/// adds what moved to it. Another connection meanwhile is told to try again later. If none
+/// can be taken, the sync stands as it was.
+fn answer_blobs_after(
+	closed: &Closed,
+	network: &Network,
+	answered: &mut Answered,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) {
+	let until = Instant::now() + BLOBS_FOLLOW_WAIT;
+	while let Some(left) = until.checked_duration_since(Instant::now()) {
+		let Ok(Some(connection)) = network.accept(Some(left)) else {
+			return;
+		};
+		if connection.peer() != answered.endpoint {
+			connection.end_with(&nibkeep_sync::end_message(Reason::Busy));
+			continue;
+		}
+		let blobs = answer_connection(Some(closed), connection, now, rng);
+		answered.refused += blobs.refused;
+		answered.deleted.extend(blobs.deleted);
+		match (blobs.synced, &mut answered.synced) {
+			(Ok(moved), Ok(synced)) => add_moved(synced, moved),
+			(Err(error), synced) => *synced = Err(error),
+			(Ok(_), Err(_)) => {}
+		}
+		return;
+	}
 }
 
 /// Answers a connection that another replica opened, as [`answer`] does once it accepted
@@ -1311,7 +1774,7 @@ pub fn answer_connection(
 			deleted: Vec::new(),
 		};
 	};
-	if connection.protocol() != Protocol::Sync {
+	if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 		let _ = nibkeep_sync::refuse(&mut connection, Reason::Busy);
 		connection.close();
 		return Answered {
@@ -1341,6 +1804,9 @@ pub fn answer_connection(
 			};
 		}
 	};
+	if connection.protocol() == Protocol::Blob {
+		return answer_blobs(&mut library, connection, now, rng);
+	}
 	// What the checkouts held before, to tell whether purges that arrive leave their copies
 	// unchanged.
 	let known = library.checkout_contents().unwrap_or_default();
@@ -1368,13 +1834,7 @@ pub fn answer_connection(
 		);
 		Ok(synced)
 	});
-	// The user's own, or another member's, as a shared space lists it.
-	let replica = library
-		.replicas()
-		.unwrap_or_default()
-		.into_iter()
-		.chain(library.other_members_replicas())
-		.find(|replica| replica.endpoint == Some(endpoint));
+	let replica = replica_of(&library, endpoint);
 	drop(library);
 	Answered {
 		endpoint,
@@ -1382,5 +1842,76 @@ pub fn answer_connection(
 		synced,
 		refused,
 		deleted,
+	}
+}
+
+/// The replica whose endpoint is `endpoint`: the user's own, or another member's, as a
+/// shared space lists it.
+fn replica_of(library: &Library, endpoint: [u8; 32]) -> Option<Replica> {
+	library
+		.replicas()
+		.unwrap_or_default()
+		.into_iter()
+		.chain(library.other_members_replicas())
+		.find(|replica| replica.endpoint == Some(endpoint))
+}
+
+/// Answers a connection of `nibkeep/blob/1` that another replica opened, after a sync of its
+/// that left the blobs apart, as [`answer_connection`] does a sync; first, deletes the parts
+/// of blobs that are of no more use. Then settles what waited for the files that came, and
+/// the checkouts, as after a sync.
+fn answer_blobs(
+	library: &mut Library,
+	mut connection: Connection,
+	now: &dyn Fn() -> u64,
+	rng: &mut impl CryptoRng,
+) -> Answered {
+	let endpoint = connection.peer();
+	let _ = library.drop_stale_parts(now());
+	let known = library.checkout_contents().unwrap_or_default();
+	let mut syncing = Syncing::new(library, now);
+	let synced = nibkeep_sync::respond_blobs(&mut connection, &mut syncing);
+	let refused = syncing.refused();
+	// Saves what came, also of an exchange that failed.
+	drop(syncing);
+	connection.close();
+	let _ = library.settle_waiting(now());
+	let deleted = library
+		.settle_checkouts(&known, now(), rng)
+		.unwrap_or_default();
+	Answered {
+		endpoint,
+		replica: replica_of(library, endpoint),
+		synced: synced.map_err(NodeError::from),
+		refused,
+		deleted,
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::atomic::{AtomicUsize, Ordering};
+
+	use super::*;
+
+	/// A resolver that takes longer than a test waits.
+	fn slow(_: &crate::Address) -> std::io::Result<Vec<SocketAddr>> {
+		std::thread::sleep(ADDRESS_TIMEOUT);
+		Err(std::io::ErrorKind::TimedOut.into())
+	}
+
+	#[test]
+	fn a_lookup_ends_once_the_endpoint_is_closed() {
+		let addresses = ["nas.example.org:53300".parse().expect("an address")];
+		let started = Instant::now();
+		// Closed already, then while the lookup is under way.
+		let (sockets, _) = look_up_until(&addresses, slow, &|| true);
+		assert_eq!(sockets, []);
+		let looks = AtomicUsize::new(0);
+		let closed = || looks.fetch_add(1, Ordering::SeqCst) > 1;
+		let (sockets, why) = look_up_until(&addresses, slow, &closed);
+		assert_eq!(sockets, []);
+		assert_eq!(why, "this device ended the sync");
+		assert!(started.elapsed() < ADDRESS_TIMEOUT / 2);
 	}
 }

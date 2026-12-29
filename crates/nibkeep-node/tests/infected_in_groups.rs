@@ -200,19 +200,14 @@ impl Holder for Infected<'_> {
 		}])
 	}
 
-	fn sends(
-		&self,
-		_: SpaceId,
-		_: &nibkeep_crypto::ShortKey,
-		_: &Holding,
-	) -> Result<bool, NodeError> {
+	fn sends(&self, _: SpaceId, _: &nibkeep_sync::Peer, _: &Holding) -> Result<bool, NodeError> {
 		Ok(true)
 	}
 
 	fn wanted_blobs(
 		&mut self,
 		_: SpaceId,
-		_: &nibkeep_crypto::ShortKey,
+		_: &nibkeep_sync::Peer,
 		_: &BTreeSet<Hash>,
 		_: usize,
 	) -> Result<Vec<Hash>, NodeError> {
@@ -222,7 +217,7 @@ impl Holder for Infected<'_> {
 	fn parcel(
 		&self,
 		_: SpaceId,
-		_: &nibkeep_crypto::ShortKey,
+		_: &nibkeep_sync::Peer,
 		id: ChangeId,
 	) -> Result<Option<Parcel>, NodeError> {
 		let sends = id == self.forged.id();
@@ -237,7 +232,7 @@ impl Holder for Infected<'_> {
 	fn receive_change(
 		&mut self,
 		_: SpaceId,
-		_: &nibkeep_crypto::ShortKey,
+		_: &nibkeep_sync::Peer,
 		_: Parcel,
 	) -> Result<bool, NodeError> {
 		Ok(false)
@@ -271,7 +266,7 @@ impl Holder for Infected<'_> {
 		Ok(false)
 	}
 
-	fn finish_space(&mut self, _: SpaceId) -> Result<(), NodeError> {
+	fn finish_space(&mut self, _: SpaceId, _: bool) -> Result<(), NodeError> {
 		Ok(())
 	}
 }

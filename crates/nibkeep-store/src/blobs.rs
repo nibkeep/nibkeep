@@ -146,6 +146,11 @@ impl Written {
 pub(crate) struct TemporaryFile(PathBuf);
 
 impl TemporaryFile {
+	/// Where it is.
+	pub(crate) fn path(&self) -> &Path {
+		&self.0
+	}
+
 	/// Opens it to read what was written.
 	pub(crate) fn open(&self) -> io::Result<File> {
 		File::open(&self.0)
@@ -631,12 +636,15 @@ impl Blobs {
 		}
 	}
 
-	/// Renames a written and synced file, among the files the space is writing, after the
-	/// sealed hash of the blob it holds, so that opening the space can put it in place if a
-	/// crash comes first. Prepares the directory it goes to. Returns its new path.
-	pub(crate) fn stage(&self, written: &TemporaryFile, sealed: &Hash) -> io::Result<PathBuf> {
+	/// Renames a written and synced file, among the files the space is writing or a part of
+	/// a blob, after the sealed hash of the blob it holds, among the files the space is
+	/// writing, so that opening the space can put it in place if a crash comes first.
+	/// Prepares the directory it goes to. Returns its new path.
+	pub(crate) fn stage(&self, written: &Path, sealed: &Hash) -> io::Result<PathBuf> {
+		// A part comes from outside the directory, which may not be there yet.
+		make_directory(&self.temporary)?;
 		let staged = self.temporary.join(staged_name(sealed));
-		fs::rename(&written.0, &staged)?;
+		fs::rename(written, &staged)?;
 		// The staged name must outlast a power cut, since the key is saved next.
 		sync_directory(&self.temporary);
 		if let Some(directory) = self.path(sealed).parent() {
@@ -645,9 +653,15 @@ impl Blobs {
 		Ok(staged)
 	}
 
-	/// Puts a staged file in place as the sealed blob with this hash, and deletes a damaged
-	/// copy of it kept aside, which it replaces.
+	/// Puts a staged file in place as the sealed blob with this hash, as a row if it is small,
+	/// as the rest of a part may make one, and deletes a damaged copy of it kept aside, which
+	/// it replaces.
 	pub(crate) fn place(&self, staged: &Path, sealed: &Hash) -> io::Result<()> {
+		if fs::metadata(staged)?.len() <= small::LARGEST as u64 {
+			self.put_in(&self.lock()?, staged, sealed)?;
+			let _ = fs::remove_file(self.aside(sealed));
+			return Ok(());
+		}
 		let path = self.path(sealed);
 		let directory = path.parent().unwrap_or(&self.directory);
 		make_directory(directory)?;
@@ -684,7 +698,12 @@ impl Blobs {
 	/// Takes the replica's blob lock, waiting for another stored log, in this program or
 	/// another, that holds it.
 	pub(crate) fn lock(&self) -> io::Result<BlobLock> {
-		lock_in(self.directory.parent().unwrap_or(&self.directory))
+		lock_in(self.replica())
+	}
+
+	/// The replica's folder, which holds its blob directory.
+	pub(crate) fn replica(&self) -> &Path {
+		self.directory.parent().unwrap_or(&self.directory)
 	}
 
 	/// Moves a small sealed blob that is in a file, as earlier versions kept each, into a row,
@@ -948,7 +967,7 @@ impl ReplicaBlobs {
 
 /// Takes the blob lock of the replica whose folder is `replica`, waiting for another that
 /// holds it, in this program or another.
-fn lock_in(replica: &Path) -> io::Result<BlobLock> {
+pub(crate) fn lock_in(replica: &Path) -> io::Result<BlobLock> {
 	make_directory(replica)?;
 	let file = OpenOptions::new()
 		.read(true)
@@ -1002,7 +1021,7 @@ pub(crate) fn replica_of_log(log: &Path) -> &Path {
 /// Makes a directory and those above it that are missing, and syncs each that it made into
 /// the one above, so that what is renamed into it outlasts a power cut, as a file moved there
 /// from where it was would not otherwise, where the file system allows it.
-fn make_directory(directory: &Path) -> io::Result<()> {
+pub(crate) fn make_directory(directory: &Path) -> io::Result<()> {
 	if directory.is_dir() {
 		return Ok(());
 	}
@@ -1023,7 +1042,7 @@ fn make_directory(directory: &Path) -> io::Result<()> {
 }
 
 /// The name of a staged file: `<algorithm>-<digest>`.
-fn staged_name(sealed: &Hash) -> String {
+pub(crate) fn staged_name(sealed: &Hash) -> String {
 	format!("{}-{}", sealed.algorithm().name(), hex(sealed))
 }
 

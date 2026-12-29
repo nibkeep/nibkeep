@@ -13,7 +13,9 @@ use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519Signature, Key, ShortKey, SigningKey, seal_blob};
 use nibkeep_log::{ChangeId, Log, Parcel, Received, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly;
-use nibkeep_sync::{Challenge, Holder, Holding, SyncError, Synced, Transport, TransportError};
+use nibkeep_sync::{
+	Challenge, Holder, Holding, Peer, SyncError, Synced, Transport, TransportError,
+};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Clock;
 
@@ -56,6 +58,9 @@ pub(crate) struct Replica {
 	pub(crate) codes: BTreeSet<[u8; 32]>,
 	/// The peer that introduced itself in this sync by such a listing, if one did.
 	pub(crate) introduced: Option<[u8; 32]>,
+	/// The parts of sealed blobs that transfers through `nibkeep/blob/1` left as they
+	/// stopped.
+	pub(crate) parts: BTreeMap<Hash, Vec<u8>>,
 	/// The latest record of drafts that it keeps, with when it was issued and the hashes of its
 	/// parts.
 	pub(crate) drafts: Option<(u64, Vec<u8>, Vec<Hash>)>,
@@ -92,6 +97,7 @@ impl Replica {
 			introductions: Vec::new(),
 			codes: BTreeSet::new(),
 			introduced: None,
+			parts: BTreeMap::new(),
 			drafts: None,
 			agreed: Vec::new(),
 		}
@@ -105,6 +111,17 @@ impl Replica {
 		self.blobs.insert(sealed, part);
 		self.drafts = Some((issued, record, vec![sealed]));
 		sealed
+	}
+
+	/// The sealed blobs it keeps and lacks, sorted, none of `asked`.
+	fn lacks(&self, asked: &BTreeSet<Hash>) -> Vec<Hash> {
+		(self.log.keyed_blobs().infallible().into_iter())
+			.filter(|sealed| {
+				!self.blobs.contains_key(sealed)
+					&& !self.declines.contains(sealed)
+					&& !asked.contains(sealed)
+			})
+			.collect()
 	}
 
 	/// The parts of its drafts that it lacks.
@@ -241,23 +258,14 @@ impl Holder for Replica {
 	fn wanted_blobs(
 		&mut self,
 		space: SpaceId,
-		_: &ShortKey,
+		_: &Peer,
 		asked: &BTreeSet<Hash>,
 		most: usize,
 	) -> Result<Vec<Hash>, Infallible> {
 		assert_eq!(space, self.space);
 		// Saved before it asks, as a sync asks once what came is saved.
 		assert_eq!(self.unsaved.load(Ordering::Relaxed), 0);
-		let wanted: Vec<Hash> = self
-			.log
-			.keyed_blobs()
-			.infallible()
-			.into_iter()
-			.filter(|sealed| {
-				!self.blobs.contains_key(sealed)
-					&& !self.declines.contains(sealed)
-					&& !asked.contains(sealed)
-			})
+		let wanted: Vec<Hash> = (self.lacks(asked).into_iter())
 			.chain((self.lacks_parts().into_iter()).filter(|part| !asked.contains(part)))
 			.take(most)
 			.collect();
@@ -265,8 +273,10 @@ impl Holder for Replica {
 		Ok(wanted)
 	}
 
-	fn sends_blobs(&self, _: SpaceId, peer: &ShortKey) -> Result<bool, Infallible> {
-		Ok(!self.no_blobs_to.contains(peer.id().as_bytes()))
+	fn sends_blobs(&self, _: SpaceId, peer: &Peer) -> Result<bool, Infallible> {
+		Ok(peer
+			.replica()
+			.is_none_or(|peer| !self.no_blobs_to.contains(peer.id().as_bytes())))
 	}
 
 	fn challenges(&mut self, _: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, Infallible> {
@@ -311,7 +321,7 @@ impl Holder for Replica {
 			.collect())
 	}
 
-	fn parcel(&self, _: SpaceId, _: &ShortKey, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
+	fn parcel(&self, _: SpaceId, _: &Peer, id: ChangeId) -> Result<Option<Parcel>, Infallible> {
 		Ok(self.log.parcel(id).infallible())
 	}
 
@@ -326,12 +336,7 @@ impl Holder for Replica {
 		}))
 	}
 
-	fn receive_change(
-		&mut self,
-		_: SpaceId,
-		_: &ShortKey,
-		parcel: Parcel,
-	) -> Result<bool, Infallible> {
+	fn receive_change(&mut self, _: SpaceId, _: &Peer, parcel: Parcel) -> Result<bool, Infallible> {
 		self.received();
 		// What the log rejects is dropped, as a replica does.
 		Ok(matches!(
@@ -388,7 +393,74 @@ impl Holder for Replica {
 		Ok(false)
 	}
 
-	fn finish_space(&mut self, _: SpaceId) -> Result<(), Infallible> {
+	fn part(&self, _: SpaceId, sealed: &Hash) -> Result<u64, Infallible> {
+		Ok(self.parts.get(sealed).map_or(0, |part| part.len() as u64))
+	}
+
+	fn takes_blobs(
+		&mut self,
+		space: SpaceId,
+		peer: &ShortKey,
+		offers: &[(Hash, u64)],
+	) -> Result<Vec<Option<u64>>, Infallible> {
+		let _ = peer;
+		let lacks: BTreeSet<Hash> = (self.lacks(&BTreeSet::new()).into_iter())
+			.chain(self.lacks_parts())
+			.collect();
+		offers
+			.iter()
+			.map(|(sealed, _)| {
+				if lacks.contains(sealed) {
+					self.part(space, sealed).map(Some)
+				} else {
+					Ok(None)
+				}
+			})
+			.collect()
+	}
+
+	fn receive_blob_from(
+		&mut self,
+		_: SpaceId,
+		sealed: Hash,
+		(size, offset): (u64, u64),
+		bytes: &mut dyn Read,
+	) -> Result<bool, Infallible> {
+		self.unsaved.store(0, Ordering::Relaxed);
+		let named =
+			self.log.has_blob_key(&sealed).infallible() || self.lacks_parts().contains(&sealed);
+		if !named || self.blobs.contains_key(&sealed) {
+			return Ok(false);
+		}
+		let part = self.parts.entry(sealed).or_default();
+		if offset != part.len() as u64 {
+			if offset != 0 {
+				return Ok(false);
+			}
+			part.clear();
+		}
+		// Written as the bytes come, so that what came stays if the transfer stops.
+		let mut buffer = [0; 4096];
+		loop {
+			match bytes.read(&mut buffer) {
+				Ok(0) => break,
+				Ok(count) => part.extend_from_slice(&buffer[..count]),
+				Err(_) => return Ok(false),
+			}
+		}
+		if (part.len() as u64) < size {
+			return Ok(false);
+		}
+		// Whole: kept if it has its sealed hash, and dropped either way as a part.
+		let whole = self.parts.remove(&sealed).unwrap_or_default();
+		if whole.len() as u64 == size && Hash::of(&whole) == sealed {
+			self.blobs.insert(sealed, whole);
+			return Ok(true);
+		}
+		Ok(false)
+	}
+
+	fn finish_space(&mut self, _: SpaceId, _: bool) -> Result<(), Infallible> {
 		self.unsaved.store(0, Ordering::Relaxed);
 		Ok(())
 	}
@@ -422,6 +494,14 @@ impl Pipe {
 	/// before it waits for it, as over a network: every third, on a watched end.
 	const fn late(&self) -> bool {
 		self.watched.is_some() && self.received % 3 == 2
+	}
+
+	/// Watches this end: how many times it waits for a message, or sends one, while its
+	/// side's holder holds what it received unsaved, as `unsaved` counts it.
+	pub(crate) fn watch(&mut self, unsaved: &Arc<AtomicUsize>) -> Arc<AtomicUsize> {
+		let noted = Arc::new(AtomicUsize::new(0));
+		self.watched = Some((unsaved.clone(), noted.clone()));
+		noted
 	}
 
 	/// Notes a wait or a send while its side's holder holds what it received unsaved.
@@ -561,14 +641,60 @@ pub(crate) fn sync(
 	sync_over(a, b, a_end, b_end)
 }
 
+/// Syncs two replicas as [`sync`] does, `a` leaving the sealed blobs to `nibkeep/blob/1`.
+pub(crate) fn sync_apart(
+	a: &mut Replica,
+	b: &mut Replica,
+	binding: [u8; 32],
+	budget: Option<usize>,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	let (a_end, b_end) = pipes(a.endpoint, b.endpoint, binding, budget);
+	run_over(a, b, a_end, b_end, Exchange::Apart)
+}
+
+/// Moves the sealed blobs that `synced`, `a`'s sync with `b` apart, left, over
+/// `nibkeep/blob/1`: `a` connects to `b`, and its end is cut after `budget` messages if one
+/// is given. Returns what each side's exchange gave.
+pub(crate) fn move_blobs(
+	a: &mut Replica,
+	b: &mut Replica,
+	binding: [u8; 32],
+	budget: Option<usize>,
+	synced: &Synced,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	let (a_end, b_end) = pipes(a.endpoint, b.endpoint, binding, budget);
+	run_over(a, b, a_end, b_end, Exchange::Blobs(synced))
+}
+
+/// What two sides run over a connection.
+#[derive(Clone, Copy)]
+enum Exchange<'s> {
+	/// A sync.
+	Sync,
+	/// A sync that leaves the blobs apart.
+	Apart,
+	/// The exchange of blobs that a sync apart left.
+	Blobs(&'s Synced),
+}
+
 /// Syncs two replicas over the two ends of a connection: `a` connects to `b`. In a sync that
 /// succeeds, neither side waits for the other, or sends to it, while it holds what it
 /// received unsaved.
 pub(crate) fn sync_over(
 	a: &mut Replica,
 	b: &mut Replica,
+	a_end: Pipe,
+	b_end: Pipe,
+) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
+	run_over(a, b, a_end, b_end, Exchange::Sync)
+}
+
+fn run_over(
+	a: &mut Replica,
+	b: &mut Replica,
 	mut a_end: Pipe,
 	mut b_end: Pipe,
+	exchange: Exchange<'_>,
 ) -> (Result<Synced, SyncError>, Result<Synced, SyncError>) {
 	// What a sync that failed received was saved as it ended, as a replica's is.
 	a.unsaved.store(0, Ordering::Relaxed);
@@ -578,11 +704,18 @@ pub(crate) fn sync_over(
 	b_end.watched = Some((b.unsaved.clone(), noted.clone()));
 	let synced = std::thread::scope(|scope| {
 		let initiator = scope.spawn(|| {
-			let synced = nibkeep_sync::initiate(&mut a_end, a);
+			let synced = match exchange {
+				Exchange::Sync => nibkeep_sync::initiate(&mut a_end, a),
+				Exchange::Apart => nibkeep_sync::initiate_apart(&mut a_end, a),
+				Exchange::Blobs(synced) => nibkeep_sync::initiate_blobs(&mut a_end, a, synced),
+			};
 			drop(a_end);
 			synced
 		});
-		let responded = nibkeep_sync::respond(&mut b_end, b);
+		let responded = match exchange {
+			Exchange::Blobs(_) => nibkeep_sync::respond_blobs(&mut b_end, b),
+			Exchange::Sync | Exchange::Apart => nibkeep_sync::respond(&mut b_end, b),
+		};
 		drop(b_end);
 		(initiator.join().expect("the initiator ran"), responded)
 	});

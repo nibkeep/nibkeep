@@ -1,5 +1,6 @@
-# Proposes newer versions of the actions that the workflows use, which are pinned to
-# commits and so never change by themselves. One pull request a month holds them all.
+# Proposes newer versions of the actions that the workflows use, and of the base of the image
+# for containers, which are pinned to commits and digests and so never change by themselves.
+# One pull request a month holds the actions, and another the base.
 
 version: 2
 
@@ -11,3 +12,7 @@ updates:
     groups:
       actions:
         patterns: ["*"]
+  - package-ecosystem: docker
+    directory: /
+    schedule:
+      interval: monthly

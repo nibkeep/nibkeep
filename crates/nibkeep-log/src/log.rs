@@ -709,9 +709,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	}
 
 	/// Whether an operation governs the space ([`Kind::Governing`]): sets a field that
-	/// governs it, or retracts or replaces a statement of such a field that the state holds.
-	/// A change that governs the space holds nothing else: no retraction of secret
-	/// statements, as no statement that governs is secret.
+	/// governs it, or one that a later version added and states in governing changes
+	/// ([`fields::is_stated_governing`]), or retracts or replaces a statement of such a field
+	/// that the state holds. A change that governs the space holds nothing else: no
+	/// retraction of secret statements, as no statement that governs is secret.
 	///
 	/// # Errors
 	///
@@ -722,14 +723,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Operation::RetractSecret { .. } => return Ok(false),
 			_ => None,
 		};
-		if asserted.is_some_and(fields::is_governing) {
+		if asserted.is_some_and(fields::is_stated_governing) {
 			return Ok(true);
 		}
 		for &id in operation.superseded().into_iter().flatten() {
 			if self
 				.state
 				.statement(id)?
-				.is_some_and(|statement| fields::is_governing(&statement.field))
+				.is_some_and(|statement| fields::is_stated_governing(&statement.field))
 			{
 				return Ok(true);
 			}
@@ -1464,6 +1465,21 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.added_before(first.as_bytes(), second.as_bytes()))
 	}
 
+	/// Sorts `keys` as [`Log::added_before`] ranks them, the one added first before the others;
+	/// those that no listing gave a time go last, by their IDs.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn sort_by_added(&self, keys: &mut [KeyId], space: &SpaceKeys) -> Result<(), LogError> {
+		let governance = self.governance(space)?;
+		keys.sort_by_key(|key| {
+			let added = governance.added(key.as_bytes()).copied();
+			(added.is_none(), added, *key)
+		});
+		Ok(())
+	}
+
 	/// Whether a governing change that counts lists a key, or the space's first change does
 	/// not govern it.
 	///
@@ -2064,6 +2080,16 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	///
 	/// Returns an error if the storage of the state or the history cannot be read.
 	pub fn author_of(&self, statement: StatementId) -> Result<Option<KeyId>, S::Error> {
+		Ok(self.asserted(statement)?.map(|(author, _)| author))
+	}
+
+	/// The replica that first asserted a statement, and the time of its change, if this
+	/// replica can read the statement.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage of the state or the history cannot be read.
+	pub fn asserted(&self, statement: StatementId) -> Result<Option<(KeyId, Timestamp)>, S::Error> {
 		let Some(change) = self
 			.state
 			.storage()
@@ -2075,7 +2101,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(self
 			.history
 			.change(ChangeId::from_hash(change))?
-			.map(|change| change.author()))
+			.map(|change| (change.author(), change.timestamp())))
 	}
 
 	fn parents_accepted(&self, change: &Change) -> Result<bool, LogError> {

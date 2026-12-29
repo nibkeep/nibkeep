@@ -7,8 +7,8 @@ use ml_dsa::MlDsa65;
 use ml_dsa::signature::Keypair as _;
 use nibkeep_base::cbor::{self, ToCbor, Value};
 use nibkeep_crypto::{
-	CryptoError, Ed25519Key, Ed25519Signature, KeyId, ML_DSA_KEY_LEN, ShortKey, Signature,
-	SigningKey, VerifyingKey,
+	CryptoError, Ed25519Key, Ed25519Signature, Ed25519SigningKey, KeyId, ML_DSA_KEY_LEN, ShortKey,
+	Signature, SigningKey, VerifyingKey,
 };
 
 /// Secret and public keys from RFC 8032, section 7.1, tests 1 to 3.
@@ -442,4 +442,34 @@ fn signing_keys_are_never_printed() {
 		.iter()
 		.fold(String::new(), |text, byte| text + &format!("{byte:02x}"));
 	assert!(printed.contains(&public), "{printed}");
+}
+
+/// An endpoint's key signs with the secret key of RFC 8032 as it is given, so that the
+/// endpoint's ID checks what it signs.
+#[test]
+fn an_ed25519_key_given_signs_as_rfc_8032_and_the_ed25519_half_do() {
+	for (secret, public) in RFC_8032 {
+		let secret: [u8; 32] = hex(secret).try_into().expect("32 bytes");
+		let key = Ed25519SigningKey::from_bytes(&secret);
+		assert_eq!(key.verifying_key().as_bytes().to_vec(), hex(public));
+		let signature = key.sign("nibkeep test", b"hello");
+		assert_eq!(
+			key.verifying_key()
+				.verify("nibkeep test", b"hello", &signature),
+			Ok(())
+		);
+		assert_eq!(
+			key.verifying_key()
+				.verify("nibkeep other test", b"hello", &signature),
+			Err(CryptoError::InvalidSignature)
+		);
+		let dalek = ed25519_dalek::SigningKey::from_bytes(&secret);
+		assert_eq!(
+			signature.as_bytes(),
+			&dalek
+				.sign(&encoded(None, "nibkeep test", b"hello"))
+				.to_bytes()
+		);
+	}
+	assert!(!format!("{:?}", Ed25519SigningKey::from_bytes(&[7; 32])).contains("0707"));
 }

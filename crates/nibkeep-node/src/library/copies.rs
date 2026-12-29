@@ -15,7 +15,7 @@ use nibkeep_crypto::rand_core::{CryptoRng, TryCryptoRng, TryRng};
 use nibkeep_governance::PairingCode;
 use nibkeep_keys::{KeyFile, NewProtection, Protection, Unlocker};
 use nibkeep_store::{CopiedBlobs, CopiedItem, log_path, take_copied_log};
-use nibkeep_sync::{Holder, Transport, TransportError};
+use nibkeep_sync::{Holder, Peer, Transport, TransportError};
 
 use super::sync::{Joining, Sponsor, Syncing, endpoint_of};
 use super::taking::NewDevice;
@@ -375,7 +375,7 @@ impl Library {
 					// What this replica cannot save is an error of its own.
 					Err(Taking::Here(error)) => return Err(error),
 				}
-				syncing.finish_space(space)?;
+				syncing.finish_space(space, false)?;
 			}
 			drop(blobs);
 			let _ = fs::remove_dir_all(&private_blobs);
@@ -931,7 +931,7 @@ fn take(
 				As::ThisReplica => syncing.short_key(),
 				As::Authors => parcel.change.author_key(),
 			};
-			syncing.receive_change(space, &from, *parcel)
+			syncing.receive_change(space, &Peer::Replica(from), *parcel)
 		}
 		CopiedItem::RecordKey(statement, key) => syncing.receive_record_key(space, statement, key),
 		CopiedItem::BlobKey(sealed, key) => syncing.receive_blob_key(space, sealed, key),

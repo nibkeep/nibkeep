@@ -1,6 +1,8 @@
 # Storage
 
-- **Version:** 3
+- **Version:** 4
+
+Version 4 adds the folder `partial/`, the parts of sealed blobs that a transfer through `nibkeep/blob/1` left when it stopped (section 3). Engines of version 3 read and write what version 4 stores, and leave the folder as it is.
 
 Version 3 keeps the history in much less room: a new layout of the log file (section 2) and of the state file (section 5), recipes and packs of files' versions beside whole blobs, and small blobs as rows of a database (section 3). It also keeps what a device knows of its places in a new index (section 1.5), and what programs save in them (section 1.8). Engines that know only version 2 can read none of it, so the version of a replica's stored files is 2 from then on (section 1.6).
 
@@ -33,9 +35,10 @@ The directory holds replicas, each in a folder `replicas/<name>/` with a random 
 | `drafts.sqlite`, `drafts/` | The drafts that this device and the user's others tell each other, and the large ones, sealed, a file each (section 1.9) |
 | `saves.sqlite`, `saves/`, `saves.damaged/` | What programs saved in the replica's places, and the large contents of that, sealed, a file each; and what was moved aside as it was damaged (section 1.8) |
 | `blobs/`, `blobs.sqlite`, `blobs.open` | The sealed blobs the replica holds, the large ones as a file each and the small ones as rows, shared by its spaces ([section 3](#3-blobs)) |
-| `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, and to move one aside after a check ([section 3](#3-blobs)) |
+| `blobs.lock` | Empty; locked to write or delete a small sealed blob, to delete a large one, to save a received wrapped key for one, to take up one that another space holds, to move one aside after a check, and to open, move or delete a part ([section 3](#3-blobs)) |
 | `blobs.damaged`, `blobs.repaired` | There from when a program found `blobs.sqlite` damaged until it is repaired, empty; and the new one that a repair writes ([section 3](#3-blobs)) |
 | `damaged/` | Sealed blobs that checks found damaged, moved aside until an intact copy takes their place ([section 3](#3-blobs)) |
+| `partial/` | Parts of sealed blobs that the replica is receiving, until they are whole ([section 3](#3-blobs)) |
 | `kept/` | On a device that waits before purging, sealed blobs whose keys a purge destroyed, kept apart until the wait ends ([section 3](#3-blobs)) |
 | `spaces/` | The spaces |
 
@@ -527,6 +530,8 @@ A small blob's row is committed to `blobs.sqlite` before its key is saved, with 
 A received blob, whose key came before it, gets no row of `unnamed`. So a blob without a key that is not there stays: its key may have been lost with a damaged log file, and come back with a sync.
 
 **Sharing.** A space adding content that another space of the replica holds with a key of the same kind, secret or ordinary, reads that copy whole, checks its content hash, and saves that copy's blob key wrapped with its own keys instead of sealing the content anew ([Log](log.md#6-blob-keys)). Of several such copies, it tries the one with the smallest sealed hash first. It never takes up a copy whose sealed hash it purged, or that does not hold the content; it seals the content anew instead. It saves the key holding `blobs.lock`, after finding the blob still there, so no other space deletes it meanwhile, and, like any key saved apart from a change, after catching up with other programs' writes to the space (section 1.4). A space also saves a wrapped blob key it receives under `blobs.lock`, so a space that purges the blob either sees the key and keeps the blob, or deletes the blob first, and the sealed blob that follows the key brings it back.
+
+**Parts.** A replica writes a blob that it receives through `nibkeep/blob/1` ([Blobs](blob.md)) to `partial/<algorithm>-<digest>`, from its first byte, as the bytes come, holding an exclusive lock on the file while it writes; a program that finds the lock taken writes nothing to it. It opens the file, and moves or deletes it, holding `blobs.lock`, so that no program writes to a part that was moved meanwhile. A transfer that stops leaves the file, and the next goes on from its end; a write to the file that fails, as on a full disk, deletes it, so that it holds no room. Once the file holds the blob's size, the replica checks it: if the BLAKE3 hash of what the file held before, read again, and of the bytes that came is the sealed hash, the replica puts the blob in place as one that it wrote (above): it syncs a large one's file and moves it through the receiving space's `tmp/`, and saves a smaller one as a row, then deletes the part. If not, it deletes the part. A blob of up to 64 KiB that comes from its first byte needs no part: the replica may hold its bytes in memory, and save it with others once they are whole and have its sealed hash; if the transfer stops first, it comes again from its start. A part is deleted when the replica holds the blob, when no space of the replica holds a wrapped key for it, and when it was last written 7 days ago or more. Nothing reads a part as a blob: the replica does not hold the blob until it is in place.
 
 **Holding.** A replica holds a blob while its file is in place, or its row there. It deletes that when it no longer needs a copy, keeping the key, unless another of its spaces keeps a key for it. Each space's `verified_blobs` records when the replica last read a blob in full and found it intact: when it sealed, received or checked it. A row there without the blob means nothing. After a pass that deleted small blobs, `blobs.sqlite` gives the pages it freed back to the disk.
 

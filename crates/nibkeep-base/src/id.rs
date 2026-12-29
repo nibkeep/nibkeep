@@ -1,4 +1,4 @@
-//! Random identifiers for entities, spaces and people.
+//! Random identifiers for entities, spaces, people and mailboxes.
 
 use std::fmt;
 use std::str::FromStr;
@@ -115,6 +115,12 @@ identifier!(
 identifier!(
 	/// Identifies a statement: one value of one field of an entity, with its qualifiers.
 	StatementId
+);
+
+identifier!(
+	/// Identifies a mailbox on a relay, which the relay draws when it makes the mailbox's
+	/// token.
+	MailboxId
 );
 
 /// The error returned for text that is not an identifier in its text form.

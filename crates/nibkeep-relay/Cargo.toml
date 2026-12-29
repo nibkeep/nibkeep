@@ -1,0 +1,60 @@
+[package]
+autotests = false
+name = "nibkeep-relay"
+description = "nibrelay's server for NibKeep: forwards connections between replicas on iroh's relay protocol, and keeps mailboxes, with no keys of a space"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme.workspace = true
+keywords.workspace = true
+publish.workspace = true
+
+[features]
+# A relay on 127.0.0.1, with a certificate for localhost that it makes itself, for tests of
+# this crate and of others.
+testing = ["dep:rcgen"]
+
+[dependencies]
+nibkeep-base = { workspace = true }
+nibkeep-crypto = { workspace = true }
+nibkeep-log = { workspace = true }
+nibkeep-sync = { workspace = true }
+nibkeep-tls = { workspace = true }
+# The passes and the endpoint key of mailboxes.
+getrandom = { workspace = true }
+iroh-base = { workspace = true }
+iroh-relay = { workspace = true, features = ["server"] }
+rcgen = { workspace = true, optional = true }
+# The mailboxes' database, as nibkeep-store keeps a library's: SQLite, built in.
+rusqlite = { workspace = true, features = ["array", "fallible_uint"] }
+rustls = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true, features = ["fs"] }
+# The bucket store: an S3 client, its requests signed with SigV4 (HMAC-SHA256), over HTTPS
+# with the web PKI's roots, and the secret of its keys cleared from memory once dropped.
+hmac = { workspace = true }
+reqwest = { workspace = true }
+sha2 = { workspace = true }
+webpki-roots = { workspace = true }
+zeroize = { workspace = true }
+
+[dev-dependencies]
+# Changes, keys and blobs of spaces, which replicas leave in the mailboxes of the tests.
+nibkeep-log = { workspace = true }
+nibkeep-sync = { workspace = true, features = ["testing"] }
+nibkeep-testkit = { workspace = true }
+nibkeep-time = { workspace = true }
+# Endpoints that reach each other through a relay, and learn their address from it.
+iroh = { workspace = true, features = ["unstable-net-report"] }
+tokio = { workspace = true, features = ["macros", "net"] }
+tokio-rustls = { workspace = true }
+
+[[test]]
+name = "tests"
+path = "tests/main.rs"
+required-features = ["testing"]
+
+[lints]
+workspace = true

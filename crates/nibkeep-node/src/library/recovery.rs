@@ -10,13 +10,14 @@ use getrandom::SysRng;
 use getrandom::rand_core::UnwrapErr;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{DecryptionKey, RecoveryCode, VerifyingKey, key_hash};
+use nibkeep_crypto::{DecryptionKey, KeyId, RecoveryCode, VerifyingKey, key_hash};
 use nibkeep_governance::{
-	RECOVERY_CODE, RecoveryEntry, RecoveryStatement, Roster, SPACE_ENTRY, SpaceEntry,
+	Code, RECOVERY_CODE, RecoveryEntry, RecoveryStatement, Roster, SPACE_ENTRY, SpaceEntry,
 	recovery_record, state_recovery_code, state_recovery_entry,
 };
 use nibkeep_keys::SpaceKeyMap;
 use nibkeep_model::{Name, Value, fields};
+use nibkeep_sync::mailbox::{MOST_RECOVERY_KEYS, RecoveryCopy};
 
 use super::Library;
 use super::policies::assert;
@@ -67,6 +68,14 @@ pub(crate) enum RecoveryFileNeed {
 	Written(RecoveryFile),
 	/// To remove it, as no code stands.
 	Removed,
+}
+
+/// The recovery keys of the person's codes, as their mailboxes are to keep them.
+pub(crate) struct MailboxRecoveryKeys {
+	/// The IDs of the recovery keys that a mailbox's recovery file holds entries for, sorted.
+	pub(crate) standing: Vec<KeyId>,
+	/// The IDs of those that the personal space revokes.
+	pub(crate) revoked: BTreeSet<KeyId>,
 }
 
 /// What a check of a recovery code on a device that works found.
@@ -234,21 +243,7 @@ impl Library {
 		let Some((first, hash, root)) = self.what_codes_sign()? else {
 			return Ok(RecoveryFileNeed::Kept);
 		};
-		// The person's own codes alone: a recovery takes the person from the entry that its
-		// code opens, and a code's statement copied onto a record for another member, as its
-		// signature allows, opens with the same code. Each with the entry that it signed for
-		// the space, which the roster takes only for this space and the code's record, and so
-		// its member.
-		let standing: Vec<(&nibkeep_governance::Code, &RecoveryEntry)> = roster
-			.codes()
-			.filter(|code| code.stands() && code.statement.member == self.info.user)
-			.filter_map(|code| {
-				code.entries
-					.iter()
-					.find(|entry| entry.root == root && entry.hash == hash)
-					.map(|entry| (code, entry))
-			})
-			.collect();
+		let standing = self.codes_with_entries(&roster, (hash, root));
 		if standing.is_empty() {
 			return Ok(if existing.is_some() {
 				RecoveryFileNeed::Removed
@@ -275,21 +270,137 @@ impl Library {
 		if kept {
 			return Ok(RecoveryFileNeed::Kept);
 		}
+		Ok(RecoveryFileNeed::Written(self.sealed_to(
+			&standing,
+			&first,
+			(hash, root),
+		)))
+	}
+
+	/// The person's own codes that stand, each with the entry that it signed for the personal
+	/// space, whose first key has the hash `hash` and whose first change is `root`; those that
+	/// have none left out. The person's own alone: a recovery takes the person from the entry
+	/// that its code opens, and a code's statement copied onto a record for another member, as
+	/// its signature allows, opens with the same code. The roster takes an entry only for this
+	/// space and the code's record, and so its member.
+	fn codes_with_entries<'r>(
+		&self,
+		roster: &'r Roster,
+		(hash, root): (Hash, Hash),
+	) -> Vec<(&'r Code, &'r RecoveryEntry)> {
+		roster
+			.codes()
+			.filter(|code| code.stands() && code.statement.member == self.info.user)
+			.filter_map(|code| {
+				code.entries
+					.iter()
+					.find(|entry| entry.root == root && entry.hash == hash)
+					.map(|entry| (code, entry))
+			})
+			.collect()
+	}
+
+	/// A recovery file that holds the personal space's first key `first` for `codes`.
+	fn sealed_to(
+		&self,
+		codes: &[(&Code, &RecoveryEntry)],
+		first: &nibkeep_crypto::Key,
+		(hash, root): (Hash, Hash),
+	) -> RecoveryFile {
 		let mut rng = UnwrapErr(SysRng);
-		let entries: Vec<(EntityId, SpaceEntry, nibkeep_crypto::Signature)> = standing
+		let entries: Vec<(EntityId, SpaceEntry, nibkeep_crypto::Signature)> = codes
 			.iter()
 			.map(|(code, signed)| {
 				let entry = SpaceEntry::seal(
 					&code.statement.encryption,
-					(personal, code.statement.member, root),
+					(self.info.personal, code.statement.member, root),
 					code.record,
-					(&first, hash),
+					(first, hash),
 					&mut rng,
 				);
 				(code.record, entry, signed.signature.clone())
 			})
 			.collect();
-		Ok(RecoveryFileNeed::Written(RecoveryFile::new(entries)))
+		RecoveryFile::new(entries)
+	}
+
+	/// The codes that a mailbox's recovery file holds entries for: of those that stand, as in
+	/// [`Library::recovery_file_anew`], the [`MOST_RECOVERY_KEYS`] newest.
+	fn codes_in_mailbox<'r>(
+		&self,
+		roster: &'r Roster,
+		signed: (Hash, Hash),
+	) -> Vec<(&'r Code, &'r RecoveryEntry)> {
+		let mut codes = self.codes_with_entries(roster, signed);
+		codes.sort_by_key(|(code, _)| std::cmp::Reverse((code.at, code.change)));
+		codes.truncate(MOST_RECOVERY_KEYS);
+		codes
+	}
+
+	/// The IDs of the recovery keys that a mailbox's recovery file is to hold entries for, and
+	/// of those that the personal space revokes.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub(crate) fn mailbox_recovery_keys(&self) -> Result<MailboxRecoveryKeys, NodeError> {
+		let roster = self.roster(self.info.personal)?;
+		let mut standing: Vec<KeyId> = match self.what_codes_sign()? {
+			Some((_, hash, root)) => self
+				.codes_in_mailbox(&roster, (hash, root))
+				.into_iter()
+				.map(|(code, _)| code.statement.key.id())
+				.collect(),
+			None => Vec::new(),
+		};
+		standing.sort_unstable();
+		Ok(MailboxRecoveryKeys {
+			standing,
+			revoked: roster
+				.codes()
+				.filter(|code| !code.stands())
+				.map(|code| code.statement.key.id())
+				.collect(),
+		})
+	}
+
+	/// What a mailbox of the person's is to keep for a recovery, sealed anew: the recovery
+	/// file, and the IDs of the recovery keys that open it; `None` while no code stands.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub(crate) fn mailbox_recovery_copy(&self) -> Result<Option<RecoveryCopy>, NodeError> {
+		let roster = self.roster(self.info.personal)?;
+		let Some((first, hash, root)) = self.what_codes_sign()? else {
+			return Ok(None);
+		};
+		let codes = self.codes_in_mailbox(&roster, (hash, root));
+		if codes.is_empty() {
+			return Ok(None);
+		}
+		let mut keys: Vec<KeyId> = codes
+			.iter()
+			.map(|(code, _)| code.statement.key.id())
+			.collect();
+		keys.sort_unstable();
+		Ok(Some(RecoveryCopy {
+			keys,
+			file: self.sealed_to(&codes, &first, (hash, root)).to_bytes(),
+		}))
+	}
+
+	/// The short name of the person's code with the recovery key `key`, if it stands.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the personal space cannot be read.
+	pub(crate) fn standing_code(&self, key: KeyId) -> Result<Option<String>, NodeError> {
+		Ok(self
+			.roster(self.info.personal)?
+			.codes()
+			.find(|code| code.stands() && code.statement.key.id() == key)
+			.map(|code| RecoveryCode::name_of(&code.statement.key)))
 	}
 
 	/// What a code signs of the personal space, as its entry names it, and the first key that

@@ -6,10 +6,14 @@
 use crate::common;
 
 use crate::common::{TIMEOUT, Test, library};
-use nibkeep_cli::CliError;
+use clap::Parser as _;
+use nibkeep_base::MailboxId;
+use nibkeep_cli::{Cli, CliError};
 use nibkeep_crypto::RecoveryCode;
+use nibkeep_net::testing::TestMailbox;
+use nibkeep_node::mailbox::{Caller, Mailboxes as _, RecoveryLink};
 use nibkeep_node::{
-	KEYSTORE_SERVICE, Library, NetworkOptions, NewProtection, Protection, Unlocker,
+	KEYSTORE_SERVICE, Library, NetworkOptions, NewProtection, NodeError, Protection, Unlocker,
 };
 use nibkeep_testkit::TestRng;
 
@@ -601,6 +605,216 @@ fn a_library_comes_back_on_a_new_computer_from_its_code_and_a_backup() {
 	}
 	// The code still stands, and is the library's.
 	assert_eq!(new.json(&["recovery", "list"])[0]["revoked"], false);
+}
+
+/// A laptop's library with a mailbox at `relay`, and a recovery code that it names, after a
+/// sync that took the code there: the code, and the link that the laptop gave with it.
+fn with_a_mailbox(name: &str, relay: &TestMailbox) -> (Test, &'static str, String) {
+	let mut test = library(name);
+	let token = relay.token(MailboxId::from_bytes([6; 16]), 1 << 30);
+	test.nib(&["mailbox", "open", &relay.link(token).to_string()])
+		.expect("opens");
+	let made = test.nib(&["recovery", "new"]).expect("makes");
+	let link = RecoveryLink {
+		relay: relay.endpoint(),
+		at: relay.at(),
+	}
+	.to_string();
+	assert!(made.contains(&format!("\n  {link}\n")), "{made}");
+	assert!(
+		made.contains("whoever has it reads everything in this library"),
+		"{made}"
+	);
+	let code = printed_code(&made);
+	test.answer(&[code]);
+	let confirmed = test.nib(&["recovery", "confirm"]).expect("confirms");
+	let waits = format!(
+		"It brings the library back from your mailbox at {} once this device synced with it: nib sync.",
+		relay.at()
+	);
+	assert!(confirmed.contains(&waits), "{confirmed}");
+	assert!(!confirmed.contains("nib backup new"), "{confirmed}");
+	let listed = test.nib(&["recovery", "list"]).expect("lists");
+	assert!(
+		listed.contains(&format!(
+			"  not in your mailbox at {} yet: nib sync\n",
+			relay.at()
+		)),
+		"{listed}"
+	);
+	test.nib(&["sync", "--wait", "0"]).expect("syncs");
+	let listed = test.nib(&["recovery", "list"]).expect("lists");
+	assert!(
+		listed.contains(&format!(
+			"  in your mailbox at {}: nib recovery restore {link}\n",
+			relay.at()
+		)),
+		"{listed}"
+	);
+	let carried = &test.json(&["recovery", "list"])[0]["mailboxes"][0];
+	assert_eq!(carried["carries"], true);
+	assert_eq!(carried["link"], link.as_str());
+	(test, code, link)
+}
+
+#[test]
+fn a_library_comes_back_on_a_new_computer_from_its_code_and_its_mailbox() {
+	let relay = TestMailbox::start(&[41; 32]);
+	let (mut test, code, link) = with_a_mailbox("recovery, mailbox", &relay);
+	test.nib(&["space", "new", "Household"]).expect("makes");
+	test.nib(&["mailbox", "add", "Household"]).expect("adds");
+	test.nib(&["sync", "--wait", "0"]).expect("syncs");
+
+	// The laptop is lost. A link of another kind, or a code of another library, makes nothing.
+	let mut new = Test::with_keystore("recovery, mailbox, new computer");
+	let refused = Cli::try_parse_from(["nib", "recovery", "restore", "nibkeep:pair/abc"])
+		.expect_err("refuses")
+		.to_string();
+	assert!(
+		refused.contains("which starts with nibkeep:recover/"),
+		"{refused}"
+	);
+	let other = RecoveryCode::generate(&mut TestRng::new("another library's code"));
+	let other: &'static str = Box::leak(other.to_text().as_str().to_owned().into_boxed_str());
+	new.answer(&[other]);
+	let refused = new.nib(&["recovery", "restore", &link, "--device", "desktop"]);
+	assert!(
+		matches!(
+			&refused,
+			Err(CliError::Node(NodeError::NoMailboxForCode(at))) if *at == relay.at()
+		),
+		"{refused:?}"
+	);
+	assert!(!new.here.join(".nib").exists());
+	new.answer(&[code]);
+	let recovered = new
+		.nib(&["recovery", "restore", &link, "--device", "desktop"])
+		.expect("recovers");
+	for said in [
+		format!(
+			"Brought your library back from your mailbox at {}.",
+			relay.at()
+		),
+		"which you lost: laptop".to_owned(),
+		"Your spaces came back too: Household.".to_owned(),
+		format!(
+			"Synced through your mailbox {} at {}",
+			MailboxId::from_bytes([6; 16]),
+			relay.at()
+		),
+	] {
+		assert!(recovered.contains(&said), "{said}: {recovered}");
+	}
+	assert!(!recovered.contains("nib mailbox join"), "{recovered}");
+	// It is the mailbox's device now, and the laptop, found again, is told.
+	let entry = &new.json(&["mailbox", "list"])[0];
+	assert_eq!(entry["owner_device"], true, "{entry}");
+	let synced = test.nib(&["sync", "--wait", "0"]);
+	assert!(
+		matches!(synced, Err(CliError::Node(NodeError::Revoked))),
+		"{synced:?}"
+	);
+	let devices = test.json(&["device", "list"]);
+	let laptop = devices
+		.as_array()
+		.expect("a list")
+		.iter()
+		.find(|device| device["this"] == true)
+		.expect("itself");
+	assert_eq!(laptop["revoked"], true, "{laptop}");
+}
+
+#[test]
+fn a_mailbox_that_was_not_reached_is_joined_later_with_the_code() {
+	let relay = TestMailbox::start(&[42; 32]);
+	let (mut test, code, link) = with_a_mailbox("recovery, mailbox later", &relay);
+	let folder = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		"recovery, mailbox later, drive",
+	)
+	.join("NibKeep");
+	let path = folder.to_str().expect("UTF-8");
+	test.nib(&["backup", "new", path, "--name", "Blue stick"])
+		.expect("adds");
+	let mut new = Test::with_keystore("recovery, mailbox later, new computer");
+	// The library comes back from the backup while the mailbox takes no code, as one that a
+	// thief took the file from.
+	let mut memory = relay.mailboxes().clone();
+	let caller = caller(&test, MailboxId::from_bytes([6; 16]));
+	let access = memory.access(&caller).expect("reads").expect("an owner");
+	assert!(access.owner);
+	memory
+		.set_recovery(&caller, None)
+		.expect("sets")
+		.expect("may");
+	new.answer(&[code]);
+	let recovered = new
+		.nib(&["recovery", "restore", path, "--device", "desktop"])
+		.expect("recovers");
+	assert!(
+		recovered.contains("keeps no mailbox that this recovery code opens")
+			&& recovered.contains("Your library is whole here, but that mailbox does not know this device yet. One that keeps files for you takes your code once another device of yours has synced with it: then run nib mailbox join")
+			&& recovered.contains("One that keeps nothing, as its relay only forwards, never takes a code"),
+		"{recovered}"
+	);
+	new.answer(&[code]);
+	let refused = new.nib(&["mailbox", "join"]);
+	assert!(
+		matches!(refused, Err(CliError::SyncsFailed(1))),
+		"{refused:?}"
+	);
+	// The laptop turns up, and puts the file back before it learns that it was revoked.
+	test.nib(&["sync", "--wait", "0"]).expect("syncs");
+	new.answer(&[code]);
+	let joined = new.nib(&["mailbox", "join"]).expect("joins");
+	assert!(
+		joined.contains(&format!(
+			"This device syncs with your mailbox {} at {} again.",
+			MailboxId::from_bytes([6; 16]),
+			relay.at()
+		)),
+		"{joined}"
+	);
+	assert_eq!(new.json(&["mailbox", "list"])[0]["owner_device"], true);
+	let listed = new.nib(&["recovery", "list"]).expect("lists");
+	assert!(listed.contains(&link), "{listed}");
+	// With --json, a program that runs nib reads that the mailbox did not take the device.
+	memory
+		.set_recovery(&self::caller(&new, MailboxId::from_bytes([6; 16])), None)
+		.expect("sets")
+		.expect("may");
+	let mut other = Test::with_keystore("recovery, mailbox later, another computer");
+	other.answer(&[code]);
+	let restored = other.json(&["recovery", "restore", path, "--device", "tablet"]);
+	assert_eq!(restored["device"]["name"], "tablet", "{restored}");
+	assert_eq!(restored["mailboxes"].as_array().map(Vec::len), Some(1));
+	let why = restored["mailboxes"][0]["error"]
+		.as_str()
+		.expect("an error");
+	assert!(why.contains("keeps no mailbox that this recovery code opens"));
+	// A device without a mailbox has none to join, and is asked for nothing.
+	let mut without = library("recovery, no mailbox to join");
+	let asked = without.asked;
+	assert!(matches!(
+		without.nib(&["mailbox", "join"]),
+		Err(CliError::Node(NodeError::WhichMailbox(_)))
+	));
+	assert_eq!(without.asked, asked);
+}
+
+/// The device of `test`, as a caller of `mailbox`.
+fn caller(test: &Test, mailbox: MailboxId) -> Caller {
+	let library = open(test);
+	let replicas = library.replicas().expect("lists");
+	let own = replicas.iter().find(|replica| replica.this);
+	Caller {
+		mailbox,
+		key: own
+			.and_then(|replica| replica.signing.as_ref())
+			.expect("its key")
+			.short(),
+		endpoint: [0; 32],
+	}
 }
 
 /// Pairs a device named `name` with the library of `laptop`, in a test of its own whose name

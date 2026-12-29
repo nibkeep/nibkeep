@@ -1,0 +1,69 @@
+# Syncs one NibKeep library on a server, such as a NAS, with no login session and no keystore:
+# nibsync --service, its keys unlocked by a key file. One instance for each library, named
+# after its settings, which /etc/nibkeep/INSTANCE.conf holds: systemctl enable --now
+# nibsync@family starts the instance that /etc/nibkeep/family.conf sets. See the page
+# "A NAS" of the documentation.
+
+[Unit]
+Description=NibKeep sync service for the library %i
+Documentation=https://github.com/nibkeep/nibkeep/blob/main/docs/NAS.md
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=exec
+ExecStart=/usr/local/bin/nibsync --service
+# NIBKEEP_LIBRARY, NIBKEEP_KEY_FILE and NIBKEEP_PORT, as nibsync@.conf.example shows.
+EnvironmentFile=/etc/nibkeep/%i.conf
+# A user of its own, which holds the library and its key file in its state folder,
+# /var/lib/nibkeep, where nobody else may read them.
+User=nibkeep
+Group=nibkeep
+StateDirectory=nibkeep
+StateDirectoryMode=0700
+UMask=0077
+# It ends with the syncs under way once stopped; a failure, as a port that another program
+# has, starts it again.
+Restart=on-failure
+RestartSec=10s
+TimeoutStopSec=60s
+# The server holds about 35 open files at rest, and about 6 more for each connection; the
+# default of 1024 ran out with 200 connections that stalled at once, which stopped the server.
+# 4096 leaves room for some 650 connections, more than a small server's memory holds, at
+# about 2.3 MB each.
+LimitNOFILE=4096
+
+# It writes only the state folder, and the folders that ReadWritePaths= names: add to that
+# list, in a drop-in of systemctl edit nibsync@INSTANCE, for a library elsewhere.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/nibkeep
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateUsers=yes
+RemoveIPC=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+# The network, mDNS on the home network included, and the kernel's list of network interfaces.
+RestrictAddressFamilies=AF_INET AF_INET6 AF_NETLINK AF_UNIX
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+CapabilityBoundingSet=
+AmbientCapabilities=
+
+[Install]
+WantedBy=multi-user.target

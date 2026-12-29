@@ -22,7 +22,7 @@ use nibkeep_model::{
 };
 use nibkeep_std::{CONTENT, FILE, PACK};
 use nibkeep_sync::{
-	Holder, Holding, MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, item_id, pack_header,
+	Holder, Holding, MOST_PACK_BLOB, PACK_SIZE, PackItem, PackReader, Peer, item_id, pack_header,
 	pack_item,
 };
 
@@ -1633,7 +1633,7 @@ impl Library {
 							// Taken as from its author, so that what a replica that the space
 							// ended made after that is left out, as a sync with it leaves it.
 							let author = parcel.change.author_key();
-							if syncing.receive_change(space, &author, *parcel)? {
+							if syncing.receive_change(space, &Peer::Replica(author), *parcel)? {
 								done.taken.changes += 1;
 							}
 						}
@@ -1687,7 +1687,7 @@ impl Library {
 					done.taken.bytes += size;
 				}
 			}
-			syncing.finish_space(space)?;
+			syncing.finish_space(space, false)?;
 		}
 		done.refused += syncing.refused();
 		Ok(())

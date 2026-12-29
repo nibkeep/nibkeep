@@ -273,6 +273,14 @@ impl Process {
 		}
 	}
 
+	/// Asks it to end, with what it started, with SIGTERM, unless it ended.
+	#[cfg(unix)]
+	pub(crate) fn terminate(&mut self) {
+		if self.ended().is_none() {
+			unix::terminate_group(&self.child);
+		}
+	}
+
 	/// Kills it at once, with what it started, and waits until it is gone.
 	pub(crate) fn kill(&mut self) -> ExitStatus {
 		if let Some(status) = self.ended {
@@ -544,6 +552,13 @@ mod unix {
 	pub(super) fn interrupt_group(child: &Child) {
 		if let Some(group) = group(child) {
 			send(group, libc::SIGINT);
+		}
+	}
+
+	/// Asks the command's process group to end, as the system's service manager does.
+	pub(super) fn terminate_group(child: &Child) {
+		if let Some(group) = group(child) {
+			send(group, libc::SIGTERM);
 		}
 	}
 

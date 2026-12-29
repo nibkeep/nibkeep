@@ -3,9 +3,12 @@
 
 use std::path::Path;
 
+use nibkeep_base::MailboxId;
+use nibkeep_net::testing::TestMailbox;
 use serde_json::json;
 
-use crate::{ask, folder, turn};
+use crate::recovery::synced_with_mailboxes;
+use crate::{ask, folder, made, turn};
 
 /// A run for the library in `folder`, for a few seconds.
 fn run(folder: &str) -> serde_json::Value {
@@ -66,6 +69,21 @@ fn background_sync_runs_only_by_the_keystore_while_the_switch_is_on() {
 	assert_eq!(run(&empty)["outcome"], "no_library");
 	// Stopping with no run under way does nothing.
 	assert_eq!(ask(&json!({"op": "stop_background_sync"})), json!({}));
+}
+
+#[test]
+fn a_library_on_no_other_device_syncs_in_the_background_with_its_mailbox() {
+	let _turn = turn();
+	let relay = TestMailbox::start(&[52; 32]);
+	let folder = made("background, mailbox");
+	synced_with_mailboxes(&relay, Some(MailboxId::from_bytes([52; 16])));
+	let kept = ask(&json!({
+		"op": "keep_key_in_keystore", "folder": folder, "passphrase": "correct horse",
+	}));
+	assert_eq!(kept, json!({}));
+	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
+	let ran = ask(&json!({"op": "background_sync", "folder": folder, "seconds": 30}));
+	assert_eq!(ran["outcome"], "synced", "{ran}");
 }
 
 fn folder_text(name: &str) -> String {

@@ -3,6 +3,11 @@
 //! confidential against a future quantum computer, as long as either half holds. Everything
 //! else in TLS is ring's, which has no ML-KEM: the ML-KEM half is the `ml-kem` crate's, as
 //! in the X-Wing keys of `nibkeep-crypto`, and the X25519 half is ring's own group.
+//!
+//! Replicas use [`provider`], and so does a relay where they reach it. A relay's HTTPS port
+//! also takes [`provider_with_x25519`], so that a certificate authority reaches it
+//! (`docs/Technical-design.md`, 10.7). This crate holds no key of NibKeep's own, so a relay
+//! takes it without the engine.
 
 use std::sync::Arc;
 
@@ -31,15 +36,28 @@ const INVALID: Error = Error::PeerMisbehaved(PeerMisbehaved::InvalidKeyShare);
 
 /// ring's crypto provider with X25519MLKEM768 as its only key exchange, so that neither side
 /// offers or accepts a classical one.
-pub(crate) fn provider() -> Arc<CryptoProvider> {
+#[must_use]
+pub fn provider() -> Arc<CryptoProvider> {
 	Arc::new(CryptoProvider {
 		kx_groups: vec![X25519MLKEM768],
 		..default_provider()
 	})
 }
 
+/// ring's crypto provider with X25519MLKEM768 first and X25519 after it, for a relay's HTTPS
+/// port alone: a certificate authority's ACME API, and its check of the relay's name, may
+/// offer only X25519. A replica offers X25519MLKEM768 alone, so a server with this provider
+/// still agrees on it with every replica.
+#[must_use]
+pub fn provider_with_x25519() -> Arc<CryptoProvider> {
+	Arc::new(CryptoProvider {
+		kx_groups: vec![X25519MLKEM768, X25519],
+		..default_provider()
+	})
+}
+
 /// The key exchange X25519MLKEM768.
-pub(crate) static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid;
+pub static X25519MLKEM768: &dyn SupportedKxGroup = &Hybrid;
 
 #[derive(Debug)]
 struct Hybrid;
@@ -292,5 +310,15 @@ mod tests {
 		assert_eq!(names, [NamedGroup::X25519MLKEM768]);
 		assert!(X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_3));
 		assert!(!X25519MLKEM768.usable_for_version(ProtocolVersion::TLSv1_2));
+	}
+
+	#[test]
+	fn a_relay_offers_the_hybrid_first_and_x25519_after_it() {
+		let names: Vec<_> = provider_with_x25519()
+			.kx_groups
+			.iter()
+			.map(|group| group.name())
+			.collect();
+		assert_eq!(names, [NamedGroup::X25519MLKEM768, NamedGroup::X25519]);
 	}
 }

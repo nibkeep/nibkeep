@@ -101,6 +101,9 @@ pub use nibkeep_model::fields::{RECOVERY_ENTRY, RECOVERY_KEY, RECOVERY_LISTING, 
 /// endpoint ID, which its other replicas connect to; and the user a replica belongs to.
 pub use nibkeep_model::fields::{ENCRYPTION_KEY, ENDPOINT, NAME, OWNER, SIGNING_KEY};
 
+/// Where a replica's peers reach it over the Internet, on its own record.
+pub use nibkeep_model::fields::ADDRESS;
+
 /// Whether a replica is revoked; the space keys sealed to it; which of its changes that
 /// were set aside are accepted; whether it is an AI agent's; and the fields that are secret
 /// in a space for good.
@@ -186,12 +189,16 @@ pub fn types() -> [TypeDef; 7] {
 				PINNED,
 				labelled(FieldDef::new(ValueKind::Reference), "Pinned file").many(),
 			),
-		TypeDef::new(REPLICA, 1)
+		TypeDef::new(REPLICA, 2)
 			.with_field(NAME, name.clone())
 			.with_field(LANGUAGES, languages())
 			.with_field(SIGNING_KEY, text("Verifying key"))
 			.with_field(ENCRYPTION_KEY, text("Public encryption key"))
 			.with_field(ENDPOINT, text("Endpoint ID").last_writer_wins())
+			.with_field(
+				ADDRESS,
+				text("Addresses on the Internet").last_writer_wins(),
+			)
 			.with_field(OWNER, FieldDef::new(ValueKind::Reference).role())
 			.with_field(ON_DEVICE, FieldDef::new(ValueKind::Reference))
 			.with_field(REVOKED, text("Revoked key"))

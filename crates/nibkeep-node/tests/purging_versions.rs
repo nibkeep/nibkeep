@@ -9,7 +9,7 @@ use std::fs;
 
 use nibkeep_base::Hash;
 use nibkeep_model::Value;
-use nibkeep_node::{DAY, NodeError, Syncing};
+use nibkeep_node::{DAY, Library, NodeError, Syncing};
 use nibkeep_std::CONTENT;
 
 use crate::common::devices::{Devices, bytes};
@@ -29,6 +29,45 @@ fn with_versions(name: &str, versions: usize) -> (Devices, usize, File) {
 	}
 	devices.sync(0, laptop);
 	(devices, laptop, file)
+}
+
+/// Which of the connections of a sync with blobs apart come about.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Comes {
+	/// That of the changes, then that of the blobs, if any are to move.
+	Both,
+	/// That of the changes alone.
+	Changes,
+}
+
+/// Syncs two devices as over the network: the first connects, and the blobs move apart, over
+/// another connection, for which each side starts anew. Returns whether blobs were to follow.
+fn sync_apart(devices: &mut Devices, a: usize, b: usize, comes: Comes) -> bool {
+	let at = devices.tick();
+	sync_two_apart(devices.two(a, b), at, comes)
+}
+
+/// As [`sync_apart`], of any two libraries.
+pub(crate) fn sync_two_apart((a, b): (&mut Library, &mut Library), at: u64, comes: Comes) -> bool {
+	let now = move || at;
+	let (mut a_end, mut b_end) = pipes(a.endpoint(), b.endpoint());
+	let synced = std::thread::scope(|scope| {
+		let b = scope.spawn(|| nibkeep_sync::respond(&mut b_end, &mut Syncing::new(b, &now)));
+		let synced = nibkeep_sync::initiate_apart(&mut a_end, &mut Syncing::new(a, &now));
+		(b.join().expect("it ran")).expect("answers");
+		synced.expect("syncs")
+	});
+	if synced.blobs_follow && comes == Comes::Both {
+		let (mut a_end, mut b_end) = pipes(a.endpoint(), b.endpoint());
+		std::thread::scope(|scope| {
+			let b =
+				scope.spawn(|| nibkeep_sync::respond_blobs(&mut b_end, &mut Syncing::new(b, &now)));
+			nibkeep_sync::initiate_blobs(&mut a_end, &mut Syncing::new(a, &now), &synced)
+				.expect("moves the blobs");
+			(b.join().expect("it ran")).expect("answers");
+		});
+	}
+	synced.blobs_follow
 }
 
 fn all_but(versions: usize, purged: &[usize]) -> Vec<usize> {
@@ -287,5 +326,58 @@ fn an_archive_node_that_waits_reads_the_others_and_can_stop_the_purge() {
 	devices.sync(0, laptop);
 	for device in [0, laptop] {
 		assert_eq!(file.held_on(&devices, device), all_but(4, &[]));
+	}
+}
+
+#[test]
+fn a_purge_waits_for_the_blobs_that_come_over_another_connection() {
+	for connects in ["NAS", "laptop"] {
+		let name = format!("purging, blobs apart, {connects}");
+		let (mut devices, laptop, file) = with_versions(&name, 5);
+		file.purge(&mut devices, laptop, 0).expect("purges");
+		let (a, b) = if connects == "NAS" {
+			(0, laptop)
+		} else {
+			(laptop, 0)
+		};
+		assert!(sync_apart(&mut devices, a, b, Comes::Both));
+		for device in [0, laptop] {
+			assert_eq!(file.held_on(&devices, device), all_but(5, &[0]));
+			assert_eq!(devices.packs_of(device, &file), 1, "{connects} connects");
+			assert_eq!(devices.blobs(device), 2, "a pack, and the newest version");
+		}
+		assert_eq!(devices.sealed(0), devices.sealed(laptop));
+		// Nothing is left to move.
+		assert!(!sync_apart(&mut devices, a, b, Comes::Both));
+	}
+}
+
+#[test]
+fn a_purge_waits_once_for_blobs_that_never_come() {
+	for connects in ["NAS", "laptop"] {
+		let name = format!("purging, blobs that never come, {connects}");
+		let (mut devices, laptop, file) = with_versions(&name, 5);
+		let before = devices.sealed(laptop);
+		file.purge(&mut devices, laptop, 0).expect("purges");
+		let (a, b) = if connects == "NAS" {
+			(0, laptop)
+		} else {
+			(laptop, 0)
+		};
+		assert!(sync_apart(&mut devices, a, b, Comes::Changes));
+		assert_eq!(file.held_on(&devices, 0), all_but(5, &[]), "it waits");
+		// The laptop lost what it made, and more comes from it.
+		lose_new(&devices, laptop, &before);
+		File::new(
+			&mut devices,
+			laptop,
+			&format!("{name}.txt"),
+			bytes(2, 3_000),
+		);
+		assert!(sync_apart(&mut devices, a, b, Comes::Changes));
+		assert_eq!(file.held_on(&devices, 0), all_but(5, &[0]));
+		assert_eq!(devices.blobs(0), 2, "a pack, and the newest version");
+		sync_apart(&mut devices, a, b, Comes::Both);
+		assert_eq!(file.held_on(&devices, laptop), all_but(5, &[0]));
 	}
 }

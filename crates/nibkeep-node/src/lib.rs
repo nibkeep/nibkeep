@@ -11,7 +11,10 @@ mod engines;
 mod error;
 mod info;
 mod library;
+mod link;
 mod live_places;
+mod locks;
+mod mailboxes;
 mod network;
 mod place;
 pub mod plugins;
@@ -20,10 +23,11 @@ mod power;
 mod recovery_file;
 mod rename;
 mod role;
+pub mod service;
 mod watch;
 
 pub use background::{
-	Background, BackgroundOptions, BackgroundState, ask_to_sync, ask_to_sync_each,
+	Background, BackgroundOptions, BackgroundState, Told, ask_to_sync, ask_to_sync_each,
 };
 pub use backup::{
 	BackupDrive, BackupFolder, PickerRules, named_at as backup_named_at,
@@ -33,6 +37,9 @@ pub use engines::{ENGINE_VERSION, REPLICA_VERSION, name_program};
 pub use error::NodeError;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
+};
+pub use library::addresses::{
+	Address, Addresses, Entry, MOST_ADDRESSES, NotAnAddress, Relay, addresses_in,
 };
 pub use library::approvals::PluginApproval;
 pub use library::backups::{
@@ -62,6 +69,9 @@ pub use library::import::Imported;
 pub use library::languages::{LanguageSettings, LanguagesFor};
 pub use library::links::{Linking, Links};
 pub use library::listing::Listing;
+pub use library::mailboxes::{
+	DEFAULT_KEPT, MOST_MAILBOXES, MailboxRecord, MailboxUse, NamedMailbox, NotARecord, UsedMailbox,
+};
 pub use library::media::{MediaFacts, read_media};
 pub use library::members::{Invitee, MemberReplica, PersonLink, SpaceMember};
 pub use library::migrating::Migrated;
@@ -102,11 +112,23 @@ pub use library::waiting::{
 pub use library::{
 	Author, Closed, Described, Library, NewLibrary, Opening, SpaceStatus, StateMark, Status,
 };
+pub use link::{Link, LinkKind, NotALink, give_guest_pass, keep_link_relay, link_with_guest};
 pub use live_places::LivePass;
+pub use mailboxes::recovering::{
+	RecoveryMailbox, RecoveryRelay, RecoverySource, join_mailboxes, read_recovery_link,
+	recovery_network,
+};
+pub use mailboxes::{
+	CodeUsed, ForwardsAlone, MailboxAsk, MailboxConnector, MailboxMoved, MailboxNotices,
+	MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff, ask_mailbox, guest_pass_for,
+	mailbox_state, move_mailbox, open_mailbox, present_guest_pass, renew_mailbox,
+	sync_with_mailbox, sync_with_mailboxes,
+};
 pub use network::{
-	Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired, RemovalPass, Showing,
-	SyncedWith, Waiting, WrongTry, answer, answer_connection, invite, invite_closed, join,
-	join_space, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
+	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,
+	RemovalPass, Showing, SyncedWith, Waiting, WrongTry, answer, answer_connection,
+	connect_at_addresses, invite, invite_closed, join, join_by_link, join_space,
+	join_space_by_link, pair, pair_ai_agent, pair_ai_agent_in, pair_closed, pair_device,
 	pair_giving_secrets, remove_unkept, retry_in_use, sync_with_found, sync_with_others,
 };
 pub use nibkeep_crypto::{KeyId, PassphraseParams};
@@ -114,6 +136,7 @@ pub use nibkeep_files::{Kind, top};
 pub use nibkeep_governance::Role as MemberRole;
 pub use nibkeep_log::DeviceRole;
 pub use nibkeep_log::list::Member;
+pub use nibkeep_sync::mailbox;
 pub use place::{
 	Drive, Whereabouts, declare_drive, declare_free_space, declare_phone, declare_phone_with_disk,
 	disk_name, serial_disk_name,
@@ -122,8 +145,8 @@ pub use recovery_file::{OpenedRecovery, RECOVERY_FILE, RecoveryFile};
 #[doc(hidden)]
 pub use rename::before_placing_at;
 pub use role::{
-	BackedUp, Borrowed, FoundBackup, Held, HeldUntil, HolderRecord, Holding, Records,
-	ReplicaRecord, Role, Until, borrow_network, hold, hold_until, tried,
+	BackedUp, Borrowed, FoundBackup, Held, HeldUntil, HolderRecord, Holding, MailboxSyncRecord,
+	Records, ReplicaRecord, Role, Until, borrow_network, hold, hold_until, tried,
 };
 
 /// The service under which the platform's keystore holds the keys of libraries: the same
@@ -137,7 +160,8 @@ pub const CONFIRMED_KEYSTORE_SERVICE: &str = "org.nibkeep.confirmed";
 pub use nibkeep_governance::{NotACode, PairingCode};
 pub use nibkeep_keys::{CompartmentKey, KeysError, NewProtection, Protection, Unlocker};
 pub use nibkeep_net::{
-	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS,
+	Connection, DEFAULT_PORT, NetError, Network, Options as NetworkOptions, PORTS, RelayAway,
+	TEST_RELAY_VARIABLE, endpoint_text, trust_test_relay_from_environment,
 };
 pub use nibkeep_store::{
 	Damage, Looks, Repaired, RepairedBlobs, Save, SaveId, Saved, SavedContent, Ticks, holds_words,

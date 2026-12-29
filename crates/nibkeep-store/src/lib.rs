@@ -19,6 +19,7 @@ mod index;
 mod lines;
 mod lock;
 mod lock_file;
+mod parts;
 mod rows;
 mod salvage;
 mod saves;
@@ -38,10 +39,12 @@ pub use file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId};
 pub use gone::LogChanges;
 pub use index::{Found, holds_words};
 pub use lock_file::LockFile;
+pub use parts::{drop_part, part_in_use, part_len, parts};
 pub use saves::{Keeping, Kept, Looks, PackWhen, Save, SaveId, Saved, SavedContent, Saves, ToKeep};
 pub use small::RepairedBlobs;
 pub use state_file::{Mark, SpecialFields, StateFile};
 pub use stored::{
 	Before, BlobInventory, By, ContentReader, Counts, Going, Left, Loose, Made, OpenedCheck,
-	Packed, Packs, Repaired, SealedCheck, Spare, StalePack, StoredLog, Ticks, log_path,
+	PackReadBack, Packed, Packs, Repaired, SealedCheck, Spare, StalePack, StoredLog, Ticks,
+	log_path,
 };

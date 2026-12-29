@@ -1554,3 +1554,263 @@ fn a_replica_that_waits_keeps_a_purged_blob_apart_until_restored_or_destroyed() 
 		&encoded[encoded.len() - 32..]
 	));
 }
+
+/// Bytes that fail to come after the first `until`, as a connection that is lost.
+struct Lost<'b> {
+	bytes: &'b [u8],
+	until: usize,
+}
+
+impl Read for Lost<'_> {
+	fn read(&mut self, out: &mut [u8]) -> std::io::Result<usize> {
+		if self.until == 0 {
+			return Err(std::io::Error::other("the connection was lost"));
+		}
+		let count = out.len().min(self.until).min(self.bytes.len());
+		out[..count].copy_from_slice(&self.bytes[..count]);
+		self.bytes = &self.bytes[count..];
+		self.until -= count;
+		Ok(count)
+	}
+}
+
+/// Where the part of a sealed blob is, in a replica's folder.
+fn part_path(root: &Path, sealed: &Hash) -> PathBuf {
+	root.join("partial")
+		.join(sealed.to_string().replacen(':', "-", 1))
+}
+
+#[test]
+fn a_sealed_blob_comes_in_parts_and_is_kept_once_whole_and_checked() {
+	let mut phone = Device::new("parts phone");
+	let laptop = phone.another("parts laptop");
+	let mut sent = phone.open();
+	phone.import(
+		&mut sent,
+		&nibkeep_testkit::noise("a film", 3 * BLOB_CHUNK_LEN + 5),
+	);
+	let sealed = sent.sealed_blobs().expect("lists")[0];
+	let (size, mut file) = sent
+		.open_sealed_blob(&sealed)
+		.expect("opens")
+		.expect("holds it");
+	let mut bytes = Vec::new();
+	file.read_to_end(&mut bytes).expect("reads");
+
+	let mut received = laptop.open();
+	let lost = Lost {
+		bytes: &bytes,
+		until: 1_000,
+	};
+	assert!(
+		received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 0), lost)
+			.is_err()
+	);
+	assert_eq!(received.sealed_part_len(&sealed), 1_000, "what came stays");
+	assert_eq!(
+		nibkeep_store::parts(&laptop.root)
+			.expect("lists")
+			.iter()
+			.map(|(sealed, _)| *sealed)
+			.collect::<Vec<_>>(),
+		[sealed]
+	);
+	// Bytes that do not go on from the part's end are written nowhere.
+	assert!(
+		!received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 500), &bytes[500..])
+			.expect("reads")
+	);
+	assert_eq!(received.sealed_part_len(&sealed), 1_000);
+	// Nor are any while another program writes the part.
+	let writer = fs::File::open(part_path(&laptop.root, &sealed)).expect("opens");
+	writer.lock().expect("locks");
+	assert!(nibkeep_store::part_in_use(&laptop.root, &sealed).expect("reads"));
+	assert!(!nibkeep_store::drop_part(&laptop.root, &sealed).expect("reads"));
+	assert!(
+		!received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 1_000), &bytes[1_000..])
+			.expect("reads")
+	);
+	drop(writer);
+	assert!(!nibkeep_store::part_in_use(&laptop.root, &sealed).expect("reads"));
+	// The rest makes it whole.
+	assert!(
+		received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 1_000), &bytes[1_000..])
+			.expect("keeps it")
+	);
+	assert_eq!(received.sealed_part_len(&sealed), 0);
+	assert!(!part_path(&laptop.root, &sealed).exists());
+	// In place, though without its key the space does not pass it on yet.
+	let kept = fs::read(nibkeep_store::place_in(
+		&blob_directory(&laptop.root),
+		&sealed,
+	))
+	.expect("in place");
+	assert_eq!(kept, bytes);
+	// A part of a blob that the replica holds goes.
+	fs::write(part_path(&laptop.root, &sealed), &bytes[..10]).expect("writes");
+	assert!(
+		!received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 10), &bytes[10..])
+			.expect("reads")
+	);
+	assert!(!part_path(&laptop.root, &sealed).exists());
+}
+
+#[test]
+fn a_sealed_blob_whose_part_turns_out_wrong_is_dropped_and_comes_again() {
+	let mut phone = Device::new("wrong part phone");
+	let laptop = phone.another("wrong part laptop");
+	let mut sent = phone.open();
+	phone.import(
+		&mut sent,
+		&nibkeep_testkit::noise("a film", 2 * BLOB_CHUNK_LEN),
+	);
+	let sealed = sent.sealed_blobs().expect("lists")[0];
+	let (size, mut file) = sent
+		.open_sealed_blob(&sealed)
+		.expect("opens")
+		.expect("holds it");
+	let mut bytes = Vec::new();
+	file.read_to_end(&mut bytes).expect("reads");
+
+	let mut received = laptop.open();
+	// A part whose bytes are wrong, as a power cut or a peer that lies leaves.
+	fs::create_dir_all(laptop.root.join("partial")).expect("makes the folder");
+	let mut wrong = bytes[..4_000].to_vec();
+	wrong[17] ^= 1;
+	fs::write(part_path(&laptop.root, &sealed), &wrong).expect("writes");
+	assert!(
+		!received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 4_000), &bytes[4_000..])
+			.expect("reads")
+	);
+	assert_eq!(
+		received.sealed_part_len(&sealed),
+		0,
+		"the wrong part is dropped"
+	);
+	assert_eq!(received.sealed_blobs().expect("lists"), Vec::<Hash>::new());
+	// A part longer than the blob, which a peer that names another size leaves, is dropped
+	// too, even read from its end, and the blob then comes from its start.
+	let longer = bytes.len() as u64 + 1;
+	fs::write(part_path(&laptop.root, &sealed), vec![0; bytes.len() + 1]).expect("writes");
+	assert!(
+		!received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, longer), &[][..])
+			.expect("reads")
+	);
+	assert_eq!(
+		received.sealed_part_len(&sealed),
+		0,
+		"the longer part is dropped"
+	);
+	assert!(!part_path(&laptop.root, &sealed).exists());
+	assert!(
+		received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 0), bytes.as_slice())
+			.expect("keeps it")
+	);
+	assert_eq!(received.sealed_part_len(&sealed), 0);
+}
+
+#[test]
+fn a_small_sealed_blob_comes_whole_without_a_part_and_is_saved_with_others() {
+	let mut phone = Device::new("small blobs apart phone");
+	let laptop = phone.another("small blobs apart laptop");
+	let mut sent = phone.open();
+	for note in ["one", "two", "three"] {
+		phone.import(&mut sent, note.as_bytes());
+	}
+	let notes: Vec<(Hash, Vec<u8>)> = (sent.sealed_blobs().expect("lists").into_iter())
+		.map(|sealed| {
+			let (_, mut blob) = sent
+				.open_sealed_blob(&sealed)
+				.expect("opens")
+				.expect("holds it");
+			let mut bytes = Vec::new();
+			blob.read_to_end(&mut bytes).expect("reads");
+			(sealed, bytes)
+		})
+		.collect();
+	assert_eq!(notes.len(), 3);
+
+	let mut received = laptop.open();
+	received.gather_blobs();
+	// One that stops on the way leaves nothing, and comes again from its start.
+	let (first, bytes) = &notes[0];
+	let lost = Lost { bytes, until: 10 };
+	assert!(
+		received
+			.receive_sealed_blob_from(&laptop.keys, *first, (bytes.len() as u64, 0), lost)
+			.is_err()
+	);
+	assert_eq!(received.sealed_part_len(first), 0);
+	// Nor is one kept whose bytes are wrong.
+	let mut wrong = bytes.clone();
+	wrong[17] ^= 1;
+	assert!(
+		!received
+			.receive_sealed_blob_from(
+				&laptop.keys,
+				*first,
+				(bytes.len() as u64, 0),
+				wrong.as_slice()
+			)
+			.expect("reads")
+	);
+	for (sealed, bytes) in &notes {
+		let size = bytes.len() as u64;
+		assert!(
+			received
+				.receive_sealed_blob_from(&laptop.keys, *sealed, (size, 0), bytes.as_slice())
+				.expect("keeps it")
+		);
+		assert!(!received.holds_sealed(sealed), "not saved yet");
+	}
+	received.save_blobs(&laptop.keys).expect("saves");
+	assert!(
+		notes
+			.iter()
+			.all(|(sealed, _)| received.holds_sealed(sealed))
+	);
+	assert_eq!(nibkeep_store::parts(&laptop.root).expect("lists"), []);
+	let blobs = blob_directory(&laptop.root);
+	assert!(
+		notes
+			.iter()
+			.all(|(sealed, _)| !nibkeep_store::place_in(&blobs, sealed).exists()),
+		"as rows, not files"
+	);
+}
+
+#[test]
+fn the_rest_of_a_small_part_makes_a_row() {
+	let mut phone = Device::new("small part phone");
+	let laptop = phone.another("small part laptop");
+	let mut sent = phone.open();
+	phone.import(&mut sent, b"a note");
+	let sealed = sent.sealed_blobs().expect("lists")[0];
+	let (size, mut blob) = sent
+		.open_sealed_blob(&sealed)
+		.expect("opens")
+		.expect("holds it");
+	let mut bytes = Vec::new();
+	blob.read_to_end(&mut bytes).expect("reads");
+
+	let mut received = laptop.open();
+	fs::create_dir_all(laptop.root.join("partial")).expect("makes the folder");
+	fs::write(part_path(&laptop.root, &sealed), &bytes[..10]).expect("writes");
+	assert!(
+		received
+			.receive_sealed_blob_from(&laptop.keys, sealed, (size, 10), &bytes[10..])
+			.expect("keeps it")
+	);
+	assert!(received.holds_sealed(&sealed));
+	assert_eq!(received.sealed_part_len(&sealed), 0);
+	let file = nibkeep_store::place_in(&blob_directory(&laptop.root), &sealed);
+	assert!(!file.exists(), "a row, not a file");
+}

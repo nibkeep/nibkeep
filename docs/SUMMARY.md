@@ -3,6 +3,9 @@
 [Introduction](README.md)
 
 - [Getting started](Getting-started.md)
+  - [Serving a library from a NAS](NAS.md)
+  - [Syncing through a mailbox](Mailboxes.md)
+  - [Running a relay](Relay.md)
 - [Design guidelines](Design.md)
 - [Technical design](Technical-design.md)
 - [Specifications](spec/README.md)
@@ -19,6 +22,8 @@
   - [Export](spec/export.md)
   - [Storage policies](spec/policies.md)
   - [Sync](spec/sync.md)
+  - [Blobs between replicas](spec/blob.md)
+  - [Mailboxes](spec/mailbox.md)
   - [Plugins](spec/plugins.md)
 - [Development plan](Plan.md)
 - [Known limits](Known-limits.md)

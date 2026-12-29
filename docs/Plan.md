@@ -47,7 +47,10 @@
 | `nibkeep-app` | App | What the core of every app answers alike, as JSON: the library held between the app's calls, set up, unlocked and locked, synced, with devices added and spaces joined, the spaces on a device, recovery codes, syncing from login, fetching a file that other devices hold, the person's devices, the copies of files and backups ([technical design](Technical-design.md#17-apps)) | Yes |
 | `nibkeep-generate` | Tests | The library generator behind the compatibility fixtures and the benchmarks, and `nibkeep-bench` | Yes |
 | `nibkeep-sync` | Sync | Set reconciliation, blob transfer and proofs that a replica holds a copy, as a state machine without I/O. The planner and the removal of copies are in `nibkeep-node` | No |
-| `nibkeep-net` | Transports | Connections through iroh, and discovery on the home network that announces no names; relays and bundles on a USB drive later | Yes |
+| `nibkeep-net` | Transports | Connections through iroh, at addresses and through relays, and discovery on the home network that announces no names; bundles on a USB drive later | Yes |
+| `nibkeep-tls` | Transports | TLS's post-quantum key exchange, X25519MLKEM768, as a crypto provider of ring's for rustls, which replicas and relays use; it holds no key of NibKeep's own | No |
+| `nibkeep-relay` | Transports | The relay's server, on iroh's: forwards between replicas with NibKeep's key exchange, its certificate from Let's Encrypt or from files, for every endpoint or those that a list names; it holds no keys and uses no crate of NibKeep's but `nibkeep-tls` ([technical design](Technical-design.md#107-relays)) | Yes |
+| `nibkeep-relay-cli` | App | The relay, in `apps/nibrelay`, with the binary `nibrelay`, for a server ([Running a relay](Relay.md)) | Yes |
 | `nibkeep-bonjour` | Transports | Apple's DNS-SD, by which replicas find each other on macOS and iOS, with `unsafe` code for its C interface | Yes |
 | `nibkeep-passwords` | Domain | Password records: the password generator, one-time codes, clipboard handling; importers and exporters later | Partly |
 | `nibkeep-end-to-end` | Tests | The end-to-end tests of `nib`, which reach it only as a program ([technical design](Technical-design.md#18-end-to-end-tests)) | – |
@@ -65,7 +68,8 @@ Crates without I/O are plain, synchronous Rust. They are the easiest to test and
 Arrows point from a crate to the crates it uses. Left out of the diagram:
 
 - `nibkeep-testkit`, which the tests of every crate use, and the tools of the tests and benchmarks, `nibkeep-generate` and `nibkeep-end-to-end`;
-- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
+- the relay: `nibkeep-relay-cli`, which uses `nibkeep-relay`, which uses `nibkeep-tls` alone, as a test of the scripts checks, so that no code that handles keys or libraries runs on a relay's server;
+- the crates that use no other crate of the workspace: `nibkeep-bonjour`, used by `nibkeep-net`; `nibkeep-tls`, used by `nibkeep-net` and `nibkeep-relay`; `nibkeep-drives`, used by `nibkeep-node`; `nibkeep-merge`, used by `nibkeep-model` and `nibkeep-node`; `nibkeep-plugins`, which no crate of the workspace uses; and `nibkeep-thumbnails` and `nibkeep-passwords`, used by `nib`;
 - `nibkeep`, which gives the engine and the crates whose types its API uses, such as IDs, values and dates, one name.
 
 ```mermaid
@@ -127,7 +131,8 @@ nibkeep/
 ├── Cargo.toml          workspace: shared package settings, dependencies and lints
 ├── crates/             the libraries
 ├── apps/
-│   └── nib/            package nibkeep-cli: binaries nib and nibsync
+│   ├── nib/            package nibkeep-cli: binaries nib and nibsync
+│   └── nibrelay/       package nibkeep-relay-cli: binary nibrelay
 ├── fixtures/           compatibility fixtures, never deleted
 ├── fuzz/               fuzz targets
 ├── book.toml           the documents as a book, built with mdBook
@@ -168,7 +173,7 @@ nibkeep/
 | **Compatibility fixtures** | Every format that is stored or sent | `nibkeep-generate` builds, from a fixed seed, a library that uses every feature of the engine, and grows with it. Its files are committed in `fixtures/` for every version of every format and never deleted. Every later version must read them to the same state and, once exports and history are compared, to the same export and hashes |
 | **Crash and power-loss tests** | Storage, places | A child process killed while it writes changes, imports blobs, commits a folder's secret files or updates its copy. Power cuts with [LazyFS](https://github.com/dsrhaslab/lazyfs), a file system that drops, on command, data written but not synced: the library must then open, hold everything committed and be sound, and a folder's copy must hold whole versions. LazyFS creates, renames and deletes files at once, so real power cuts on a Raspberry Pi test the syncing of directories. Later: torn writes and a full disk |
 | **Fuzzing** with `cargo-fuzz` | Everything that reads untrusted input | Stored records first: canonical CBOR, changes and payloads, wrapped keys, the key file, values, statements and types, envelopes, sealed blobs, and the text of dates, names and identifiers. What is read must write back as it was read, and nothing sealed opens with the wrong key. Also the messages of pairing, sync and invitations, and the packs of backups. Later, the importers for CSV, KDBX and Google Takeout. Every input that once failed stays in the seeds, which every push replays |
-| **Deterministic simulation** | Engine, then sync | Random sequences of commands, replayable from a seed, checked after every step against a model of what the library should show, also after restarts that rebuild the search index. Each run counts the situations worth testing, such as competing values and refused edits, and fails if one never comes up. Replicas that sync in pairs over connections that break off converge (`nibkeep-sync`). A simulation of its own has an infected replica: a device or an AI agent's replica that writes whatever its key can sign, while the honest devices keep the guarantees below. It covers the personal space, and is to cover spaces with members ([Known limits](Known-limits.md#what-no-test-covers)). Later: several devices in the engine's simulation, crashes and reordering |
+| **Deterministic simulation** | Engine, then sync | Random sequences of commands, replayable from a seed, checked after every step against a model of what the library should show, also after restarts that rebuild the search index. Each run counts the situations worth testing, such as competing values and refused edits, and fails if one never comes up. Replicas that sync in pairs over connections that break off converge (`nibkeep-sync`). A simulation of its own has an infected replica: a device or an AI agent's replica that writes whatever its key can sign, and does whatever a replica may at the person's mailbox, the relay's own store on a test clock, through which the honest devices sync too, while they keep the guarantees below. A relay that lies is tested apart, in each way that a relay can. It covers the personal space, and is to cover spaces with members ([Known limits](Known-limits.md#what-no-test-covers)). Later: several devices in the engine's simulation, crashes and reordering |
 | **Scenario tests** | Engine | Each scenario in the [design guidelines](Design.md#5-scenarios) becomes a test named after it, such as `s09_shopping_history`, as soon as its pieces exist |
 | **Command-line tests** | `nib` | The output of every command, run in the test process with fixed randomness and time |
 | **End-to-end tests** | `nib` | The program itself, as a person or a script runs it, on devices that are folders of one computer, each with its own environment: alone, syncing over the home network, and killed while they write. Each test ends with `nib verify` on every device. They are in `nibkeep-end-to-end` ([technical design](Technical-design.md#18-end-to-end-tests)) |
@@ -245,12 +250,12 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 - **Phase 6:** S10 (circles) as a test.
 - **Password records:** importers and exporters for CSV and KeePass's KDBX, perhaps as plugins; and an outside security review.
 - **Sync without the Internet** between two phones, or a phone and a computer, over Bluetooth Low Energy, if iroh's transport for it works.
-- **Recovery** with no backup, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: with relays, or when there is a need.
+- **Recovery** with no backup and no mailbox, through another member's device, and on a phone, from a backup that the engine reads through the system's folder picker: when there is a need.
 - **Thin clients,** and policies that keep fewer versions, when a phase needs them.
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log is at version 5, the sync protocol at version 4, storage, identity, cryptography and the export at version 3, and the data model, storage policies, the key file and plugins' packages at version 2.
+Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads: the log and the sync protocol are at version 5, identity and storage at version 4, storage policies, mailboxes, cryptography and the export at version 3, and the data model, the key file and plugins' packages at version 2.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 

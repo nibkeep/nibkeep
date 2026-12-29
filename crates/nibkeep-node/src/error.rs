@@ -569,6 +569,44 @@ pub enum NodeError {
 		"no device on the network shows this code; check the code, and that both devices are on the same network"
 	)]
 	NoSponsor,
+	/// A link was to be shown, and names nowhere: this replica states no address and no
+	/// relay, none was given, and the user's other replicas state no relay.
+	#[error(
+		"a link names where this device is reached, and neither it nor your other devices state a relay or an address: give a relay"
+	)]
+	NoLink,
+	/// A link of another kind was given: one to invite to a space, where a device pairs, or
+	/// the other way round.
+	#[error("{}", match link {
+		crate::LinkKind::Pair => "this is a link to add a device of yours, not to join a space: the new device joins the library with it",
+		crate::LinkKind::Invite => "this is a link to join a space that you were invited to, not to add a device of yours: a library that is there already joins the space with it",
+	})]
+	OtherLink {
+		/// The kind of link given.
+		link: crate::LinkKind,
+	},
+	/// The device that a link names was not reached at its entries.
+	#[error(
+		"the device that shows the code was not reached at {addresses}: {why}; check that it still shows the code"
+	)]
+	LinkNotReached {
+		/// The link's entries, for people.
+		addresses: String,
+		/// Why the last of them failed.
+		why: String,
+	},
+	/// The device that a link names was not reached, and the relay that the link names does
+	/// not forward for this device, as one that forwards only for those that its operator
+	/// lists, or that a guest pass which still works lets in.
+	#[error(
+		"the relay {relay} does not forward for this device ({reason}), so it did not reach the device that shows the code: do this on that device's network, or with a new link, which may name another relay"
+	)]
+	RelayRefused {
+		/// The link's relay, for people.
+		relay: String,
+		/// The reason that the relay gives.
+		reason: String,
+	},
 	/// No replica paired before the pairing code expired.
 	#[error("no device paired before the code expired")]
 	PairingExpired,
@@ -668,12 +706,27 @@ pub enum NodeError {
 	/// A sync panicked, which the program that holds the sync role went on after.
 	#[error("the sync failed unexpectedly")]
 	Panicked,
+	/// A sync that another device started while this one answered as many at once as it
+	/// takes, from that device or from all: the other was told to try again later.
+	#[error(
+		"this device answers as many syncs at once as it takes; the other device was told to try again later"
+	)]
+	TooManySyncs,
 	/// The library has no other replica to sync with.
 	#[error("this library has no other device to sync with")]
 	NoOtherReplicas,
 	/// A replica to sync with was not found on the network.
 	#[error("not found on the network")]
 	NotFound,
+	/// A replica to sync with was found neither on the network nor at the addresses that it
+	/// states: it is away, as when it is off, or this device is offline.
+	#[error("not found on the network, nor reached at {addresses}: {why}")]
+	NotReached {
+		/// The addresses that it states, for people.
+		addresses: String,
+		/// Why the last of them failed.
+		why: String,
+	},
 	/// This replica was revoked from another device: it can change nothing, and no other
 	/// device syncs with it.
 	#[error("this device was revoked from another of yours; pair it again to use the library here")]
@@ -803,6 +856,73 @@ pub enum NodeError {
 	#[error("{} did not read back as it was written; the drive may be failing", .0.display())]
 	BackupWrite(PathBuf),
 
+	/// A name or ID names no mailbox that this device uses, or several: the message says which
+	/// ([sync specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#8-mailboxes)).
+	#[error("{0}")]
+	WhichMailbox(String),
+	/// A space names two mailboxes already, the most that stand.
+	#[error(
+		"this space names two mailboxes already, the most it may: remove one first with nib mailbox remove"
+	)]
+	TwoMailboxes,
+	/// A mailbox link that does not read.
+	#[error(
+		"{0:?} is not a mailbox's link: give the link that the relay's operator gave you, which starts with nibkeep:mailbox/"
+	)]
+	NotAMailboxLink(String),
+	/// A relay, by its address, that refused the token of a mailbox's link: it expired,
+	/// another device opened the mailbox with it, the mailbox is closed, or the relay's
+	/// operator does not list its issuer, or it is not the issuer of the mailbox's plan. The
+	/// relay does not say which.
+	#[error(
+		"the relay at {0} refused this link: it may have expired, another device may have used it, its mailbox may be closed, or the relay takes no links from whoever made it; ask the relay's operator for a new one"
+	)]
+	MailboxLinkRefused(String),
+	/// A relay, by its address, that refused this device at a mailbox: it keeps no such
+	/// mailbox, as one that was closed, or the mailbox does not let the device do this, as one
+	/// that its owner's devices took off. The relay does not say which.
+	#[error(
+		"the mailbox at {0} refused this device: it may be closed, or its owner's devices may not list this one there yet, or no more"
+	)]
+	MailboxRefused(String),
+	/// A link to a relay that keeps a library for its recovery, which does not read.
+	#[error(
+		"this is not a link to bring a library back with: give the one that you wrote down with your recovery code, which starts with nibkeep:recover/"
+	)]
+	NotARecoveryLink,
+	/// A relay, by its address, that keeps no mailbox which the recovery code opens.
+	#[error(
+		"the relay at {0} keeps no mailbox that this recovery code opens: the code may be another library's, revoked, or newer than your devices' last sync with the mailbox, which an older code then opens"
+	)]
+	NoMailboxForCode(String),
+	/// The mailboxes at a relay, by its address, that hold no change of the library yet.
+	#[error("your mailbox at {0} holds nothing of your library")]
+	MailboxHoldsNothing(String),
+	/// A mailbox that cannot be closed from this device, as a space that it holds still names
+	/// it, where this device may not take the mailbox out: its other owner devices would
+	/// cancel the order.
+	#[error(
+		"the space {0} still names this mailbox, and only an admin there may take it out; ask one to, then close it"
+	)]
+	MailboxStillNamed(String),
+	/// A mailbox sent what its relay checks and would have refused, so that the relay lies:
+	/// a change of another log, or a payload that is not its change's ([mailbox
+	/// specification](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
+	#[error(
+		"the mailbox sent {0}, which its relay would have refused: the relay does not keep to the protocol"
+	)]
+	MailboxLied(&'static str),
+	/// A mailbox that this device may not control, as its user does not own it.
+	#[error("only a device of the mailbox's owner may {0}")]
+	OwnersOnly(&'static str),
+	/// The personal space, taken out of a mailbox of the user's own while another space
+	/// names it: the personal space's record says that the mailbox is the user's, so that
+	/// their devices would control it no more.
+	#[error(
+		"your personal space shows that this mailbox is yours, so it goes out last: take {0} out of it first, or close the mailbox"
+	)]
+	PersonalSpaceLast(String),
+
 	/// Syncing from login, for a library whose keys a passphrase protects: nobody is there
 	/// to type it at login ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#106-syncing-from-login)).
 	#[error(
@@ -843,6 +963,20 @@ impl NodeError {
 		matches!(self, Self::Store(StoreError::InUse))
 	}
 
+	/// Whether the program may go on after the error, which passes: the process or the system
+	/// had no more files to open, or a database could not be opened, as when files ran out.
+	#[must_use]
+	pub fn may_pass(&self) -> bool {
+		match self {
+			Self::File { error, .. } | Self::Store(StoreError::Io(error)) => out_of_files(error),
+			Self::Store(StoreError::Database(rusqlite::Error::SqliteFailure(failure, _))) => {
+				failure.code == rusqlite::ErrorCode::CannotOpen
+			}
+			Self::Network(NetError::Start(why)) => why.contains(&out_of_files_error().to_string()),
+			_ => false,
+		}
+	}
+
 	/// Whether a pairing or an invitation failed because the code that a device typed did not
 	/// match the one shown.
 	#[must_use]
@@ -855,6 +989,26 @@ impl NodeError {
 		let path = path.to_owned();
 		move |error| Self::File { path, error }
 	}
+}
+
+/// Whether an error of the system says that the process, or the system, has no more files
+/// to open.
+pub(crate) fn out_of_files(error: &io::Error) -> bool {
+	#[cfg(unix)]
+	return matches!(error.raw_os_error(), Some(libc::EMFILE | libc::ENFILE));
+	// ERROR_TOO_MANY_OPEN_FILES.
+	#[cfg(windows)]
+	return error.raw_os_error() == Some(4);
+	#[cfg(not(any(unix, windows)))]
+	return false;
+}
+
+/// The error of the system that says that the process has no more files to open.
+fn out_of_files_error() -> io::Error {
+	#[cfg(unix)]
+	return io::Error::from_raw_os_error(libc::EMFILE);
+	#[cfg(not(unix))]
+	return io::Error::from_raw_os_error(4);
 }
 
 /// What [`NodeError::SecretsNeeded`] says: of one secret file, or of several.

@@ -7,7 +7,7 @@ This page takes you through a first session with `nib`, NibKeep's command-line t
 
 ## Install
 
-Each [release](https://github.com/nibkeep/nibkeep/releases) has `nib` and `nibsync` built for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon). Unpack the archive for your computer, and put both programs in a folder on your `PATH`. `SHA256SUMS` lists the archives' checksums.
+Each [release](https://github.com/nibkeep/nibkeep/releases) has `nib` and `nibsync` built for Linux (x86_64), Windows (x86_64) and macOS (Apple silicon), and static builds for any Linux on x86_64 or 64-bit ARM, such as a NAS. Unpack the archive for your computer, and put both programs in a folder on your `PATH`. `SHA256SUMS` lists the archives' checksums, and GitHub [attests](Development.md#verifying-a-release) where each was built. A NAS can also run `nibsync` from [the image for containers](Development.md#the-image-for-containers).
 
 With a current stable [Rust](https://rustup.rs/) toolchain and a C compiler, you can build them instead:
 
@@ -107,7 +107,7 @@ For files that need no such history, such as photos, put a folder inside the lib
 
 ## Add a second computer
 
-Both computers must be on the same home network: NibKeep does not sync over the Internet yet. On the first, ask for a code:
+Both computers must be on the same home network to pair, or reach a relay (below). Afterwards they sync wherever they find each other on a network, and away from home with a device that states an address, such as [a NAS](NAS.md#reach-it-from-away). On the first, ask for a code:
 
 ```console
 $ nib device pair
@@ -163,6 +163,31 @@ What you save there is recorded soon after, and what your other devices record i
 
 If the devices do not find each other, a firewall or the network may keep them apart. NibKeep uses UDP ports 53300 to 53309, and 5353 for finding devices. Guest networks often keep their devices apart.
 
+### Pair away from home
+
+A computer elsewhere, such as at work, pairs through a relay: a server on the Internet that passes on what your devices send it, sealed, such as one that `nibrelay` serves. Ask for a link beside the code, through the relay you use:
+
+```console
+$ nib device pair --link --relay https://relay.example.org
+On the new device, in the folder for the library, run:
+
+    nib init --join 35-143-454 --link "nibkeep:pair/x5y8…?at=https://relay.example.org"
+
+The code works for 10 minutes; 3 wrong tries end it. The link reaches this device from any network: give it as you like, and the code apart from it, such as by a call. Waiting…
+```
+
+Without `--relay`, the link names the relay that this device states with `nib device address`, or else the one that your other devices state, such as [a NAS's](NAS.md#reach-it-through-a-relay). The new device connects where the link says, instead of looking on its network. The link is no secret, and does not hold the code: send it as you like, and say the code apart, so that someone who reads the message cannot use it. `nib space invite --link` and `nib space join CODE --link LINK` invite someone in another house to a space the same way.
+
+`--relay` puts the relay in the link alone. After the first sync, two devices reach each other on one network, or through an address or a relay that one of them states. So that they keep syncing while apart, state the relay on one of them, such as the one that stays at home:
+
+```sh
+nib device address https://relay.example.org
+```
+
+The other devices then reach it through the relay, once they have synced with it. A device that stays at home behind a router, such as a NAS, does this best, as it is online most often.
+
+Devices that are seldom online at the same time, such as two phones, sync through a mailbox instead: a store on a relay where they leave their changes for each other ([Syncing through a mailbox](Mailboxes.md)).
+
 ## Take your data out
 
 An export is a folder of ordinary files, here beside the library: your entities as JSON, your files as you added them, and checksums of them all. Nothing in it needs NibKeep to be read.
@@ -178,6 +203,7 @@ It is not encrypted, and leaves out secret values such as passwords. `nib verify
 - **Passwords and other secrets** open with a passphrase of their own: `nib secret --help`.
 - **Sharing** with your family: `nib space --help`.
 - **Backups** on drives and network shares: `nib backup --help`.
+- **Devices that are never online together,** such as phones in two houses: [Syncing through a mailbox](Mailboxes.md).
 - **AI agents** that read and add to your library: [Working with AI agents](Agents.md).
 - **What works imperfectly** so far: [Known limits](Known-limits.md).
 - **What it is all for:** the [design guidelines](Design.md).

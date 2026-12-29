@@ -124,7 +124,7 @@ jobs:
       # Windows, and the tests' crates. Some compile C code, such as BLAKE3's NEON
       # implementation, which needs the platform's toolchain: Xcode on macOS, the
       # Android NDK on Linux.
-      PHONE_CRATES: -p nibkeep-base -p nibkeep-time -p nibkeep-crypto -p nibkeep-model -p nibkeep-log -p nibkeep-merge -p nibkeep-sqlite-vfs -p nibkeep-store -p nibkeep-keys -p nibkeep-governance -p nibkeep-std -p nibkeep-files -p nibkeep-versions -p nibkeep-sync -p nibkeep-bonjour -p nibkeep-net -p nibkeep-node -p nibkeep -p nibkeep-generate -p nibkeep-passwords -p nibkeep-app -p nibkeep-plugins
+      PHONE_CRATES: -p nibkeep-base -p nibkeep-time -p nibkeep-crypto -p nibkeep-model -p nibkeep-log -p nibkeep-merge -p nibkeep-sqlite-vfs -p nibkeep-store -p nibkeep-keys -p nibkeep-governance -p nibkeep-std -p nibkeep-files -p nibkeep-versions -p nibkeep-sync -p nibkeep-bonjour -p nibkeep-tls -p nibkeep-net -p nibkeep-node -p nibkeep -p nibkeep-generate -p nibkeep-passwords -p nibkeep-app -p nibkeep-plugins
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
@@ -145,6 +145,38 @@ jobs:
         run: |
           rustup target add aarch64-apple-ios
           cargo check --locked --target aarch64-apple-ios -p netdev -p netwatch
+
+  # The static builds for Linux on ARM, which a release makes for a NAS, for a relay's
+  # server and for the images (release.yml): that they link with musl, need no library of
+  # the system, and run. On an ARM runner, in the debug profile, without debug information,
+  # to keep it quick.
+  static-arm:
+    name: Static build (aarch64-unknown-linux-musl)
+    runs-on: ubuntu-24.04-arm
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: stable
+          targets: aarch64-unknown-linux-musl
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install musl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends musl-tools
+      - run: cargo build --locked -p nibkeep-cli --target aarch64-unknown-linux-musl
+      # The relay apart, as release.yml builds it.
+      - run: cargo build --locked -p nibkeep-relay-cli --target aarch64-unknown-linux-musl
+      - name: It needs no library, and runs
+        run: |
+          built=target/aarch64-unknown-linux-musl/debug
+          if readelf -d "$built/nib" "$built/nibsync" "$built/nibrelay" | grep NEEDED; then
+            echo "::error::The static build needs the libraries above"
+            exit 1
+          fi
+          "$built/nib" --version
+          "$built/nibsync" --version
+          "$built/nibrelay" --version
 
   fuzz-seeds:
     name: Fuzz seeds
