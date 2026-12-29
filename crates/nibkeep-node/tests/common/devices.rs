@@ -4,11 +4,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{
-	DeviceMarks, DeviceRole, Drive, Library, NewProtection, PairingCode, PassphraseParams,
-	Removals, Removed, Unlocker, declare_drive,
+	DeviceMarks, DeviceRole, Drive, Library, NewProtection, Pace, PairingCode, PassphraseParams,
+	ROUND_MILLIS, Removals, Removed, Unlocker, declare_drive,
 };
 use nibkeep_testkit::TestRng;
 
@@ -312,6 +313,24 @@ impl Devices {
 			self.plan_removals(*device);
 		}
 		self.advance(MARKS_STAND);
+	}
+
+	/// Has `device`, which has checked nothing yet, read every copy that it holds, in a round of
+	/// its regular check.
+	pub(crate) fn check_copies(&mut self, device: usize) {
+		let at = self.tick();
+		let records = self.libraries[device]
+			.sync_records(TestRng::new(&format!("records of {device} at {at}")))
+			.expect("opens");
+		let pace = Pace {
+			wait: Duration::ZERO,
+			rest: 0,
+			run_for: Duration::from_secs(60),
+		};
+		for at in [at - ROUND_MILLIS, at] {
+			let run = self.libraries[device].check_copies(&records, &|| at, pace, &|| false);
+			assert_eq!(run.expect("checks").damaged, 0);
+		}
 	}
 
 	/// The sealed blobs that `device` holds for others now, as it proved them.
