@@ -319,11 +319,32 @@ fn a_home_relay_that_refuses_the_endpoint_says_so() {
 		Err(RelayAway::Refused(NOT_LISTED.to_owned()))
 	);
 	assert_eq!(
-		server
-			.relay_refusal(relay.url(), Duration::from_millis(500))
-			.as_deref(),
+		server.relay_refusal(relay.url(), TIMEOUT).as_deref(),
 		Some(NOT_LISTED)
 	);
+}
+
+/// While a try to reach the home relay is under way, the endpoint waits for how it ends.
+#[test]
+fn a_home_relay_asked_while_it_is_tried_is_waited_for() {
+	let relay = TestRelay::listing(&[nibkeep_net::endpoint_of(&[44; 32])]);
+	let refused = Network::start(&[45; 32], RELAYED).expect("starts");
+	refused
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	assert_eq!(
+		refused.relay_refusal(relay.url(), REACHES_RELAY).as_deref(),
+		Some(NOT_LISTED)
+	);
+	let listed = Network::start(&[44; 32], RELAYED).expect("starts");
+	listed
+		.set_relay(Some(relay.url()))
+		.expect("takes the relay");
+	assert_eq!(listed.relay_refusal(relay.url(), REACHES_RELAY), None);
+	assert!(matches!(
+		listed.relay_state(),
+		Some((_, RelayState::Connected))
+	));
 }
 
 /// iroh tells nothing of a peer's relay that refuses the caller, so the caller asks it.

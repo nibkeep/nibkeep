@@ -740,10 +740,17 @@ impl Network {
 			.as_ref()
 			.is_some_and(|(_, home)| *home == url);
 		if home {
-			return match self.relay_state() {
-				Some((_, RelayState::Refused(reason))) => Some(reason),
-				_ => None,
-			};
+			// iroh keeps trying the home relay, and tells of no refusal while a try is under
+			// way: so this waits for how it ends.
+			let started = Instant::now();
+			loop {
+				match self.relay_state() {
+					Some((_, RelayState::Refused(reason))) => return Some(reason),
+					Some((_, RelayState::Connecting)) if started.elapsed() < timeout => {}
+					_ => return None,
+				}
+				std::thread::sleep(LOOK_EVERY);
+			}
 		}
 		let resolver = self.endpoint.dns_resolver().ok()?.clone();
 		let secret = self.endpoint.secret_key().clone();
