@@ -320,8 +320,8 @@ pub fn check_place(root: &Path) -> Result<(), PointerError> {
 	}
 }
 
-/// Writes into the place `root` the `.nib` file that names the library in `library`, over one
-/// that is there, and saves it, and the folder where the system allows.
+/// Writes into the place `root` the `.nib` file that names the library in `library`, in place
+/// of one that is there, and saves it, and the folder where the system allows.
 ///
 /// # Errors
 ///
@@ -331,18 +331,38 @@ pub fn write(root: &Path, library: &Path) -> Result<PathBuf, PointerError> {
 	check_place(root)?;
 	let file = root.join(LIBRARY_DATA);
 	let text = format!("{NAMES}{}\n", library.display());
-	fs::File::create(&file)
-		.and_then(|mut opened| {
-			opened.write_all(text.as_bytes())?;
-			opened.sync_all()
-		})
-		.map_err(|error| PointerError::NotWritten {
-			file: file.clone(),
-			error,
-		})?;
+	put(root, text.as_bytes()).map_err(|error| PointerError::NotWritten {
+		file: file.clone(),
+		error,
+	})?;
 	// Windows opens no folder as a file, and saves its entries with the file.
 	let _ = fs::File::open(root).and_then(|folder| folder.sync_all());
 	Ok(file)
+}
+
+/// Where the `.nib` file of the place `root` is written before it goes in place: beside it,
+/// under a name that no place holds ([`crate::is_safe_path`]).
+fn being_written(root: &Path) -> PathBuf {
+	root.join(".nib-pointer-0000000000000000")
+}
+
+/// Puts a `.nib` file with these bytes into the place `root`: a new file, written whole beside
+/// its place and renamed there. So what is in its place is replaced, never written into, also a
+/// link that came once [`check_place`] looked, and a crash leaves the old file or the new one.
+fn put(root: &Path, bytes: &[u8]) -> io::Result<()> {
+	let written = being_written(root);
+	// What a write cut short left.
+	let _ = fs::remove_file(&written);
+	let put = fs::File::create_new(&written)
+		.and_then(|mut opened| {
+			opened.write_all(bytes)?;
+			opened.sync_all()
+		})
+		.and_then(|()| fs::rename(&written, root.join(LIBRARY_DATA)));
+	if put.is_err() {
+		let _ = fs::remove_file(&written);
+	}
+	put
 }
 
 /// Deletes the `.nib` file in the folder `root` if it names the library in `library`, which
@@ -397,4 +417,74 @@ pub fn settle(
 	}
 	let _ = fs::File::open(root).and_then(|folder| folder.sync_all());
 	Ok(Settled::TakenAway(file))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A folder of the test's own, with a file of the person's beside a place in it.
+	fn place(name: &str) -> (PathBuf, PathBuf) {
+		let name = format!("nibkeep-node-pointer-{name}-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let (root, own) = (folder.join("place"), folder.join("own.txt"));
+		fs::create_dir(&root).expect("makes a folder");
+		fs::write(&own, "own\n").expect("writes");
+		(root, own)
+	}
+
+	/// Checks that the place holds a `.nib` file that names `/library`, and nothing else.
+	fn assert_names(root: &Path) {
+		let file = root.join(LIBRARY_DATA);
+		assert!(fs::symlink_metadata(&file).expect("is there").is_file());
+		assert_eq!(
+			fs::read_to_string(&file).expect("reads"),
+			"library: /library\n"
+		);
+		assert_eq!(fs::read_dir(root).expect("lists").count(), 1);
+	}
+
+	#[test]
+	fn a_file_there_is_replaced_and_never_written_through() {
+		let (root, own) = place("replaced");
+		let library = Path::new("/library");
+		write(&root, library).expect("writes a new one");
+		assert_names(&root);
+		// By another name of the same file, too, nothing else changes.
+		fs::remove_file(root.join(LIBRARY_DATA)).expect("deletes");
+		fs::hard_link(&own, root.join(LIBRARY_DATA)).expect("links");
+		write(&root, library).expect("writes over it");
+		assert_names(&root);
+		assert_eq!(fs::read_to_string(&own).expect("reads"), "own\n");
+	}
+
+	#[test]
+	fn what_a_write_cut_short_left_is_no_obstacle() {
+		let (root, own) = place("cut short");
+		fs::hard_link(&own, being_written(&root)).expect("links");
+		write(&root, Path::new("/library")).expect("writes");
+		assert_names(&root);
+		assert_eq!(fs::read_to_string(&own).expect("reads"), "own\n");
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_link_that_comes_once_the_place_was_checked_is_replaced() {
+		let (root, own) = place("link");
+		let link = |at: &Path| std::os::unix::fs::symlink(&own, at).expect("links");
+		link(&root.join(LIBRARY_DATA));
+		assert!(matches!(check_place(&root), Err(PointerError::InTheWay(_))));
+		link(&being_written(&root));
+		put(&root, b"library: /library\n").expect("writes");
+		assert_names(&root);
+		assert_eq!(fs::read_to_string(&own).expect("reads"), "own\n");
+	}
+
+	#[test]
+	fn no_space_holds_what_is_written_for_a_while() {
+		let (root, _) = place("reserved");
+		let name = being_written(&root);
+		let name = name.file_name().and_then(std::ffi::OsStr::to_str);
+		assert!(!crate::is_safe_path(name.expect("a name")));
+	}
 }
