@@ -316,8 +316,9 @@ impl Git {
 	/// from its remote, with the address after `--` so that Git never reads it as an option,
 	/// no submodule, its other remotes added, and its branch checked out, by its own name if
 	/// the remote has it by another, at its pinned commit if it has one. Only a repository
-	/// the engine did not refuse comes here. Git speaks English here, so that what it says
-	/// can be told apart.
+	/// the engine did not refuse comes here. Git runs in `folder`, as it takes a folder of the
+	/// address's name where it runs for what to clone, which none is there. It speaks English
+	/// here, so that what it says can be told apart.
 	///
 	/// # Errors
 	///
@@ -334,7 +335,7 @@ impl Git {
 		if let Some(branch) = to.remote_branch.as_ref().or(to.branch.as_ref()) {
 			cloning.arg(format!("--branch={branch}"));
 		}
-		cloning.arg("--").arg(&to.address).arg(folder);
+		cloning.args(["--", &to.address, "."]).current_dir(folder);
 		checked(cloning)?;
 		if let (Some(branch), Some(there)) = (&to.branch, &to.remote_branch) {
 			// It follows the same branch under its new name. Forced, as Windows and macOS take
@@ -371,12 +372,16 @@ impl Git {
 	}
 
 	/// A command of it that writes a clone's files, in a folder that the engine then moves to
-	/// the clone's place: with no daemon left to watch the folder, which would hold it there
+	/// the clone's place: over none of the transports that Git keeps for addresses which the
+	/// person gives it, as this one came from another device, but where their own settings allow
+	/// one, such as a folder's; with no daemon left to watch the folder, which would hold it there
 	/// on Windows, and with paths longer than Windows' 260 characters, also those of the
 	/// clone's `.git`, as the folder's own path is longer than the place's.
 	fn cloning(&self) -> Command {
 		let mut command = self.command();
-		command.args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"]);
+		command
+			.args(["-c", "core.fsmonitor=false", "-c", "core.longpaths=true"])
+			.env("GIT_PROTOCOL_FROM_USER", "0");
 		command
 	}
 }

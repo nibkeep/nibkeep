@@ -60,7 +60,7 @@ fn git(device: &Device, folder: &Path, arguments: &[&str]) -> String {
 
 /// A bare repository in the test's folder, which the devices' Git reaches at
 /// `https://example.invalid/NAME.git`, with or without a token in the address, as it would
-/// reach a server.
+/// reach a server. Their settings allow a clone from a folder, as Git else refuses one here.
 fn server(test: &EndToEnd, devices: &[&Device], name: &str) {
 	let repository = test.folder().join("server").join(format!("{name}.git"));
 	fs::create_dir_all(&repository).expect("makes a folder");
@@ -77,7 +77,7 @@ fn server(test: &EndToEnd, devices: &[&Device], name: &str) {
 	let at = path.replace('"', "\\\"");
 	for device in devices {
 		device.git_config(&format!(
-			"[url \"{at}\"]\n\tinsteadOf = https://example.invalid/{name}.git\n\tinsteadOf = https://ada:secret-token@example.invalid/{name}.git\n"
+			"[url \"{at}\"]\n\tinsteadOf = https://example.invalid/{name}.git\n\tinsteadOf = https://ada:secret-token@example.invalid/{name}.git\n[protocol \"file\"]\n\tallow = always\n"
 		));
 	}
 }

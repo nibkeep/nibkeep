@@ -1746,9 +1746,10 @@ fn with_repository_unstarted(name: &str) -> Test {
 	let remote =
 		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, remote"));
 	git(&test, &remote, &["init", "--quiet", "--bare"]);
-	// What the person's Git would reach over the network, it reaches on the disk.
+	// What the person's Git would reach over the network, it reaches on the disk, as its settings
+	// allow for an address from another device too.
 	let settings = format!(
-		"{}[url \"{}\"]\n\tinsteadOf = https://example.invalid/proj.git\n\tinsteadOf = https://ada:secret-token@example.invalid/proj.git\n",
+		"{}[url \"{}\"]\n\tinsteadOf = https://example.invalid/proj.git\n\tinsteadOf = https://ada:secret-token@example.invalid/proj.git\n[protocol \"file\"]\n\tallow = always\n",
 		fs::read_to_string(test.git_home.join("config")).expect("reads"),
 		remote.display().to_string().replace('\\', "/")
 	);
