@@ -672,8 +672,10 @@ fn send_hello(
 fn receive_hello(
 	transport: &mut impl Transport,
 ) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
-	let message = SyncMessage::receive(transport)?;
-	checked_hello(message, transport)
+	match SyncMessage::decode_first(&transport.receive()?)? {
+		SyncMessage::End(reason) => Err(SyncError::Ended(reason)),
+		message => checked_hello(message, transport),
+	}
 }
 
 /// Who sent `message`, the first that the other side sent on `transport`, as the side that
@@ -688,7 +690,7 @@ pub fn hello_of(
 	message: &[u8],
 	transport: &impl Transport,
 ) -> Result<(ShortKey, Vec<RecoveryListing>), SyncError> {
-	checked_hello(SyncMessage::decode(message)?, transport)
+	checked_hello(SyncMessage::decode_first(message)?, transport)
 }
 
 /// The key of a hello whose signature checks, and its listings.

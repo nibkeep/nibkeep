@@ -127,7 +127,7 @@ The *current* statements are the asserted statements that no operation supersede
 - A value and its qualifiers merge as one, compared without the notes of moves and migrations (section 4). Where one side left them as the base has them, the other side's count. Where both made the same change, it counts once.
 - Where both changed them apart, a text merges by lines and then by words, as [Merging text](merge.md) says, if both sides have the same qualifiers and the base holds text too. The text of a field whose values are codes (section 8), such as passwords, and of the fields that NibKeep reserves for entities, qualifiers, types and fields (sections 4, 7 and 8) merges whole, as values of every other kind do.
 - Anything else *clashes*: both sides changed the value apart, or the same part of a text. Where bases merge first, as section 5 says, a clash takes the base's side.
-- More than 16 edits of one value clash whole, which bounds the work that a faulty replica can make every view of it do.
+- More than 16 edits of one value clash whole, which bounds the work that a faulty replica can make every view of it do. Whether such a value was edited apart from its removal is looked for behind the first 16, by their IDs.
 
 The merge is shown, never written. The value shows under the ID of its edit with the smallest ID, and the log gains nothing until a person edits it. Search finds the merge's words, as it shows.
 
@@ -372,7 +372,7 @@ The standard vocabulary (section 1) follows these rules.
 
 Text, names and files are in a language, written in a script, and the same value can be written in several ([languages](../Design.md#61-entities-types-and-fields)).
 
-**Language tags.** The qualifier `org.nibkeep.language` gives the language and script of a value, as a language tag of [BCP 47](https://www.rfc-editor.org/info/bcp47): `en`, `uk`, `sv`, or `uk-Latn` for Ukrainian written in the Latin script. Tags compare without regard to case. A value is in an unknown language if it has no such qualifier, or if its tag is not a BCP 47 tag or is `und`, the tag of an undetermined language.
+**Language tags.** The qualifier `org.nibkeep.language` gives the language and script of a value, as a language tag of [BCP 47](https://www.rfc-editor.org/info/bcp47): `en`, `uk`, `sv`, or `uk-Latn` for Ukrainian written in the Latin script. Tags compare without regard to case. A value is in an unknown language if it has no such qualifier, or if its tag is not a BCP 47 tag, is longer than 255 bytes, or is `und`, the tag of an undetermined language.
 
 Numbers, dates and references have no language: they join the facts about one entity that were recorded in different languages. Neither do codes, the values of text fields that types mark as such (section 8), such as ISBNs, language tags and media types. An app that writes values in a language, such as an entity in Polish, writes codes without it.
 

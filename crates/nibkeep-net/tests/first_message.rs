@@ -1,13 +1,13 @@
 //! What an endpoint that takes connections waits for: each connection's first message
 //! within 10 seconds, and no more connections from endpoints that it does not know at once
-//! than may wait; one from an endpoint that it knows waits all the same.
+//! than may wait from one address; one from an endpoint that it knows waits all the same.
 
 use std::collections::BTreeSet;
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 use iroh::endpoint::{Connection as Quic, SendStream};
-use nibkeep_net::{MOST_WAITING, Network, Options, Protocol};
+use nibkeep_net::{MOST_WAITING_FROM_ONE, Network, Options, Protocol};
 use nibkeep_sync::Transport;
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -84,7 +84,10 @@ fn a_connection_without_its_first_message_in_time_is_closed_and_never_taken() {
 #[test]
 fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() {
 	let server = Network::start(&[33; 32], Options::LOCAL).expect("starts");
-	let addresses = server.local_addresses();
+	// One of its addresses alone, so that every connection comes from one address too.
+	let mut addresses = server.local_addresses();
+	addresses.retain(|address| address.ip() == Ipv4Addr::LOCALHOST);
+	assert_eq!(addresses.len(), 1);
 	let known = Network::start(&[34; 32], Options::LOCAL).expect("starts");
 	server.know(BTreeSet::from([known.endpoint()]));
 	let runtime = tokio::runtime::Runtime::new().expect("a runtime");
@@ -92,7 +95,7 @@ fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() 
 		let stranger = raw(&[35; 32]).await;
 		let mut stalled = Vec::new();
 		let mut closed = Vec::new();
-		for _ in 0..MOST_WAITING + 4 {
+		for _ in 0..MOST_WAITING_FROM_ONE + 4 {
 			match stall(&stranger, &server, &addresses).await {
 				Ok(stalling) => stalled.push(stalling),
 				Err(why) => closed.push(why),
@@ -145,4 +148,42 @@ fn connections_over_those_that_may_wait_are_closed_but_from_an_endpoint_known() 
 		taken.join().expect("ran");
 	});
 	drop(stalled);
+}
+
+#[test]
+fn a_first_message_longer_than_its_protocol_needs_is_not_taken() {
+	let server = Network::start(&[36; 32], Options::LOCAL).expect("starts");
+	let addresses = server.local_addresses();
+	let client = Network::start(&[37; 32], Options::LOCAL).expect("starts");
+	// Also not from an endpoint that the server knows.
+	for known in [false, true] {
+		if known {
+			server.know(BTreeSet::from([client.endpoint()]));
+		}
+		for (protocol, length, taken) in [
+			(Protocol::Pair, 64 * 1024, true),
+			(Protocol::Pair, 64 * 1024 + 1, false),
+			(Protocol::Invite, 64 * 1024 + 1, false),
+			(Protocol::Blob, 64 * 1024 + 1, false),
+			(Protocol::Sync, 1024 * 1024, true),
+		] {
+			let mut connection = client
+				.connect_at(server.endpoint(), &addresses, protocol, TIMEOUT)
+				.expect("connects");
+			connection
+				.send(&vec![0; length])
+				.expect("sends, or finds out later");
+			let wait = if taken {
+				TIMEOUT
+			} else {
+				Duration::from_millis(500)
+			};
+			let accepted = server.accept(Some(wait)).expect("waits");
+			assert_eq!(
+				accepted.is_some(),
+				taken,
+				"{protocol:?}, {length} bytes, known: {known}"
+			);
+		}
+	}
 }

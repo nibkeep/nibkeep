@@ -149,42 +149,67 @@ fn take_tries<T>(
 	}
 }
 
-/// Calls `attempt` with each device that announces `announcement` on the network, one after
-/// the other, as the device that typed a code, until one succeeds or its code is spent: two
-/// pairings at once whose codes share their first two digits announce the same. It waits up
-/// to `timeout` for the first, and [`ANOTHER_SPONSOR`] for each after one failed. A device
-/// that answered that it is busy has matched another's code, which it spent, so it is not
-/// tried again.
+/// How long a device that announces a code's first two digits may take to prove that it has
+/// the code, which it does by itself. What a person decides comes after. It may have to open its
+/// library first, and to wait for another device that tries the code and says nothing.
+const PROOF_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How long a device that types a code may take to say who it is, once the device that shows
+/// the code proved that it has it: it does so by itself.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
+
+const _: () = assert!(PROOF_TIMEOUT.as_secs() > OPEN_WAIT.as_secs() + REQUEST_TIMEOUT.as_secs());
+
+/// Calls `attempt` with the devices that announce `announcement` on the network, one after
+/// the other and in an order drawn by chance, as the device that typed a code, until one
+/// succeeds or its code is spent: two pairings at once whose codes share their first two
+/// digits announce the same. It waits up to `timeout` for the first, and
+/// [`ANOTHER_SPONSOR`] for each after one failed. A device that answered that it is busy has
+/// matched another's code, which it spent, so it is not tried again.
+///
+/// Anyone on the network can announce the digits from any number of endpoints, and each that
+/// is tried guesses the code once. So it gives up after [`CODE_TRIES`] whose code was
+/// another, as the device that shows a code does; and once `timeout` is over it begins no
+/// further try, so that those that only stall end too.
 ///
 /// # Errors
 ///
 /// Returns [`NodeError::NoSponsor`] if none was found, the error of the attempt that spent
 /// the code, and otherwise the error of the attempts that failed: that the code did not
 /// match, if one said so, as it is the one a person can act on.
-fn try_each<T>(
+fn try_each<T, R: CryptoRng>(
 	network: &Network,
 	announcement: &str,
 	timeout: Duration,
-	mut attempt: impl FnMut([u8; 32]) -> Result<T, TryFailed>,
+	rng: &mut R,
+	mut attempt: impl FnMut([u8; 32], &mut R) -> Result<T, TryFailed>,
 ) -> Result<T, NodeError> {
 	let deadline = Instant::now() + timeout;
 	let mut tried = BTreeSet::new();
+	let mut wrong_codes = 0;
 	let mut failed: Option<NodeError> = None;
 	loop {
 		let left = deadline.saturating_duration_since(Instant::now());
-		let wait = if failed.is_some() {
-			left.min(ANOTHER_SPONSOR)
-		} else {
-			left
+		let wait = match failed {
+			Some(error) if left.is_zero() => return Err(error),
+			Some(_) => left.min(ANOTHER_SPONSOR),
+			None => left,
 		};
-		let Ok(device) = network.find_announcing(announcement, &tried, wait) else {
+		let Ok(devices) = network.find_announcing(announcement, &tried, wait) else {
 			return Err(failed.unwrap_or(NodeError::NoSponsor));
 		};
-		match attempt(device) {
+		let device = by_chance(&devices, rng);
+		match attempt(device, rng) {
 			Ok(done) => return Ok(done),
 			Err(TryFailed::Spent(error)) => return Err(error),
 			Err(TryFailed::Unmatched(error)) => {
 				tried.insert(device);
+				if error.is_wrong_code() {
+					wrong_codes += 1;
+					if wrong_codes == CODE_TRIES {
+						return Err(error);
+					}
+				}
 				failed = Some(match failed {
 					Some(wrong) if wrong.is_wrong_code() => wrong,
 					_ => error,
@@ -192,6 +217,17 @@ fn try_each<T>(
 			}
 		}
 	}
+}
+
+/// One of `devices`, which are not empty, drawn by chance: they choose their endpoints' IDs,
+/// so the order of those would let one come first.
+fn by_chance(devices: &[[u8; 32]], rng: &mut impl CryptoRng) -> [u8; 32] {
+	if let [only] = devices {
+		return *only;
+	}
+	let count = u64::try_from(devices.len()).unwrap_or(u64::MAX);
+	let index = usize::try_from(rng.next_u64() % count).unwrap_or_default();
+	devices[index]
 }
 
 /// Where a device that types a code finds the device that shows it.
@@ -206,15 +242,16 @@ enum Finding<'a> {
 
 /// Calls `attempt` with the device that shows a code, as [`try_each`] does: with each that
 /// announces `announcement`, or with the link's endpoint alone.
-fn try_found<T>(
+fn try_found<T, R: CryptoRng>(
 	network: &Network,
 	announcement: &str,
 	finding: Finding<'_>,
-	mut attempt: impl FnMut([u8; 32]) -> Result<T, TryFailed>,
+	rng: &mut R,
+	mut attempt: impl FnMut([u8; 32], &mut R) -> Result<T, TryFailed>,
 ) -> Result<T, NodeError> {
 	match finding {
-		Finding::Announced(timeout) => try_each(network, announcement, timeout, attempt),
-		Finding::Link(link) => attempt(link.endpoint)
+		Finding::Announced(timeout) => try_each(network, announcement, timeout, rng, attempt),
+		Finding::Link(link) => attempt(link.endpoint, rng)
 			.map_err(|(TryFailed::Unmatched(error) | TryFailed::Spent(error))| error),
 	}
 }
@@ -614,6 +651,8 @@ fn sponsor_connected(
 	rng: &mut impl CryptoRng,
 ) -> Result<Paired, TryFailed> {
 	let joiner = connection.peer();
+	// Its first message came with it.
+	connection.answer_within(REQUEST_TIMEOUT);
 	let ai_agent = match pairing {
 		Pairing::AiAgent(chosen) => Some(chosen),
 		Pairing::Device(_) => None,
@@ -808,18 +847,20 @@ fn join_found(
 	let asks_for_secrets = joining.asks_for_secrets();
 	let request = joining.request();
 	let announcement = code.announcement();
-	let (sponsor, mut connection, grant) = try_found(network, &announcement, finding, |sponsor| {
-		let mut connection = connect_found(network, sponsor, finding, Protocol::Pair)
-			.map_err(TryFailed::Unmatched)?;
-		match nibkeep_sync::join(&mut connection, &request, code, rng) {
-			Ok(grant) => Ok((sponsor, connection, grant)),
-			Err(error) => {
-				// So that what this side said reaches the other.
-				connection.close();
-				Err(TryFailed::Unmatched(error.into()))
+	let (sponsor, mut connection, grant) =
+		try_found(network, &announcement, finding, rng, |sponsor, rng| {
+			let mut connection = connect_found(network, sponsor, finding, Protocol::Pair)
+				.map_err(TryFailed::Unmatched)?;
+			connection.answer_within(PROOF_TIMEOUT);
+			match nibkeep_sync::join(&mut connection, &request, code, rng) {
+				Ok(grant) => Ok((sponsor, connection, grant)),
+				Err(error) => {
+					// So that what this side said reaches the other.
+					connection.close();
+					Err(TryFailed::Unmatched(error.into()))
+				}
 			}
-		}
-	})?;
+		})?;
 	let mut library = match joining.make(directory, &grant, protection, rng) {
 		Ok(library) => library,
 		Err(error) => {
@@ -1057,6 +1098,8 @@ fn invite_connected(
 	rng: &mut impl CryptoRng,
 ) -> Result<Invited, TryFailed> {
 	let joiner = connection.peer();
+	// Its first message came with it.
+	connection.answer_within(REQUEST_TIMEOUT);
 	let mut admin = Inviter::new(library, invitation, confirm, now);
 	let invited = nibkeep_sync::invite(&mut connection, &mut admin, code, rng);
 	let matched = admin.matched();
@@ -1178,43 +1221,48 @@ fn join_space_found(
 	library.check_not_revoked(library.personal_space())?;
 	let request = library.invitation_request()?;
 	let announcement = code.invitation_announcement();
-	let (admin, invitation, back) = try_found(network, &announcement, finding, |admin| {
-		let mut connection = connect_found(network, admin, finding, Protocol::Invite)
-			.map_err(TryFailed::Unmatched)?;
-		let mut acceptor = Acceptor::new(library);
-		let accepted = nibkeep_sync::accept(&mut connection, &request, &mut acceptor, code, rng);
-		let (held, taken, back) = (acceptor.held, acceptor.taken, acceptor.back);
-		let matched = acceptor.matched;
-		// So that what this side said reaches the other.
-		connection.close();
-		match accepted {
-			Ok(invitation) => Ok((admin, invitation, back)),
-			Err(SyncError::HoldsSpace) => Err(TryFailed::Spent(held.map_or(
-				NodeError::Sync(SyncError::HoldsSpace),
-				NodeError::HoldsSpace,
-			))),
-			// The admin's device took the code, and the person declined.
-			Err(error @ SyncError::Ended(Reason::Declined)) => Err(TryFailed::Spent(error.into())),
-			Err(error) => {
-				if let Some(space) = taken {
-					library.remove_space(space, rng);
+	let (admin, invitation, back) =
+		try_found(network, &announcement, finding, rng, |admin, rng| {
+			let mut connection = connect_found(network, admin, finding, Protocol::Invite)
+				.map_err(TryFailed::Unmatched)?;
+			connection.answer_within(PROOF_TIMEOUT);
+			let mut acceptor = Acceptor::new(library);
+			let accepted =
+				nibkeep_sync::accept(&mut connection, &request, &mut acceptor, code, rng);
+			let (held, taken, back) = (acceptor.held, acceptor.taken, acceptor.back);
+			let matched = acceptor.matched;
+			// So that what this side said reaches the other.
+			connection.close();
+			match accepted {
+				Ok(invitation) => Ok((admin, invitation, back)),
+				Err(SyncError::HoldsSpace) => Err(TryFailed::Spent(held.map_or(
+					NodeError::Sync(SyncError::HoldsSpace),
+					NodeError::HoldsSpace,
+				))),
+				// The admin's device took the code, and the person declined.
+				Err(error @ SyncError::Ended(Reason::Declined)) => {
+					Err(TryFailed::Spent(error.into()))
 				}
-				// What this side refused, it says itself.
-				let error = match error {
-					SyncError::Holder(inner) => match inner.downcast::<NodeError>() {
-						Ok(refused) => *refused,
-						Err(inner) => NodeError::Sync(SyncError::Holder(inner)),
-					},
-					error => error.into(),
-				};
-				Err(if matched {
-					TryFailed::Spent(error)
-				} else {
-					TryFailed::Unmatched(error)
-				})
+				Err(error) => {
+					if let Some(space) = taken {
+						library.remove_space(space, rng);
+					}
+					// What this side refused, it says itself.
+					let error = match error {
+						SyncError::Holder(inner) => match inner.downcast::<NodeError>() {
+							Ok(refused) => *refused,
+							Err(inner) => NodeError::Sync(SyncError::Holder(inner)),
+						},
+						error => error.into(),
+					};
+					Err(if matched {
+						TryFailed::Spent(error)
+					} else {
+						TryFailed::Unmatched(error)
+					})
+				}
 			}
-		}
-	})?;
+		})?;
 	let space = invitation.offer.space;
 	let started = now();
 	let synced =

@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io::{Cursor, ErrorKind, Read};
+use std::time::{Duration, Instant};
 
 use nibkeep_base::Hash;
 use nibkeep_base::cbor::{self, Value};
@@ -9,6 +10,9 @@ use nibkeep_versions::{Added, Base, MAX_LISTS_LEN, Pack, Packing, Piece, Recipe}
 use proptest::prelude::*;
 
 use crate::{all, compared, noise};
+
+/// Comparing without a limit or a stop.
+const FREELY: (u64, &dyn Fn() -> bool) = (u64::MAX, &|| false);
 
 fn number(number: u64) -> Value {
 	cbor::from_slice(&cbor::to_vec(&number)).expect("a number")
@@ -278,7 +282,7 @@ fn a_pack_put_together_otherwise_is_compared_by_its_text() {
 	};
 	let gives = |pack: &[u8]| {
 		let held = read(pack).expect("a pack");
-		let mut comparing = held.comparing(Cursor::new(pack));
+		let mut comparing = held.comparing(Cursor::new(pack), FREELY);
 		let first = comparing.gives(&found.content, &recipe).expect("reads");
 		let read = comparing.bytes_read();
 		let again = comparing.gives(&found.content, &recipe).expect("reads");
@@ -365,7 +369,7 @@ proptest! {
 		// They come back by comparing too, which reads nothing but the recipes' new text, unless
 		// the file came back to a content that it had before. The pack holds that as it was made
 		// first, and the recipe may take it from elsewhere, so both places are read.
-		let mut comparing = held.comparing(Cursor::new(&pack[..]));
+		let mut comparing = held.comparing(Cursor::new(&pack[..]), FREELY);
 		let mut most_read = 0;
 		for (version, recipe) in &recipes {
 			prop_assert_eq!(comparing.gives(version, recipe).expect("reads"), Some(true));
@@ -433,9 +437,117 @@ fn an_empty_version_is_in_a_pack_too() {
 	let pack = made.pack();
 	assert_eq!(content(&pack, &Hash::of(b"")), Some(Vec::new()));
 	let held = read(&pack).expect("a pack");
-	let mut comparing = held.comparing(Cursor::new(&pack[..]));
+	let mut comparing = held.comparing(Cursor::new(&pack[..]), FREELY);
 	assert_eq!(
 		comparing.gives(&Hash::of(b""), &recipe).expect("reads"),
 		Some(true)
 	);
+}
+
+/// Adds a content of 1,000 pieces to `packing`, taken in turn from the two ends of a first one,
+/// and returns its hash.
+fn in_many_pieces(packing: &mut Packing) -> Hash {
+	let first = noise(7, 4000);
+	let hash = Hash::of(&first);
+	let added = packing.add(hash, Cursor::new(first.clone()), None);
+	assert_eq!(added.expect("reads"), Added::Held);
+	let taken = |start: u64| Piece::Taken {
+		content: 0,
+		start,
+		length: 1,
+	};
+	let turns = (0..500).flat_map(|n| [taken(n), taken(3999 - n)]);
+	let recipe = Recipe::new(&[hash], turns).expect("a recipe");
+	let content: Vec<u8> = (0..500).flat_map(|n| [first[n], first[3999 - n]]).collect();
+	let hash = Hash::of(&content);
+	assert_eq!(packing.add_by_recipe(hash, &recipe), Added::Held);
+	hash
+}
+
+#[test]
+fn a_recipe_that_takes_a_content_many_times_is_left_at_the_limit() {
+	let mut packing = Packing::default();
+	let many = in_many_pieces(&mut packing);
+	let recipe = |times: usize| {
+		// Something between them, so that the pieces of the recipe are not one.
+		let whole = Piece::Taken {
+			content: 0,
+			start: 0,
+			length: 1000,
+		};
+		let pieces = (0..times).flat_map(|_| [whole.clone(), Piece::New(b"-".to_vec())]);
+		Recipe::new(&[many], pieces).expect("a recipe")
+	};
+	// 1,001 pieces for each time: 1,048,576 are the most, and this would be 32,800,000.
+	let started = Instant::now();
+	let text = packing.text_length();
+	assert_eq!(
+		packing.add_by_recipe(Hash::of(b"too many"), &recipe(32_768)),
+		Added::Not
+	);
+	assert!(started.elapsed() < Duration::from_secs(5));
+	assert_eq!((packing.len(), packing.text_length()), (2, text));
+	assert_eq!(
+		packing.add_by_recipe(Hash::of(b"a few"), &recipe(20)),
+		Added::Held
+	);
+}
+
+#[test]
+fn a_pack_being_made_takes_only_so_many_pieces_together() {
+	let mut packing = Packing::default();
+	let many = in_many_pieces(&mut packing);
+	let taken = |content, length| Piece::Taken {
+		content,
+		start: 0,
+		length,
+	};
+	// 1,000,000 pieces, less those that go on from the one before.
+	let million = Recipe::new(
+		&[many, Hash::of(&noise(7, 4000))],
+		(0..1000).flat_map(|_| [taken(0, 1000), taken(1, 7)]),
+	);
+	let million = million.expect("a recipe");
+	for n in 0_u32..8 {
+		let hash = Hash::of(&n.to_be_bytes());
+		assert_eq!(packing.add_by_recipe(hash, &million), Added::Held);
+	}
+	assert_eq!(
+		packing.add_by_recipe(Hash::of(b"the ninth"), &million),
+		Added::Full
+	);
+}
+
+#[test]
+fn comparing_ends_at_its_limit_and_when_stopped() {
+	// The pack has each content twice in its text, once for the version and once for the
+	// content that the recipe takes it from, a byte at a time from its end on.
+	let old = noise(8, 3000);
+	let new: Vec<u8> = old.iter().rev().copied().collect();
+	let pack = written(
+		&[
+			(Hash::of(&old), 3000, &[0, 0xb8, 0x17]),
+			(Hash::of(&new), 3000, &[0xb8, 0x17, 0xb8, 0x17]),
+		],
+		&[&old[..], &new].concat(),
+	);
+	let backwards = (0..3000).rev().map(|start| Piece::Taken {
+		content: 0,
+		start,
+		length: 1,
+	});
+	let recipe = Recipe::new(&[Hash::of(&old)], backwards).expect("a recipe");
+	let held = read(&pack).expect("a pack");
+	let gives = |limits| {
+		let mut comparing = held.comparing(Cursor::new(&pack[..]), limits);
+		let first = comparing.gives(&Hash::of(&new), &recipe).expect("reads");
+		(first, comparing.bytes_read())
+	};
+	assert_eq!(gives(FREELY), (Some(true), 6000));
+	// The whole block that is opened counts, and each look, as well as what is read.
+	let (first, read) = gives(((1 << 20) + 50_000, FREELY.1));
+	assert_eq!(first, None);
+	assert!((1_000..2_000).contains(&read), "{read}");
+	assert_eq!(gives((1 << 20, FREELY.1)), (None, 0));
+	assert_eq!(gives((u64::MAX, &|| true)), (None, 0));
 }

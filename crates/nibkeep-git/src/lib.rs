@@ -89,9 +89,28 @@ impl Git {
 	/// looking for a repository above `folder`, and taking no lock it need not, so that the
 	/// person's own Git is never in its way, and returns what it wrote, trimmed, if it
 	/// succeeded.
+	///
+	/// The repository may have come in an archive, with settings and hooks that someone else
+	/// wrote, and nobody chose to run Git in it. So none of the programs that they name runs:
+	/// not what watches the files, no hook, and nothing that fetches an object that a partial
+	/// clone lacks. `core.hooksPath` holds off only the hooks in files: those that settings name,
+	/// `hook.NAME.command`, run as Git writes the index, which it does not with
+	/// `GIT_OPTIONAL_LOCKS` at 0 and a command that only reads. What filters a file's content is for the caller to look for
+	/// ([`Git::names_filters`]).
 	fn run(&self, folder: &Path, arguments: &[&str]) -> Option<String> {
 		let mut git = self.command();
-		git.arg("-C").arg(folder).args(arguments);
+		git.args([
+			"-c",
+			"core.fsmonitor=false",
+			"-c",
+			"core.hooksPath=/dev/null",
+		])
+		.arg("-C")
+		.arg(folder)
+		.args(arguments)
+		.env("GIT_NO_LAZY_FETCH", "1")
+		// For a Git that does not know the former: no transport may be used.
+		.env("GIT_ALLOW_PROTOCOL", "");
 		if let Some(parent) = folder.parent() {
 			git.env("GIT_CEILING_DIRECTORIES", parent);
 		}
@@ -190,7 +209,8 @@ impl Git {
 	/// committed, commits not pushed, a pinned commit that it has and no remote has, or no
 	/// remote at all. A reference brings back only what a remote holds. Stashes are left
 	/// out: work set aside on purpose, which Git never pushes, so they would name the
-	/// repository for good.
+	/// repository for good. What changed inside a submodule is left out too; and a repository
+	/// whose own settings name filters is not looked through for changes, which the answer says.
 	#[must_use]
 	pub fn work_only_here(&self, folder: &Path, pinned: Option<&str>) -> Vec<String> {
 		let mut work = Vec::new();
@@ -200,8 +220,14 @@ impl Git {
 		let has_remote = self
 			.run(folder, &["remote"])
 			.is_some_and(|remotes| !remotes.is_empty());
-		if self
-			.run(folder, &["status", "--porcelain"])
+		if self.names_filters(folder) {
+			work.push("changes not looked for, as its settings name programs to run".to_owned());
+		} else if self
+			// For a submodule's changes, Git would run in it, with its settings.
+			.run(
+				folder,
+				&["status", "--porcelain", "--ignore-submodules=dirty"],
+			)
 			.is_some_and(|changes| !changes.is_empty())
 		{
 			work.push("changes not committed".to_owned());
@@ -232,6 +258,34 @@ impl Git {
 			work.push("the pinned commit, which no remote has".to_owned());
 		}
 		work
+	}
+
+	/// Whether the settings of the repository in `folder` itself, not the person's or the
+	/// system's, name filters, programs that Git runs on the content of files to tell whether
+	/// they changed; or whether Git cannot tell.
+	fn names_filters(&self, folder: &Path) -> bool {
+		// Each line starts with where the setting stands. The pattern takes every repository
+		// that Git reads, as `core.repositoryformatversion` is always there, so that an answer
+		// without filters is told apart from none.
+		let pattern = r"^(filter\..*|core\.repositoryformatversion)$";
+		self.run(
+			folder,
+			&[
+				"config",
+				"--show-scope",
+				"--includes",
+				"--name-only",
+				"--get-regexp",
+				pattern,
+			],
+		)
+		.is_none_or(|settings| {
+			settings.lines().any(|line| {
+				line.split_once('\t').is_none_or(|(scope, name)| {
+					name.starts_with("filter.") && !matches!(scope, "system" | "global")
+				})
+			})
+		})
 	}
 
 	/// The commit that the repository in `folder` has checked out, in full.

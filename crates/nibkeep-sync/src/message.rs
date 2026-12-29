@@ -16,6 +16,14 @@ use crate::{
 	Transport,
 };
 
+/// How many data items a side's first message holds at most: those of a hello with
+/// [`MOST_INTRODUCTIONS`] listings, each of some twenty.
+const MOST_HELLO_ITEMS: usize = 32 * (MOST_INTRODUCTIONS + 1);
+
+/// How many data items a message of pairing or of an invitation holds at most, whatever its
+/// length: whoever connects may send one, before it proves that it has the code.
+const MOST_CODE_ITEMS: usize = cbor::FREE_ITEMS;
+
 /// A message of pairing.
 #[derive(Debug)]
 pub(crate) enum PairMessage {
@@ -116,6 +124,17 @@ pub(crate) enum SyncMessage {
 /// A message's items, if it is an array that starts with an unsigned integer: its kind.
 pub(crate) fn kind_and_items(bytes: &[u8]) -> Result<(u64, Vec<Value>), SyncError> {
 	let value = cbor::decode(bytes).map_err(|error| SyncError::protocol(error.to_string()))?;
+	kind_and_items_of(value)
+}
+
+/// The same, of a message of `most` data items at most: one from a stranger, or of a form
+/// that is never large, which takes little memory however long it is.
+pub(crate) fn kind_and_few_items(
+	bytes: &[u8],
+	most: usize,
+) -> Result<(u64, Vec<Value>), SyncError> {
+	let value =
+		cbor::decode_small(bytes, most).map_err(|error| SyncError::protocol(error.to_string()))?;
 	kind_and_items_of(value)
 }
 
@@ -220,7 +239,7 @@ impl PairMessage {
 	}
 
 	pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
-		let (kind, items) = kind_and_items(bytes)?;
+		let (kind, items) = kind_and_few_items(bytes, MOST_CODE_ITEMS)?;
 		Ok(match (kind, items.as_slice()) {
 			(0, [reason]) => Self::End(reason_of(reason)?),
 			(1, [bytes]) => Self::Pake(bytes_of(bytes)?, None),
@@ -276,7 +295,7 @@ impl InviteMessage {
 	}
 
 	pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
-		let (kind, items) = kind_and_items(bytes)?;
+		let (kind, items) = kind_and_few_items(bytes, MOST_CODE_ITEMS)?;
 		Ok(match (kind, items.as_slice()) {
 			(0, [reason]) => Self::End(reason_of(reason)?),
 			(1, [bytes]) => Self::Pake(bytes_of(bytes)?, None),
@@ -412,6 +431,12 @@ impl SyncMessage {
 
 	pub(crate) fn decode(bytes: &[u8]) -> Result<Self, SyncError> {
 		Self::of_items(kind_and_items(bytes)?)
+	}
+
+	/// The first message of a side, which it sends before the other knows who it is: no
+	/// larger than a hello with the most listings.
+	pub(crate) fn decode_first(bytes: &[u8]) -> Result<Self, SyncError> {
+		Self::of_items(kind_and_few_items(bytes, MOST_HELLO_ITEMS)?)
 	}
 
 	/// A message from its value, decoded already.
@@ -741,6 +766,24 @@ mod tests {
 		};
 		items[3] = Value::Array(Vec::new());
 		assert!(SyncMessage::decode(&cbor::encode(&Value::Array(items))).is_err());
+	}
+
+	#[test]
+	fn a_first_message_with_more_than_a_hello_holds_is_refused() {
+		for count in [0, 1, MOST_INTRODUCTIONS] {
+			assert!(
+				SyncMessage::decode_first(&hello(count)).is_ok(),
+				"{count} listings"
+			);
+		}
+		// An array of zeros, one byte each, which would take 48 times its length.
+		let zeros = cbor::encode(&Value::Array(vec![0_u8.to_cbor(); 1_000_000]));
+		let error = SyncMessage::decode_first(&zeros).expect_err("too many items");
+		assert!(error.to_string().contains("too many data items"), "{error}");
+		let error = PairMessage::decode(&zeros).expect_err("too many items");
+		assert!(error.to_string().contains("too many data items"), "{error}");
+		let error = InviteMessage::decode(&zeros).expect_err("too many items");
+		assert!(error.to_string().contains("too many data items"), "{error}");
 	}
 
 	#[test]

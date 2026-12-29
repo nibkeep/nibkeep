@@ -8,10 +8,16 @@ use icu_locale::extensions::transform::key;
 use icu_locale::subtags::{Language, Region, Script};
 use icu_locale::{LanguageIdentifier, Locale, LocaleExpander};
 
+/// The most bytes of a language tag or range: more than any real one has, as BCP 47 asks for
+/// room for 35. The time to read one grows faster than its length.
+const LONGEST_TAG: usize = 255;
+
 /// Whether text can be a language tag or range at all: letters, digits and hyphens, and an
-/// asterisk for ranges. Underscores, which some systems write, are not BCP 47.
+/// asterisk for ranges, at most [`LONGEST_TAG`] of them. Underscores, which some systems
+/// write, are not BCP 47.
 fn tag_characters(text: &str, star: bool) -> bool {
 	!text.is_empty()
+		&& text.len() <= LONGEST_TAG
 		&& text
 			.chars()
 			.all(|c| c.is_ascii_alphanumeric() || c == '-' || (star && c == '*'))

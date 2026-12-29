@@ -12,7 +12,10 @@ mod encode;
 mod value;
 
 pub use convert::{Bytes, Error, FromCbor, ToCbor, from_slice, to_vec};
-pub use decode::{DecodeError, DecodeErrorKind, MAX_DEPTH, decode, decode_first};
+pub use decode::{
+	BYTES_AN_ITEM, DecodeError, DecodeErrorKind, FREE_ITEMS, MAX_DEPTH, decode, decode_first,
+	decode_small,
+};
 pub use encode::{encode, encode_into, encoded_len};
 pub use value::{Integer, IntegerOutOfRange, Map, MapKey, Value};
 

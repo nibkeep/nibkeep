@@ -27,8 +27,11 @@ pub use packs::{PackOf, Start, holding, packs_of, start_of};
 pub use view::View;
 
 /// How many folders something may be in, one in another, and still have a path; and how many
-/// a folder may be in for another to move into it.
+/// a folder may be in for another to move into it, or into one that is moved into it.
 pub const DEEPEST: usize = 256;
+
+/// How long a path in a folder may be, in bytes: longer than any system's limit.
+pub const LONGEST_PATH: usize = 4_096;
 
 /// The top of a space, as a home or a place names it: the entity whose ID is the space's own.
 /// It is only a name. Nothing that a statement says of it counts, so nothing moves, deletes or

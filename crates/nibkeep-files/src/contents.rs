@@ -11,7 +11,7 @@ use nibkeep_time::Timestamp;
 use unicode_normalization::UnicodeNormalization as _;
 
 use crate::changes::{Changes, stated_by};
-use crate::{DEEPEST, Folders, Kind};
+use crate::{DEEPEST, Folders, Kind, LONGEST_PATH};
 
 /// The fields whose statements say what a file or folder is and where: what a deletion has
 /// to have seen of it to take it.
@@ -53,7 +53,8 @@ pub struct Listing {
 	pub deleted: bool,
 	/// What is at each name in it, in composed form (NFC).
 	pub names: BTreeMap<String, AtPath>,
-	/// What has no name that a path can hold, or is in too many folders, with what it is.
+	/// What has no name that a path can hold, or too long a one, or is in too many folders,
+	/// with what it is.
 	pub apart: Vec<(EntityId, Kind)>,
 	/// What it shows besides, whose home is elsewhere, as an album shows a photo, with what it
 	/// is.
@@ -84,6 +85,8 @@ pub enum NoPath {
 	Name,
 	/// It is in more folders than [`DEEPEST`].
 	Depth,
+	/// Its path from the folder asked for would be longer than [`LONGEST_PATH`].
+	Length,
 }
 
 /// A deletion that may take what is inside what it deleted: the change that made it, or none
@@ -250,29 +253,43 @@ where
 		Ok(false)
 	}
 
-	/// Whether folders shown as one are of other records alone ([`Contents::of_records`]).
-	fn are_of_records(&self, folders: &[Under]) -> Result<bool, C::Error> {
-		let mut inside: BTreeMap<Option<String>, Vec<Under>> = BTreeMap::new();
-		for (folder, taken) in folders {
-			let mut holds_folders = false;
-			for child in self.children(*folder, taken)? {
-				if !self.is_there(child.entity, child.kind, &child.taken)? {
-					continue;
+	/// Whether folders shown as one, whose path is `length` bytes long and which are in
+	/// `depth` folders, are of other records alone ([`Contents::of_records`]). One that holds
+	/// something without a path is not.
+	fn are_of_records(
+		&self,
+		folders: Vec<Under>,
+		length: usize,
+		depth: usize,
+	) -> Result<bool, C::Error> {
+		let mut unread = vec![(folders, length, depth)];
+		while let Some((folders, length, depth)) = unread.pop() {
+			let mut inside: BTreeMap<String, Vec<Under>> = BTreeMap::new();
+			for (folder, taken) in &folders {
+				let mut holds_folders = false;
+				for child in self.children(*folder, taken)? {
+					if !self.is_there(child.entity, child.kind, &child.taken)? {
+						continue;
+					}
+					let Some(name) = child.name else {
+						return Ok(false);
+					};
+					if child.kind != Kind::Folder
+						|| depth >= DEEPEST
+						|| length_in(length, &name) > LONGEST_PATH
+					{
+						return Ok(false);
+					}
+					holds_folders = true;
+					let same = inside.entry(name).or_default();
+					same.push((child.entity, child.taken));
 				}
-				if child.kind != Kind::Folder {
+				if !holds_folders && !self.holds_records(*folder)? {
 					return Ok(false);
 				}
-				holds_folders = true;
-				let same = inside.entry(child.name).or_default();
-				same.push((child.entity, child.taken));
 			}
-			if !holds_folders && !self.holds_records(*folder)? {
-				return Ok(false);
-			}
-		}
-		for folders in inside.values() {
-			if !self.are_of_records(folders)? {
-				return Ok(false);
+			for (name, folders) in inside {
+				unread.push((folders, length_in(length, &name), depth + 1));
 			}
 		}
 		Ok(true)
@@ -334,7 +351,7 @@ where
 				for &folder in &at.folders {
 					folders.push((folder, taken_by.remove(&folder).unwrap_or_default()));
 				}
-				if at.files.is_empty() && self.are_of_records(&folders)? {
+				if at.files.is_empty() && self.are_of_records(folders, name.len(), depth)? {
 					listing.of_records.insert(name.clone());
 				}
 			}
@@ -803,6 +820,7 @@ impl Found {
 		let path = match &child.name {
 			None => Err(Some(NoPath::Name)),
 			Some(_) if depth > DEEPEST => Err(Some(NoPath::Depth)),
+			Some(name) if length_in(folder.len(), name) > LONGEST_PATH => Err(Some(NoPath::Length)),
 			Some(name) if folder.is_empty() => Ok(name.clone()),
 			Some(name) => Ok(format!("{folder}/{name}")),
 		};
@@ -812,6 +830,16 @@ impl Found {
 			path,
 			depth,
 		}
+	}
+}
+
+/// How long the path of a name is in a folder whose path is `folder` bytes long, none for the
+/// folder that paths are from.
+const fn length_in(folder: usize, name: &str) -> usize {
+	if folder == 0 {
+		name.len()
+	} else {
+		folder.saturating_add(1).saturating_add(name.len())
 	}
 }
 

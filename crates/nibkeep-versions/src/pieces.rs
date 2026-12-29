@@ -50,9 +50,13 @@ impl Pieces {
 		}
 	}
 
-	/// Adds ranges at the end, one after another.
+	/// Adds ranges at the end, one after another, and stops once they are too many: what is made
+	/// of a few may be more than there is memory for.
 	pub(crate) fn extend(&mut self, ranges: impl IntoIterator<Item = (u64, u64)>) {
 		for (start, length) in ranges {
+			if self.too_many() {
+				return;
+			}
 			self.push(start, length);
 		}
 	}

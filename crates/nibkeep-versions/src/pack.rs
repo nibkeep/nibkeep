@@ -4,6 +4,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::ops::Range;
+use std::rc::Rc;
 
 use nibkeep_base::Hash;
 use nibkeep_base::cbor::{self, DecodeErrorKind, FromCbor, ToCbor, Value};
@@ -25,6 +26,20 @@ const LONGEST_ENTRY: usize = 128;
 
 /// How much is read at a time.
 const READ_LEN: usize = 64 * 1024;
+
+/// How much of a pack is opened to read any of it: the blocks that it is sealed in are this
+/// long.
+const BLOCK_LEN: u64 = 1 << 20;
+
+/// What a look at one piece counts as, in bytes read.
+const LOOK: u64 = 64;
+
+/// How much work is done between two looks at whether to stop.
+const BETWEEN_STOPS: u64 = 1 << 20;
+
+/// The most pieces that are kept of the contents that recipes name, and the most ranges found
+/// to be the same: they take some 100 MB each.
+const MOST_KEPT: usize = 1 << 21;
 
 /// A content in a pack.
 #[derive(Clone, Debug)]
@@ -154,14 +169,23 @@ impl Pack {
 	}
 
 	/// Prepares to compare what the pack, which `reader` reads, gives for versions with what
-	/// their recipes give.
-	pub fn comparing<R: Read + Seek>(&self, reader: R) -> Comparing<'_, R> {
+	/// their recipes give, until that took as much work as reading `most` bytes of the pack, or
+	/// `stop` says to stop.
+	pub fn comparing<'a, R: Read + Seek>(
+		&'a self,
+		reader: R,
+		(most, stop): (u64, &'a dyn Fn() -> bool),
+	) -> Comparing<'a, R> {
 		Comparing {
 			pack: self,
 			reader,
 			pieces: HashMap::new(),
+			kept: 0,
 			same: HashSet::new(),
 			read: 0,
+			left: most,
+			stop,
+			block: None,
 		}
 	}
 }
@@ -171,17 +195,24 @@ impl Pack {
 pub struct Comparing<'a, R> {
 	pack: &'a Pack,
 	reader: R,
-	/// The pieces of contents that recipes named.
-	pieces: HashMap<Hash, Option<Pieces>>,
+	/// The pieces of contents that recipes named, and how many those are.
+	pieces: HashMap<Hash, Option<Rc<Pieces>>>,
+	kept: usize,
 	/// Which ranges of the text were found to be the same: where each starts, and their length.
 	same: HashSet<(u64, u64, u64)>,
 	read: u64,
+	/// How much more it may do: the bytes it reads, with the whole block for a read in another
+	/// than the last, and [`LOOK`] for each piece it looks at.
+	left: u64,
+	stop: &'a dyn Fn() -> bool,
+	/// The block of the pack that it read last.
+	block: Option<u64>,
 }
 
 impl<R: Read + Seek> Comparing<'_, R> {
 	/// Whether the pack gives a version as `recipe` does, provided that it gives each content
-	/// that the recipe names: `None` if it does not say that it holds one of those, so that
-	/// comparing tells nothing.
+	/// that the recipe names. `None` if comparing tells nothing: the pack does not say that it
+	/// holds one of those, or it took as much work as it may, or was stopped.
 	///
 	/// # Errors
 	///
@@ -192,6 +223,9 @@ impl<R: Read + Seek> Comparing<'_, R> {
 		};
 		if ours.length() != recipe.length() {
 			return Ok(Some(false));
+		}
+		if !self.may_look(ours.ranges().len()) {
+			return Ok(None);
 		}
 		let mut at = 0;
 		for piece in recipe.pieces() {
@@ -204,20 +238,19 @@ impl<R: Read + Seek> Comparing<'_, R> {
 					start,
 					length,
 				} => {
-					let named = recipe.contents()[*content];
-					let pack = self.pack;
-					let theirs = (self.pieces.entry(named)).or_insert_with(|| pack.pieces(&named));
-					let Some(theirs) = theirs else {
+					let Some(theirs) = self.pieces_of(&recipe.contents()[*content]) else {
 						return Ok(None);
 					};
-					let there: Vec<(u64, u64)> = theirs.slice(*start, *length).collect();
 					// One that takes more than the content has gives nothing.
-					let whole = there.iter().map(|(_, length)| length).sum::<u64>() == *length;
-					whole && self.are_same(here, there)?
+					let end = start.checked_add(*length);
+					if end.is_none_or(|end| end > theirs.length()) {
+						return Ok(Some(false));
+					}
+					self.are_same(here, theirs.slice(*start, *length))?
 				}
 			};
-			if !same {
-				return Ok(Some(false));
+			if same != Some(true) {
+				return Ok(same);
 			}
 		}
 		Ok(Some(true))
@@ -229,48 +262,92 @@ impl<R: Read + Seek> Comparing<'_, R> {
 		self.read
 	}
 
-	/// Whether these ranges of the text are `text`, together.
+	/// Whether it may do this much more, which then counts.
+	fn may(&mut self, work: u64) -> bool {
+		let Some(left) = self.left.checked_sub(work) else {
+			self.left = 0;
+			return false;
+		};
+		let looks = left / BETWEEN_STOPS != self.left / BETWEEN_STOPS;
+		self.left = if looks && (self.stop)() { 0 } else { left };
+		self.left > 0
+	}
+
+	/// Whether it may look at so many pieces.
+	fn may_look(&mut self, pieces: usize) -> bool {
+		self.may(LOOK.saturating_mul(pieces as u64))
+	}
+
+	/// The pieces of a content that a recipe names: `None` if the pack does not hold it, or
+	/// reading them would be too much work. It keeps them for the next recipes, unless they
+	/// become too many.
+	fn pieces_of(&mut self, content: &Hash) -> Option<Rc<Pieces>> {
+		if let Some(known) = self.pieces.get(content) {
+			return known.clone();
+		}
+		let pieces = self.pack.pieces(content).map(Rc::new);
+		let count = pieces.as_ref().map_or(0, |pieces| pieces.ranges().len());
+		if !self.may_look(count) {
+			return None;
+		}
+		if self.kept + count > MOST_KEPT {
+			self.pieces.clear();
+			self.kept = 0;
+		}
+		self.kept += count;
+		self.pieces.insert(*content, pieces.clone());
+		pieces
+	}
+
+	/// Whether these ranges of the text are `text`, together: `None` if finding out would be
+	/// too much work.
 	fn holds(
 		&mut self,
 		ranges: impl Iterator<Item = (u64, u64)>,
 		mut text: &[u8],
-	) -> io::Result<bool> {
+	) -> io::Result<Option<bool>> {
 		let mut bytes = Vec::new();
 		for (start, length) in ranges {
 			let mut at = 0;
 			while at < length {
 				let part = usize::try_from(length - at).map_or(READ_LEN, |left| left.min(READ_LEN));
-				self.text(start + at, part, &mut bytes)?;
+				if !self.text(start + at, part, &mut bytes)? {
+					return Ok(None);
+				}
 				let Some(rest) = text.strip_prefix(&bytes[..]) else {
-					return Ok(false);
+					return Ok(Some(false));
 				};
 				text = rest;
 				at += part as u64;
 			}
 		}
-		Ok(text.is_empty())
+		Ok(Some(text.is_empty()))
 	}
 
-	/// Whether two lists of ranges, as long as each other, are the same text.
+	/// Whether two lists of ranges, as long as each other, are the same text: `None` if finding
+	/// out would be too much work.
 	fn are_same(
 		&mut self,
 		one: impl Iterator<Item = (u64, u64)>,
-		other: Vec<(u64, u64)>,
-	) -> io::Result<bool> {
-		let (mut one, mut other) = (one.peekable(), other.into_iter().peekable());
+		other: impl Iterator<Item = (u64, u64)>,
+	) -> io::Result<Option<bool>> {
+		let (mut one, mut other) = (one.peekable(), other.peekable());
 		while let (Some((start, left)), Some((there, left_there))) =
 			(one.peek_mut(), other.peek_mut())
 		{
+			if !self.may_look(1) {
+				return Ok(None);
+			}
 			let length = (*left).min(*left_there);
 			let compared = (*start, *there, length);
 			(*start, *left) = (*start + length, *left - length);
 			(*there, *left_there) = (*there + length, *left_there - length);
 			let (ended, ended_there) = (*left == 0, *left_there == 0);
-			if compared.0 != compared.1
-				&& !self.same.contains(&compared)
-				&& !self.is_same(compared)?
-			{
-				return Ok(false);
+			if compared.0 != compared.1 && !self.same.contains(&compared) {
+				let same = self.is_same(compared)?;
+				if same != Some(true) {
+					return Ok(same);
+				}
 			}
 			if ended {
 				one.next();
@@ -279,34 +356,48 @@ impl<R: Read + Seek> Comparing<'_, R> {
 				other.next();
 			}
 		}
-		Ok(one.peek().is_none() && other.peek().is_none())
+		Ok(Some(one.peek().is_none() && other.peek().is_none()))
 	}
 
-	/// Whether two ranges of the text are the same bytes, which it then remembers.
-	fn is_same(&mut self, (one, other, length): (u64, u64, u64)) -> io::Result<bool> {
+	/// Whether two ranges of the text are the same bytes, which it then remembers: `None` if
+	/// finding out would be too much work.
+	fn is_same(&mut self, (one, other, length): (u64, u64, u64)) -> io::Result<Option<bool>> {
 		let (mut ours, mut theirs) = (Vec::new(), Vec::new());
 		let mut at = 0;
 		while at < length {
 			let part = usize::try_from(length - at).map_or(READ_LEN, |left| left.min(READ_LEN));
-			self.text(one + at, part, &mut ours)?;
-			self.text(other + at, part, &mut theirs)?;
+			if !self.text(one + at, part, &mut ours)?
+				|| !self.text(other + at, part, &mut theirs)?
+			{
+				return Ok(None);
+			}
 			if ours != theirs {
-				return Ok(false);
+				return Ok(Some(false));
 			}
 			at += part as u64;
 		}
+		if self.same.len() >= MOST_KEPT {
+			self.same.clear();
+		}
 		self.same.insert((one, other, length));
-		Ok(true)
+		Ok(Some(true))
 	}
 
-	/// Reads this many bytes of the text from `start` on into `bytes`.
-	fn text(&mut self, start: u64, length: usize, bytes: &mut Vec<u8>) -> io::Result<()> {
+	/// Reads this many bytes of the text from `start` on into `bytes`, at least one, unless that
+	/// would be too much work. Returns whether it did.
+	fn text(&mut self, start: u64, length: usize, bytes: &mut Vec<u8>) -> io::Result<bool> {
+		let at = self.pack.text_at + start;
+		let blocks = (at / BLOCK_LEN, (at + length as u64 - 1) / BLOCK_LEN);
+		let opened = blocks.1 - blocks.0 + u64::from(self.block != Some(blocks.0));
+		if !self.may(opened * BLOCK_LEN + length as u64) {
+			return Ok(false);
+		}
+		self.block = Some(blocks.1);
 		bytes.resize(length, 0);
-		self.reader
-			.seek(SeekFrom::Start(self.pack.text_at + start))?;
+		self.reader.seek(SeekFrom::Start(at))?;
 		self.reader.read_exact(bytes)?;
 		self.read += length as u64;
-		Ok(())
+		Ok(true)
 	}
 }
 

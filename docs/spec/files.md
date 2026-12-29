@@ -56,7 +56,7 @@ A folder that holds a Git repository is recorded as a reference to it: its name 
 
 1. Everything starts at the top of the space.
 2. The statements are taken in the order they were recorded, and each moves its entity to the folder it names. Of those recorded at one time, as by an import, the one with the smallest ID goes first, but none before a statement that it replaced.
-3. One that would put a folder into itself, into a folder that is inside it by then, or into one that is in more than 256 folders by then, is skipped.
+3. One that would put a folder into itself or into a folder that is inside it by then is skipped, and so is one after which it, or a folder that is inside it by then, would be in a folder that is in more than 256 folders.
 4. One that names an entity that is no folder moves its entity to the top.
 
 What is attached to a record, by a current value of `std.attached-to`, is in no folder, not even at the top, unless some statement, current or past, named a home for it. So a place of a whole space writes no plain copy of a scan that belongs to a login, unless the person put it in a folder.
@@ -65,7 +65,7 @@ So the move recorded last counts, two folders moved into each other apart make n
 
 **The name** is the current value of `org.nibkeep.name` recorded last, and of those recorded at once, the one with the greatest ID. Names of these types are never competing values nor conflicts ([Data model](model.md#6-current-values)): of two names given apart, the later one counts, and history keeps both.
 
-**The path** of a file in a folder is the names of the folders from there down, and its own, joined by `/`. It is stored nowhere. So one change renames, moves or deletes a folder, however much is in it. What is in more than 256 folders has no path, nor has what has no name, or one that is empty, `.` or `..`, or that holds `/` or a zero byte. Programs list these apart, a folder without the things in it.
+**The path** of a file in a folder is the names of the folders from there down, and its own, joined by `/`. It is stored nowhere. So one change renames, moves or deletes a folder, however much is in it. What is in more than 256 folders has no path, nor has what has no name, or one that is empty, `.` or `..`, or that holds `/` or a zero byte. A path is at most 4,096 bytes long in UTF-8, in composed form (NFC): what would have a longer one has none. Programs list these apart, a folder without the things in it.
 
 **Folders of one name.** Folders that have the same name and the same home, made apart, are shown as one, with what all of them hold, and so are the folders in them. Names are compared in composed form (NFC). Nothing is written until a person changes something:
 
@@ -189,7 +189,7 @@ A pack of another number than `1`, or whose array or lists do not read so, holds
 
 A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](crypto.md#6-sealed-blobs)). Its wrapped key is saved in the transaction that saves the change that states it.
 
-**Reading a pack back.** A replica that holds a pack finds out once which of the versions that it covers *come back* from it: those for which it gives a content with the length and the hash that the version states. Where the replica holds a recipe of the version and the blobs that it names, and found once that these hold the contents that their keys claim, it may compare the two piece by piece instead of hashing the version. It hashes at most 64 GiB for one pack. A version that did not come back, or was not looked at, keeps its other sources on that replica, whatever the pack's statement says.
+**Reading a pack back.** A replica that holds a pack finds out once which of the versions that it covers *come back* from it: those for which it gives a content with the length and the hash that the version states. Where the replica holds a recipe of the version and the blobs that it names, and found once that these hold the contents that their keys claim, it may compare the two piece by piece instead of hashing the version. It hashes at most 64 GiB for one pack, and may bound the work of comparing as well. A version that did not come back, or was not looked at, keeps its other sources on that replica, whatever the pack's statement says.
 
 **What a pack makes spare.** On a replica that holds a pack and read it back, these are *spare*:
 

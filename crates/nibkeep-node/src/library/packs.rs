@@ -175,16 +175,25 @@ impl Library {
 					tended.wait(AGAIN);
 					break;
 				}
-				match self.pack((space, loose.file), (now(), stop), rng)? {
-					Packed::Made(made) => {
+				// Once it has twice as many, unless a pack is made now.
+				let until = counts.versions + loose.versions.max(1);
+				let look = PackingLook { counts, until };
+				records.note_packing_begun(loose.file, look)?;
+				match self.pack((space, loose.file), (now(), stop), rng) {
+					Ok(Packed::Made(made)) => {
 						records.forget_packing(loose.file)?;
 						tended.made.push(self.pack_made((space, loose.file), made)?);
 					}
-					Packed::Not if stop() => break,
-					// Once it has twice as many.
-					Packed::TooLittle | Packed::Not => {
-						let until = counts.versions + loose.versions.max(1);
-						records.note_packing_look(loose.file, PackingLook { counts, until })?;
+					Ok(Packed::Not) if stop() => {
+						records.forget_packing_begun(loose.file)?;
+						break;
+					}
+					Ok(Packed::TooLittle | Packed::Not) => {
+						records.note_packing_look(loose.file, look)?;
+					}
+					Err(error) => {
+						records.forget_packing_begun(loose.file)?;
+						return Err(error);
 					}
 				}
 			}
