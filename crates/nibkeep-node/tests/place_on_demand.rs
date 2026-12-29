@@ -316,6 +316,37 @@ fn what_arrives_takes_no_space_and_nothing_is_read() {
 }
 
 #[test]
+fn an_empty_file_is_on_the_disk_whatever_was_there_before() {
+	let files: [(&str, &[u8]); 2] = [("a.txt", b"a\n"), ("kept.txt", b"kept\n")];
+	let mut test = OnDemand::new("empty", &files);
+	test.show();
+	keep_here(&test.at("kept.txt")).expect("keeps it");
+	for path in ["a.txt", "kept.txt", "new.txt"] {
+		test.devices.write(LAPTOP, path, b"");
+	}
+	let kept = test.bring();
+	assert_empty!(kept.recorded);
+	assert_eq!(kept.updated.written, ["a.txt", "kept.txt", "new.txt"]);
+	for path in ["a.txt", "kept.txt", "new.txt"] {
+		assert_eq!(test.away(path), None, "{path}");
+		// No app gives any content here.
+		assert_eq!(test.devices.read(DESK, path), "", "{path}");
+		let name = PlaceholderName {
+			entity: test.devices.entity(LAPTOP, path),
+			content: Some(Hash::of(b"")),
+		};
+		assert_eq!(name_of(&test.at(path)), (name, true), "{path}");
+		let metadata = fs::symlink_metadata(test.at(path)).expect("a file");
+		assert_eq!(is_kept_here(&metadata), path == "kept.txt", "{path}");
+	}
+	test.assert_in_step();
+	test.devices.write(LAPTOP, "a.txt", b"a, again\n");
+	test.bring();
+	test.assert_stands_for("a.txt", b"a, again\n");
+	test.assert_in_step();
+}
+
+#[test]
 fn a_file_shows_when_it_was_last_modified() {
 	let mut test = OnDemand::new("time", &[("a.txt", b"a\n")]);
 	test.show();
