@@ -704,6 +704,7 @@ fn addresses_that_could_make_git_run_anything_but_a_clone_are_refused() {
 		"-oProxyCommand=touch:proj",
 		"/home/ada/proj.git",
 		"ext::sh -c touch% pwned",
+		r"\\server\share\proj:git",
 	]
 	.into_iter()
 	.enumerate()

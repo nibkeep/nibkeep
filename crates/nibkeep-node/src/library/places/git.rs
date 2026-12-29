@@ -39,8 +39,10 @@ fn is_ssh(scheme: &str) -> bool {
 /// Why a clone may not take an address, if it may not: only `https` and `ssh` addresses,
 /// and Git's short form for SSH, `user@host:path` or `host:path`, whose host and user never
 /// start with `-`, as Git or SSH would read one as an option, and with no control
-/// character. Unencrypted addresses, `http` and `git`, which do not prove the server either,
-/// a folder's, and Git's other transports are refused.
+/// character, and no backslash: Git on Windows first looks for a folder there, and one such
+/// as `\\server\share` is on another computer, which Windows then signs in to. Unencrypted
+/// addresses, `http` and `git`, which do not prove the server either, a folder's, and Git's
+/// other transports are refused.
 ///
 /// # Errors
 ///
@@ -48,6 +50,9 @@ fn is_ssh(scheme: &str) -> bool {
 pub(super) fn cloneable(address: &str) -> Result<(), &'static str> {
 	if address.chars().any(char::is_control) || address.contains(char::is_whitespace) {
 		return Err("it holds a space or a control character");
+	}
+	if address.contains('\\') {
+		return Err("it holds a backslash, which on Windows names a folder");
 	}
 	let (user, host) = if let Some((scheme, rest)) = address.split_once("://") {
 		if !scheme.eq_ignore_ascii_case("https") && !is_ssh(scheme) {
@@ -197,6 +202,10 @@ mod tests {
 			"ssh://[-oProxyCommand=touch%20x]/a",
 			"[-oProxyCommand=sh]:a",
 			"ssh://git@[evil]/a",
+			r"\\server\share\a:b",
+			r"\\server\share\a.git:b/c",
+			r"git@example.com\share:a",
+			r"https://example.com\@server/a.git",
 			"",
 		] {
 			assert!(cloneable(address).is_err(), "{address}");
