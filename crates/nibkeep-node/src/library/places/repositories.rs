@@ -32,7 +32,10 @@ use super::commit::{clearing, deleting, replacing};
 use super::git::{cloneable, is_commit, is_safe_name, recordable_address};
 use super::index::{Index, Taken, Taking};
 use super::layout::Layout;
-use super::locate::{Blocked, Listings, Located, holds_git, located, place_for_new};
+use super::locate::{
+	Blocked, Listings, Located, goes_through_folders, holds_git, located, place_for_new,
+};
+use super::paths::fits_this_system;
 use super::state::{FolderState, split, stayed};
 use super::walk::walk;
 use super::{Change, Commit, Committed, FileDiff, PLACE_TYPES, PlaceChange, is_safe_path};
@@ -748,7 +751,7 @@ fn gone_here(scope: &Scope<'_>, path: &str) -> bool {
 fn not_there(why: Blocked, (root, path): (&Path, &str)) -> NodeError {
 	match why {
 		Blocked::Taken => NodeError::PlaceTaken(root.join(path)),
-		Blocked::Unsafe => NodeError::UnsafePath(path.to_owned()),
+		Blocked::Unsafe | Blocked::Unwritable => NodeError::UnsafePath(path.to_owned()),
 	}
 }
 
@@ -1334,6 +1337,8 @@ impl Library {
 			Some("it has no remote".to_owned())
 		} else if !is_safe_path(&recorded.path) || recorded.path.contains(char::is_control) {
 			Some("its path is not one a folder may hold".to_owned())
+		} else if !recorded.path.split('/').all(fits_this_system) {
+			Some(Blocked::Unwritable.why().to_owned())
 		} else if !trusted {
 			Some(
 				"an AI agent's replica, or one this library does not know, recorded part of it"
@@ -1503,6 +1508,12 @@ impl Library {
 			io::ErrorKind::AlreadyExists => NodeError::PlaceTaken(target.clone()),
 			_ => NodeError::file(&target)(error),
 		})?;
+		// A link that came in place of a folder on its way took it elsewhere: back to where
+		// dropping `place` removes it.
+		if !goes_through_folders(&root, &target) {
+			let _ = rename_new_folder(&target, &place.folder);
+			return Err(NodeError::UnsafePath(to.path.clone()));
+		}
 		sync_folder_of(&target);
 		let record = Snapshot::of(described).to_record();
 		let held_at = layout.held_path(&to.path);

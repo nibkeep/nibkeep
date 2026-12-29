@@ -26,11 +26,7 @@ pub fn is_safe_path(path: &str) -> bool {
 
 /// Whether a name of a file or a folder may be in such a path, as [`is_safe_path`] says.
 pub(crate) fn is_safe_name(name: &str) -> bool {
-	!name.is_empty()
-		&& name != "."
-		&& name != ".."
-		&& !name.contains(['/', '\\', '\0'])
-		&& !is_reserved(name)
+	is_one_name(name) && !is_reserved(name)
 }
 
 /// The name, beside a library's folder `.nib`, that an app gives that folder while it joins
@@ -97,37 +93,50 @@ fn is_ignored_by_macos(character: char) -> bool {
 	)
 }
 
-/// Whether a name can be written on this system: on Windows, without the characters it
-/// forbids, such as a colon, without a dot or a space at its end, and not a device's name,
-/// such as `CON` or `NUL.txt`; elsewhere, any name a folder may hold.
+/// Whether `name`, as a space or another program states it, may be one name in a path on this
+/// system: the only judge of that. Every path that is made of a stated name asks it first,
+/// as joining one to a folder may lead out of the folder: on Windows, `C:notes` takes the place
+/// of the whole path before it, and `notes.txt:hidden` is a part of the file `notes.txt`. On
+/// Windows, it is one that [`fits_windows`]; elsewhere, any that is one name.
 pub(crate) fn fits_this_system(name: &str) -> bool {
-	if cfg!(windows) {
-		let device = name
-			.split('.')
-			.next()
-			.unwrap_or_default()
-			.trim_end()
-			.to_ascii_uppercase();
-		let numbered = |start: &str| {
-			device.strip_prefix(start).is_some_and(|rest| {
-				matches!(
-					rest,
-					"1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-				)
-			})
-		};
-		!name.contains(['<', '>', ':', '"', '|', '?', '*'])
-			&& !name.chars().any(char::is_control)
-			&& !name.ends_with(['.', ' '])
-			&& !matches!(
-				device.as_str(),
-				"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+	is_one_name(name) && (!cfg!(windows) || fits_windows(name))
+}
+
+/// Whether a name is one in a path at all: not empty, not `.` or `..`, and with no separator
+/// of any system's in it, nor a zero byte.
+fn is_one_name(name: &str) -> bool {
+	!name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
+}
+
+/// Whether Windows takes a name for a file of that name, which it has written: without the
+/// characters it forbids, such as a colon, by which it reads a drive or a part of a file,
+/// without a dot or a space at its end, which it drops, and not a device's name, such as `CON`
+/// or `NUL.txt`.
+pub(crate) fn fits_windows(name: &str) -> bool {
+	let device = name
+		.split('.')
+		.next()
+		.unwrap_or_default()
+		.trim_end()
+		.to_ascii_uppercase();
+	let numbered = |start: &str| {
+		device.strip_prefix(start).is_some_and(|rest| {
+			matches!(
+				rest,
+				"1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
 			)
-			&& !numbered("COM")
-			&& !numbered("LPT")
-	} else {
-		true
-	}
+		})
+	};
+	is_one_name(name)
+		&& !name.contains(['<', '>', ':', '"', '|', '?', '*'])
+		&& !name.chars().any(char::is_control)
+		&& !name.ends_with(['.', ' '])
+		&& !matches!(
+			device.as_str(),
+			"CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+		)
+		&& !numbered("COM")
+		&& !numbered("LPT")
 }
 
 /// What the name starts with that a move gives a copy while it is aside, before sixteen
@@ -274,12 +283,43 @@ mod tests {
 	#[test]
 	fn windows_takes_only_names_it_can_write() {
 		let names = [
-			"CON", "nul.txt", "com1", "LPT9.log", "a:b", "a?", "end.", "end ",
+			"CON",
+			"nul.txt",
+			"NUL .txt",
+			"aux.tar.gz",
+			"com1",
+			"COM\u{b9}",
+			"LPT9.log",
+			"conin$",
+			"C:",
+			"C:notes",
+			"C:notes.txt",
+			"a:b",
+			"notes.txt:hidden",
+			"notes.txt::$DATA",
+			":notes",
+			"a?",
+			"a*",
+			"a|b",
+			"a<b",
+			"a\"b",
+			"a\tb",
+			"end.",
+			"end ",
+			"...",
 		];
 		for name in names {
+			assert!(!fits_windows(name), "{name}");
 			assert_eq!(fits_this_system(name), !cfg!(windows), "{name}");
 		}
-		for name in ["CONSOLE", "com0", "notes.md", "lpt"] {
+		for name in ["", ".", "..", "a/b", r"a\b", r"\\host\share", "a\0"] {
+			assert!(!fits_windows(name), "{name}");
+			assert!(!fits_this_system(name), "{name}");
+		}
+		for name in [
+			"CONSOLE", "com0", "com10", "notes.md", "lpt", ".hidden", " a", "nul2.txt",
+		] {
+			assert!(fits_windows(name), "{name}");
 			assert!(fits_this_system(name), "{name}");
 		}
 	}

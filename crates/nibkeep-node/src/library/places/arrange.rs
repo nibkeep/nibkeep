@@ -19,7 +19,6 @@ use super::locate::{
 	Blocked, Listings, Located, holds_git, located, located_in, place_for_new, respelled,
 };
 use super::own::{is_link_to, link_to};
-use super::paths::fits_this_system;
 use super::state::{FolderState, joined, split};
 use super::walk::Number;
 use super::write::{Place, aside_for, make_folder};
@@ -388,9 +387,6 @@ impl Arranging<'_> {
 	fn there(&self, goes: &str, from: Option<&str>) -> There {
 		let place = self.holding.place;
 		let taken = |why: &str| There::Taken(why.to_owned());
-		if !fits_this_system(split(goes).1) {
-			return taken("this system cannot write its name");
-		}
 		if from.is_some_and(|from| is_within(goes, from)) {
 			return taken("the folder that it goes into is in it here");
 		}
@@ -405,6 +401,7 @@ impl Arranging<'_> {
 					Ok(_) => There::Nothing,
 					Err(Blocked::Taken) => taken(IN_ITS_PLACE),
 					Err(Blocked::Unsafe) => taken("its way goes through a link"),
+					Err(why @ Blocked::Unwritable) => taken(why.why()),
 				};
 			}
 		};

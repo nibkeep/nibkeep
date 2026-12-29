@@ -16,7 +16,7 @@ use std::rc::Rc;
 
 use unicode_normalization::UnicodeNormalization;
 
-use super::paths::{is_aside, is_safe_path};
+use super::paths::{fits_this_system, is_aside, is_safe_path};
 use super::state::{joined, split};
 
 /// Where a path of a folder is on the disk, as far as the disk tells.
@@ -150,11 +150,29 @@ pub(crate) enum Blocked {
 	/// The way goes through a link, a folder on it cannot be read, or the path is no path a
 	/// place may hold.
 	Unsafe,
+	/// A name in the path is none that this system can write, as it would read another path in
+	/// it ([`fits_this_system`]).
+	Unwritable,
+}
+
+/// Why nothing was written or moved where something else is.
+pub(crate) const IN_ITS_PLACE: &str = "something is in its place";
+
+impl Blocked {
+	/// Why, in words for the person, of a path that is skipped.
+	pub(crate) const fn why(self) -> &'static str {
+		match self {
+			Self::Taken => IN_ITS_PLACE,
+			Self::Unsafe => "its way goes through a link, or into the library",
+			Self::Unwritable => "this system cannot write its name",
+		}
+	}
 }
 
 /// Where a new file or folder at the path `path` of the place `root` goes on the disk: the
 /// folders on the way that are there, by their names on the disk, each a folder and no link,
-/// and the rest as the path names them; never in the folders `apart`.
+/// and the rest as the path names them, if this system can write them; never in the folders
+/// `apart`.
 pub(crate) fn place_for_new(
 	root: &Path,
 	path: &str,
@@ -181,6 +199,9 @@ pub(crate) fn places_for_new(
 	for name in folder.split('/').filter(|name| !name.is_empty()) {
 		if !is_safe_path(name) {
 			return Err(Blocked::Unsafe);
+		}
+		if !fits_this_system(name) {
+			return Err(Blocked::Unwritable);
 		}
 		if made {
 			at.push(name);
@@ -213,6 +234,9 @@ pub(crate) fn places_for_new(
 		if !is_safe_path(&joined(folder, name)) {
 			return Err(Blocked::Unsafe);
 		}
+		if !fits_this_system(name) {
+			return Err(Blocked::Unwritable);
+		}
 		if !made
 			&& listed(&listings, &at, name)
 				.map_err(|_| Blocked::Unsafe)?
@@ -236,10 +260,12 @@ pub(crate) fn places_for_new(
 /// Whether the way from `root` to `at`, in it, still goes through folders alone, and no link
 /// came in place of one since it was checked.
 pub(crate) fn goes_through_folders(root: &Path, at: &Path) -> bool {
-	at.ancestors()
-		.skip(1)
-		.take_while(|folder| *folder != root)
-		.all(|folder| fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()))
+	at.starts_with(root)
+		&& at
+			.ancestors()
+			.skip(1)
+			.take_while(|folder| *folder != root)
+			.all(|folder| fs::symlink_metadata(folder).is_ok_and(|metadata| metadata.is_dir()))
 }
 
 /// Where the path `to` of the folder at `root` is, if it only spells the last name of the path
@@ -290,6 +316,41 @@ mod tests {
 			place_for_new(&root, "caf\u{e9}/new/x.txt", &[]),
 			Ok(root.join("cafe\u{301}/new/x.txt"))
 		);
+	}
+
+	#[test]
+	fn what_is_outside_a_place_is_not_reached_through_its_folders() {
+		let root = folder("locate outside");
+		fs::create_dir(root.join("in")).expect("makes a folder");
+		assert!(goes_through_folders(&root, &root.join("a.txt")));
+		assert!(goes_through_folders(&root, &root.join("in/a.txt")));
+		assert!(!goes_through_folders(&root, &root.join("not there/a.txt")));
+		assert!(!goes_through_folders(&root.join("in"), &root.join("a.txt")));
+		assert!(!goes_through_folders(&root, Path::new("C:a.txt")));
+		assert!(!goes_through_folders(&root, &std::env::temp_dir()));
+	}
+
+	#[test]
+	fn a_name_that_this_system_reads_as_another_path_is_never_joined() {
+		let root = folder("locate other systems");
+		fs::write(root.join("notes.txt"), "").expect("writes");
+		fs::create_dir(root.join("in")).expect("makes a folder");
+		for path in [
+			"C:new.txt",
+			"C:new/a.txt",
+			"in/C:new.txt",
+			"new/C:new/a.txt",
+			"notes.txt:hidden",
+			"NUL.txt",
+			"end.",
+		] {
+			let place = place_for_new(&root, path, &[]);
+			if cfg!(windows) {
+				assert_eq!(place, Err(Blocked::Unwritable), "{path}");
+			} else {
+				assert_eq!(place, Ok(root.join(path)), "{path}");
+			}
+		}
 	}
 
 	#[test]

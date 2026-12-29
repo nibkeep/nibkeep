@@ -24,6 +24,7 @@ use super::entities::NewValue;
 use super::export::blake3_of;
 use super::files::{HEAD, Sniffing, moment, plain};
 use super::noted::{PlainFile, Written};
+use super::places::paths::{fits_this_system, fits_windows, is_safe_name};
 use super::{Library, policies};
 use crate::NodeError;
 use crate::rename::rename_new;
@@ -1090,7 +1091,7 @@ pub(super) fn place_for(place: &Path, name: Option<&str>) -> Result<PathBuf, Nod
 			.ends_with(['/', std::path::MAIN_SEPARATOR]);
 	let (folder, file_name) = if as_folder {
 		let name = name
-			.filter(|name| is_file_name(name))
+			.filter(|name| fits_this_system(name) && is_safe_name(name))
 			.ok_or_else(|| NodeError::NotAFileName(name.unwrap_or_default().to_owned()))?;
 		(place, OsString::from(name))
 	} else {
@@ -1149,25 +1150,14 @@ fn view_name(name: Option<&str>) -> String {
 		})
 		.collect();
 	let cleaned = cleaned.trim_end_matches(['.', ' ']).trim_start();
-	if !is_file_name(cleaned) {
-		return "file".to_owned();
-	}
-	// Windows keeps some names for its devices, with any extension.
-	let stem = cleaned.split('.').next().unwrap_or_default().trim_end();
-	let stem = stem.to_ascii_uppercase();
-	let numbered = |prefix: &str| {
-		stem.strip_prefix(prefix).is_some_and(|rest| {
-			matches!(
-				rest,
-				"0" | "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9"
-			)
-		})
-	};
-	if matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL") || numbered("COM") || numbered("LPT")
-	{
-		format!("_{cleaned}")
-	} else {
+	if cleaned.is_empty() {
+		"file".to_owned()
+	} else if fits_windows(cleaned) && is_safe_name(cleaned) {
 		cleaned.to_owned()
+	} else {
+		// What is left are the names that Windows keeps for its devices, with any extension, and
+		// those of Git's and NibKeep's own folders.
+		format!("_{cleaned}")
 	}
 }
 
@@ -1217,12 +1207,6 @@ pub fn remove_view_copies(folder: &Path) -> usize {
 		let _ = fs::remove_dir(&of_content);
 	}
 	removed
-}
-
-/// Whether a file's name can name a file in a folder: not empty, not a folder of its own,
-/// and with no separator in it.
-fn is_file_name(name: &str) -> bool {
-	!name.is_empty() && name != "." && name != ".." && !name.contains(['/', '\\', '\0'])
 }
 
 /// The hidden file beside the place of a copy that the copy is written to first, named
@@ -1314,6 +1298,9 @@ mod tests {
 		assert_eq!(view_name(Some("tab\there")), "tab_here");
 		assert_eq!(view_name(Some("con.pdf")), "_con.pdf");
 		assert_eq!(view_name(Some("LPT1")), "_LPT1");
+		assert_eq!(view_name(Some("conin$.txt")), "_conin$.txt");
+		assert_eq!(view_name(Some("C:notes.txt")), "C_notes.txt");
+		assert_eq!(view_name(Some(".git")), "_.git");
 		assert_eq!(view_name(Some("console.txt")), "console.txt");
 		for unnamed in [None, Some(""), Some(".."), Some(" . ")] {
 			assert_eq!(view_name(unnamed), "file");

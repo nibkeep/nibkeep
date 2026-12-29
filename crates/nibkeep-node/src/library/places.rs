@@ -24,7 +24,7 @@ mod locate;
 mod on_demand;
 mod own;
 mod pace;
-mod paths;
+pub(super) mod paths;
 mod repositories;
 mod resolve;
 mod saves;
@@ -2690,7 +2690,7 @@ impl MovedCopy {
 		}
 		let target = place_for_new(root, to, apart).map_err(|why| match why {
 			Blocked::Taken => taken(),
-			Blocked::Unsafe => unsafe_path(),
+			Blocked::Unsafe | Blocked::Unwritable => unsafe_path(),
 		})?;
 		if let Some(parent) = target.parent() {
 			write::make_folders(parent).map_err(NodeError::file(parent))?;
