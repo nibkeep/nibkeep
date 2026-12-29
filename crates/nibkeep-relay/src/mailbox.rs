@@ -22,7 +22,7 @@ mod transfer;
 
 #[cfg(feature = "testing")]
 use std::collections::BTreeMap;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs;
 use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
@@ -133,6 +133,8 @@ pub enum MailboxError {
 pub struct MailboxStore {
 	shared: Arc<Shared>,
 	place: Option<Place>,
+	/// Its place among the connections to its mailbox, once it entered.
+	entered: Option<Place>,
 }
 
 impl Clone for MailboxStore {
@@ -141,14 +143,44 @@ impl Clone for MailboxStore {
 		Self {
 			shared: self.shared.clone(),
 			place: None,
+			entered: None,
 		}
 	}
 }
 
-/// A connection's place among those of its key, which it holds until it ends.
+/// Whose connections are counted together.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum Of {
+	/// Those of one key.
+	Key(KeyId),
+	/// Those to one mailbox.
+	Mailbox(MailboxId),
+}
+
+/// A connection's place among those of its key or to its mailbox, which it holds until it
+/// ends.
 struct Place {
 	shared: Arc<Shared>,
-	key: KeyId,
+	of: Of,
+}
+
+impl Place {
+	/// A place among at most `most` connections `of` one, if there is one.
+	fn take(shared: &Arc<Shared>, of: Of, most: usize) -> Option<Self> {
+		let mut connected = shared
+			.connected
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner);
+		let count = connected.get(&of).copied().unwrap_or_default();
+		if count >= most {
+			return None;
+		}
+		connected.insert(of, count + 1);
+		Some(Self {
+			shared: shared.clone(),
+			of,
+		})
+	}
 }
 
 impl Drop for Place {
@@ -158,10 +190,10 @@ impl Drop for Place {
 			.connected
 			.lock()
 			.unwrap_or_else(PoisonError::into_inner);
-		if let Some(count) = connected.get_mut(&self.key) {
+		if let Some(count) = connected.get_mut(&self.of) {
 			*count -= 1;
 			if *count == 0 {
-				connected.remove(&self.key);
+				connected.remove(&self.of);
 			}
 		}
 	}
@@ -184,8 +216,8 @@ struct Shared {
 	/// The blobs whose bytes a connection is writing now, by their log's row and sealed hash,
 	/// which no other connection writes meanwhile.
 	writing: Mutex<HashSet<(i64, Vec<u8>)>>,
-	/// How many connections of each key are answered now.
-	connected: Mutex<HashMap<KeyId, usize>>,
+	/// How many connections of each key, and to each mailbox, are answered now.
+	connected: Mutex<HashMap<Of, usize>>,
 	/// The bytes that each mailbox sent on each day, by its ID and the day, which
 	/// [`MailboxStore::tick`] counts in the database.
 	given: Mutex<HashMap<(Vec<u8>, u64), u64>>,
@@ -292,6 +324,7 @@ impl MailboxStore {
 				objects: objects::State::default(),
 			}),
 			place: None,
+			entered: None,
 		})
 	}
 
@@ -381,6 +414,20 @@ impl MailboxStore {
 				params![endpoint.as_slice(), now],
 				|row| row.get(0),
 			)?)
+		})
+	}
+
+	/// The endpoints that the replicas which may use a mailbox now last proved by a hello.
+	fn standing_endpoints(&self) -> Result<BTreeSet<[u8; 32]>, MailboxError> {
+		self.read(|db| {
+			let mut query = db.prepare_cached(
+				"SELECT endpoint FROM endpoints WHERE key IN (
+					SELECT key FROM owners WHERE until IS NULL
+					UNION SELECT key FROM listed WHERE until IS NULL
+					UNION SELECT key FROM added)",
+			)?;
+			let endpoints = query.query_map([], |row| row.get::<_, [u8; 32]>(0))?;
+			Ok(endpoints.collect::<Result<_, _>>()?)
 		})
 	}
 

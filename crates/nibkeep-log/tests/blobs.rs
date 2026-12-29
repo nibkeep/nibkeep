@@ -11,7 +11,7 @@ use crate::common::Device;
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{Hash, SpaceId};
 use nibkeep_crypto::Key;
-use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey};
+use nibkeep_log::{LogError, Purges, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey};
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_testkit::{TestRng, millis_at};
 
@@ -115,6 +115,42 @@ fn receive_blob_keys(device: &mut Device, other: &Device, keys: &SpaceKeys) {
 			.log
 			.receive_blob_key(sealed, wrapped, keys)
 			.expect("takes the key");
+	}
+}
+
+#[test]
+fn a_wrapped_key_longer_than_a_real_one_does_not_read() {
+	fn envelope(ciphertext: usize) -> Cbor {
+		Cbor::Array(vec![
+			1_u8.to_cbor(),
+			Cbor::Bytes(vec![7; 24]),
+			Cbor::Bytes(vec![7; ciphertext]),
+		])
+	}
+	fn reads<T: FromCbor>(value: &Cbor) -> bool {
+		cbor::from_slice::<T>(&cbor::encode(value)).is_ok()
+	}
+	let wrapped = |ciphertext| Cbor::Array(vec![3_u8.to_cbor(), envelope(ciphertext)]);
+	// A key with its tag; and for a blob, with its hashes, or wrapped twice.
+	assert!(reads::<WrappedKey>(&wrapped(48)));
+	assert!(!reads::<WrappedKey>(&wrapped(49)));
+	assert!(reads::<WrappedChangeKey>(&envelope(48)));
+	assert!(!reads::<WrappedChangeKey>(&envelope(49)));
+	assert!(reads::<WrappedBlobKey>(&wrapped(256 - 24)));
+	assert!(!reads::<WrappedBlobKey>(&wrapped(256 - 23)));
+	// The real ones read back, a secret one too, which is wrapped twice.
+	let Space {
+		mut rng,
+		keys,
+		mut phone,
+		..
+	} = space("wrapped keys of real lengths");
+	let secrets = with_secrets(&keys, &rng.key());
+	add_blob(&mut phone, &secrets, &mut rng, b"a photo");
+	add_secret_blob(&mut phone, &secrets, &mut rng, b"a scan", None);
+	for (_, key) in phone.log.wrapped_blob_keys().infallible() {
+		let read: WrappedBlobKey = cbor::from_slice(&cbor::to_vec(&key)).expect("reads");
+		assert_eq!(read, key);
 	}
 }
 

@@ -168,15 +168,31 @@ fn wrapped_to_cbor(epoch: u64, envelope: &Envelope) -> Cbor {
 	Cbor::Array(vec![epoch.to_cbor(), envelope.to_cbor()])
 }
 
-/// Reads a wrapped key in CBOR: `[epoch, envelope]`.
-fn wrapped_from_cbor(value: &Cbor, expected: &'static str) -> Result<(u64, Envelope), cbor::Error> {
+/// The longest envelope of a wrapped key, in bytes: its nonce, the key and its tag.
+pub(crate) const LONGEST_WRAPPED: usize = 24 + 32 + 16;
+
+/// The longest envelope of a wrapped blob key, in bytes. A real one takes less, also with the
+/// longest hashes; one that takes more is no key, but data stored as one.
+const LONGEST_WRAPPED_BLOB_KEY: usize = 256;
+
+/// Reads a wrapped key in CBOR: `[epoch, envelope]`, whose envelope is at most `longest` bytes
+/// long.
+fn wrapped_from_cbor(
+	value: &Cbor,
+	longest: usize,
+	expected: &'static str,
+) -> Result<(u64, Envelope), cbor::Error> {
 	let Cbor::Array(items) = value else {
 		return Err(cbor::Error::Expected(expected));
 	};
 	let [epoch, envelope] = items.as_slice() else {
 		return Err(cbor::Error::Expected(expected));
 	};
-	Ok((u64::from_cbor(epoch)?, Envelope::from_cbor(envelope)?))
+	let envelope = Envelope::from_cbor(envelope)?;
+	if envelope.byte_len() > longest {
+		return Err(cbor::Error::Expected(expected));
+	}
+	Ok((u64::from_cbor(epoch)?, envelope))
 }
 
 /// The record key of a secret statement, wrapped with the space's secrets key.
@@ -241,7 +257,8 @@ impl ToCbor for WrappedKey {
 
 impl FromCbor for WrappedKey {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		let (epoch, envelope) = wrapped_from_cbor(value, "a wrapped key: [epoch, envelope]")?;
+		const EXPECTED: &str = "a wrapped key: [epoch, envelope], no longer than one of a key";
+		let (epoch, envelope) = wrapped_from_cbor(value, LONGEST_WRAPPED, EXPECTED)?;
 		Ok(Self { epoch, envelope })
 	}
 }
@@ -396,7 +413,8 @@ impl ToCbor for WrappedBlobKey {
 
 impl FromCbor for WrappedBlobKey {
 	fn from_cbor(value: &Cbor) -> Result<Self, cbor::Error> {
-		let (epoch, envelope) = wrapped_from_cbor(value, "a wrapped blob key: [epoch, envelope]")?;
+		const EXPECTED: &str = "a wrapped blob key: [epoch, envelope], at most 256 bytes long";
+		let (epoch, envelope) = wrapped_from_cbor(value, LONGEST_WRAPPED_BLOB_KEY, EXPECTED)?;
 		Ok(Self { epoch, envelope })
 	}
 }
@@ -580,6 +598,7 @@ enum Outer {
 /// copies of the key it made: `[content hash, blob key]`, with or without a version, or
 /// `[secrets epoch, envelope]`.
 fn read_outer_plaintext(plaintext: &[u8]) -> Option<Outer> {
+	const SECRET: &str = "a secret blob key: [secrets epoch, envelope]";
 	let mut value = cbor::decode(plaintext).ok()?;
 	let read = match &value {
 		Cbor::Array(items) => match items.as_slice() {
@@ -588,7 +607,7 @@ fn read_outer_plaintext(plaintext: &[u8]) -> Option<Outer> {
 				.zip(Key::from_slice(key))
 				.map(|(content, key)| Outer::Ordinary(content, key, None))
 				.or_else(|| {
-					wrapped_from_cbor(&value, "a secret blob key: [secrets epoch, envelope]")
+					wrapped_from_cbor(&value, LONGEST_WRAPPED_BLOB_KEY, SECRET)
 						.ok()
 						.map(|(epoch, inner)| Outer::Secret(epoch, inner))
 				}),
@@ -596,7 +615,7 @@ fn read_outer_plaintext(plaintext: &[u8]) -> Option<Outer> {
 				.zip(Key::from_slice(key))
 				.zip(Hash::from_cbor(version).ok())
 				.map(|((content, key), version)| Outer::Ordinary(content, key, Some(version))),
-			_ => wrapped_from_cbor(&value, "a secret blob key: [secrets epoch, envelope]")
+			_ => wrapped_from_cbor(&value, LONGEST_WRAPPED_BLOB_KEY, SECRET)
 				.ok()
 				.map(|(epoch, inner)| Outer::Secret(epoch, inner)),
 		},

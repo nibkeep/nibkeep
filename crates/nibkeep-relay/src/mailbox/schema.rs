@@ -6,7 +6,7 @@
 use rusqlite::Connection;
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 4;
+pub(super) const VERSION: i64 = 5;
 
 /// The tables, as one script.
 const TABLES: &str = "
@@ -81,9 +81,9 @@ CREATE TABLE added (log INTEGER, by BLOB, key BLOB NOT NULL, PRIMARY KEY (log, b
 CREATE INDEX added_key ON added (key);
 
 -- The recovery file that a mailbox keeps, the owner device that gave it, and the recovery
--- keys that open it; and the devices that a recovery key made owner devices, for 30 days.
+-- keys that open it, each with the owner device that gave it first; and the devices that a recovery key made owner devices, for 30 days.
 CREATE TABLE recovery (mailbox BLOB PRIMARY KEY, file BLOB NOT NULL, by BLOB NOT NULL) WITHOUT ROWID;
-CREATE TABLE recovery_keys (mailbox BLOB, key BLOB, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
+CREATE TABLE recovery_keys (mailbox BLOB, key BLOB, by BLOB NOT NULL, PRIMARY KEY (mailbox, key)) WITHOUT ROWID;
 CREATE INDEX recovery_keys_key ON recovery_keys (key);
 CREATE TABLE recovery_joins (
 	mailbox BLOB,
