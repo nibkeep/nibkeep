@@ -19,7 +19,8 @@ use crate::common::replica_folder;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::Key;
 use nibkeep_node::{
-	Address, Addresses, Behind, DeviceRole, MoveHistory, MoveSecrets, NewProtection, Problem,
+	Address, Addresses, Behind, DeviceRole, Kept, MoveHistory, MoveSecrets, Needs, NewProtection,
+	PolicyEdit, Problem,
 };
 use nibkeep_testkit::TestRng;
 
@@ -1017,6 +1018,121 @@ fn what_a_move_leaves_behind_stays_while_too_few_copies_where_it_went_are_proven
 	assert!(opens(&devices, laptop, (archive, moved)));
 }
 
+/// A NAS that is an archive node and a laptop, which both hold an older and a newer file of the
+/// NAS, whose policy asks for two copies, and of which the laptop has room for the newer alone.
+/// Returns the devices, the laptop, and the older file with its content.
+fn two_that_hold_a_file(name: &str) -> (Devices, usize, (EntityId, Hash)) {
+	let mut devices = Devices::new(name, true);
+	let laptop = devices.pair("laptop", None);
+	devices.record_endpoints();
+	let older = devices.add(0, "older.bin", &bytes(1, 90_000));
+	devices.add(0, "newer.bin", &bytes(2, 90_000));
+	devices.sync(laptop, 0);
+	devices.advance(ACCOUNTS_AGAIN);
+	devices.sync(laptop, 0);
+	devices.marks_stand(&[laptop]);
+	keeps_one(&mut devices, laptop);
+	devices.sync(laptop, 0);
+	(devices, laptop, older)
+}
+
+/// Has the NAS ask of every policy one copy, and as many of archive nodes as `archived`.
+fn ask_for_one_copy(devices: &mut Devices, archived: u32) {
+	let space = devices.personal();
+	let policies = devices.libraries[0].policies(space).expect("lists");
+	for policy in policies {
+		let at = devices.tick();
+		let edit = PolicyEdit {
+			copies: Some(1),
+			away: Some(0),
+			archived: Some(archived),
+			..PolicyEdit::default()
+		};
+		devices.libraries[0]
+			.edit_policy(space, policy.id, &edit, at, &mut devices.rng)
+			.expect("edits");
+	}
+}
+
+/// Asserts that the laptop, which has just learned that a file needs fewer copies, removes its
+/// own only once it has known that for 30 days.
+fn goes_after_30_days(devices: &mut Devices, laptop: usize, content: &Hash) {
+	devices.check_copies(0);
+	devices.advance(ACCOUNTS_AGAIN);
+	for wait in [0, DAY, MARKS_STAND - 2 * DAY] {
+		devices.advance(wait);
+		devices.sync(laptop, 0);
+		let removed = devices.remove(laptop);
+		assert_eq!(
+			(removed.copies, removed.waiting),
+			(0, 1),
+			"{wait}: {removed:?}"
+		);
+		assert!(devices.holds(laptop, content), "{wait}");
+	}
+	devices.advance(2 * DAY);
+	devices.sync(laptop, 0);
+	let removed = devices.remove(laptop);
+	assert_eq!(removed.copies, 1, "{removed:?}");
+	assert!(!devices.holds(laptop, content));
+}
+
+#[test]
+fn a_policy_that_another_device_lowers_lets_no_copy_go_before_30_days() {
+	let (mut devices, laptop, (_, older)) = two_that_hold_a_file("removal, a lowered policy");
+	// It waits for a second copy elsewhere, however long that takes.
+	assert_eq!(devices.remove(laptop).copies, 0);
+	devices.advance(2 * MARKS_STAND);
+	devices.sync(laptop, 0);
+	assert_eq!(devices.remove(laptop).copies, 0);
+	ask_for_one_copy(&mut devices, 1);
+	devices.sync(laptop, 0);
+	goes_after_30_days(&mut devices, laptop, &older);
+}
+
+#[test]
+fn a_policy_lowered_before_a_device_first_looks_lets_no_copy_go_either() {
+	let (mut devices, laptop, (_, older)) = two_that_hold_a_file("removal, lowered before");
+	ask_for_one_copy(&mut devices, 1);
+	devices.sync(laptop, 0);
+	goes_after_30_days(&mut devices, laptop, &older);
+}
+
+#[test]
+fn a_policy_lowered_twice_starts_its_30_days_again() {
+	let (mut devices, laptop, (_, older)) = two_that_hold_a_file("removal, lowered twice");
+	ask_for_one_copy(&mut devices, 1);
+	devices.sync(laptop, 0);
+	assert_eq!(devices.remove(laptop).copies, 0);
+	devices.advance(MARKS_STAND - DAY);
+	ask_for_one_copy(&mut devices, 0);
+	devices.sync(laptop, 0);
+	goes_after_30_days(&mut devices, laptop, &older);
+}
+
+#[test]
+fn a_file_given_a_weaker_policy_elsewhere_keeps_its_copies_for_30_days() {
+	let (mut devices, laptop, (file, older)) = two_that_hold_a_file("removal, a weaker policy");
+	let space = devices.personal();
+	assert_eq!(devices.remove(laptop).copies, 0);
+	// Another policy, made for it, as a rule that speaks of it would do.
+	let at = devices.tick();
+	let needs = Needs {
+		copies: 1,
+		away: 0,
+		archived: 0,
+		kept: Kept::Store,
+	};
+	let weak = devices.libraries[0]
+		.add_policy(space, "Weak", needs, at, &mut devices.rng)
+		.expect("makes a policy");
+	devices.libraries[0]
+		.set_policy(space, file, Some(weak), at + 1, &mut devices.rng)
+		.expect("sets");
+	devices.sync(laptop, 0);
+	goes_after_30_days(&mut devices, laptop, &older);
+}
+
 /// A NAS that is an archive node, a desk and a laptop, which all hold sealed a film that the
 /// laptop added, whose original stays where it was found on the laptop, and whose policy then
 /// turns to Replaceable: one copy, kept in place. Returns the devices, the desk, the laptop,
@@ -1051,12 +1167,16 @@ fn film_kept_in_place(name: &str) -> (Devices, usize, usize, std::path::PathBuf)
 	(devices, desk, laptop, original)
 }
 
-/// Has the NAS, an archive node that waits 30 days, try a pass, which removes nothing yet,
-/// and then wait out its wait, after which the others sync with it again.
+/// Has every device try a pass, which removes nothing yet, as each just learned that the film
+/// needs less, and wait 30 days, as the NAS, an archive node, does for any copy; then the others
+/// sync with the NAS again.
 fn nas_waits_out(devices: &mut Devices, desk: usize, laptop: usize) {
 	let early = devices.remove(0);
 	assert_eq!(early.copies, 0, "{early:?}");
 	assert!(early.waiting >= 1, "{early:?}");
+	for device in [desk, laptop] {
+		assert_eq!(devices.remove(device).copies, 0, "device {device}");
+	}
 	devices.advance(30 * DAY);
 	devices.sync(laptop, 0);
 	devices.sync(desk, 0);
@@ -1073,8 +1193,7 @@ fn a_file_whose_policy_turns_to_in_place_leaves_the_store_once_its_original_is_p
 	for device in [0, desk, laptop] {
 		assert_eq!(sealed_here(&devices, device), 1, "device {device}");
 	}
-	// The NAS, an archive node, which waits, lets nothing leave the store on another
-	// device's proof before its wait has passed.
+	// Nothing leaves the store on another device's proof before each has waited.
 	nas_waits_out(&mut devices, desk, laptop);
 	// The NAS and the desk let theirs go once the laptop proves its original; the laptop on
 	// its own original, unchanged. Each pass asks every disk that may prove, which then

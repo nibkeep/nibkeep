@@ -189,6 +189,33 @@ impl Needs {
 		kept: Kept::Store,
 	};
 
+	/// The needs as the sync records keep them.
+	pub(crate) fn to_bytes(self) -> Vec<u8> {
+		let mut bytes = Vec::with_capacity(13);
+		for number in [self.copies, self.away, self.archived] {
+			bytes.extend(number.to_be_bytes());
+		}
+		bytes.push(u8::from(self.kept == Kept::Store));
+		bytes
+	}
+
+	/// The needs that [`Needs::to_bytes`] gave, if these bytes are any.
+	pub(crate) fn from_bytes(bytes: &[u8]) -> Option<Self> {
+		let (copies, rest) = bytes.split_first_chunk()?;
+		let (away, rest) = rest.split_first_chunk()?;
+		let (archived, kept) = rest.split_first_chunk()?;
+		Some(Self {
+			copies: u32::from_be_bytes(*copies),
+			away: u32::from_be_bytes(*away),
+			archived: u32::from_be_bytes(*archived),
+			kept: match kept {
+				[0] => Kept::InPlace,
+				[1] => Kept::Store,
+				_ => return None,
+			},
+		})
+	}
+
 	/// What a file lacks of this that has copies that count on `disks` disks, `away` of
 	/// them away from home and `archived` of them archive nodes'.
 	#[must_use]
@@ -567,6 +594,26 @@ impl Policies {
 			by: ChosenBy::Fallback,
 			asks_above: None,
 		}
+	}
+
+	/// What each policy asks, by its entity.
+	pub(crate) fn asked(&self) -> impl Iterator<Item = (EntityId, Needs)> {
+		(self.policies.iter()).map(|(id, policy)| (*id, policy.needs))
+	}
+
+	/// Has each policy ask no less than `before` gives for it.
+	pub(crate) fn raise(&mut self, before: impl Fn(EntityId) -> Option<Needs>) {
+		for (id, policy) in &mut self.policies {
+			if let Some(asked) = before(*id) {
+				policy.needs = policy.needs.strictest(asked);
+			}
+		}
+	}
+
+	/// What is asked of a file that has no policy of its own and that no condition of a rule
+	/// tells from another.
+	pub(crate) fn of_any_file(&self) -> Needs {
+		self.choose(&[], &Facts::default()).needs
 	}
 
 	/// Whether a rule asks about files of this size: whether any rule asks above a smaller

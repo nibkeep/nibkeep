@@ -3,7 +3,8 @@
 //! plans the removals and the challenges to put to replicas found on the network or at the
 //! addresses that they state, the syncs with those replicas put them, and the copies whose
 //! proofs came in time go. A disk stands as an archive node's, or as kept away from home,
-//! only once its marks have stood 30 days in this replica's records.
+//! only once its marks have stood 30 days in this replica's records, and what a file needs
+//! counts for less only once it has been less for as long.
 //!
 //! [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 
@@ -28,8 +29,8 @@ use super::behind::WaitingMove;
 use super::checking::COUNTS_FOR_MILLIS;
 use super::opening::Holds;
 use super::planner::Keeps;
-use super::policies::{Kept, facts_of, own_choices};
-use crate::role::Records;
+use super::policies::{Kept, Policies, facts_of, own_choices};
+use crate::role::{AskedOf, Records};
 use crate::{DeviceRole, Needs, NodeError, Replica};
 
 /// How long the proofs of a replica stand after it was asked for them: 8 minutes, short of
@@ -47,6 +48,11 @@ pub const REMOVALS_AT_ONCE: usize = 1024;
 ///
 /// [technical design: the planner]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#99-the-planner
 const MARKS_STAND: u64 = 30 * 86_400_000;
+
+/// How long a policy, a rule or what is said of a file must have asked for fewer copies, as this
+/// replica's records keep it, before a pass goes by it: as long as a mark must have stood, and
+/// for the same reason. Any replica that may write to a space can lower what its files need.
+const NEEDS_STAND: u64 = MARKS_STAND;
 
 /// How many bytes of sealed blobs a pass reads at most to tell what they hold, but for the
 /// last one it began, so that a pass, which no sync runs beside, ends soon: 1 GiB.
@@ -169,6 +175,39 @@ struct MovePurge {
 /// A replica asked to prove a copy, by its key, and whether it proves an original, by the
 /// content's own bytes, rather than a sealed copy.
 type Prover = ([u8; 32], bool);
+
+/// The contents that this replica's own moves wait to purge what they left behind of, by the
+/// spaces they moved into, whose copies there it keeps meanwhile.
+fn contents_moving(moves: &[WaitingMove]) -> BTreeMap<SpaceId, BTreeSet<Hash>> {
+	let mut moving: BTreeMap<SpaceId, BTreeSet<Hash>> = BTreeMap::new();
+	for waiting in moves {
+		moving
+			.entry(waiting.now_in)
+			.or_default()
+			.extend(waiting.contents.iter().map(|(content, _)| *content));
+	}
+	moving
+}
+
+/// Those of the copies that could go which a pass takes, [`REMOVALS_AT_ONCE`] at most: from a
+/// random place, so that copies whose proofs keep failing do not take every pass's room. The
+/// others wait, as `removals` then says.
+fn at_once(
+	mut eligible: Vec<Candidate>,
+	removals: &mut Removals,
+	rng: &mut impl CryptoRng,
+) -> Vec<Candidate> {
+	if eligible.len() > REMOVALS_AT_ONCE {
+		let mut bytes = [0; 8];
+		rng.fill_bytes(&mut bytes);
+		let start = usize::try_from(u64::from_le_bytes(bytes) % eligible.len() as u64).unwrap_or(0);
+		eligible.rotate_left(start);
+		removals.waiting += eligible.len() - REMOVALS_AT_ONCE;
+		eligible.truncate(REMOVALS_AT_ONCE);
+		removals.more = true;
+	}
+	eligible
+}
 
 /// What the copies of a content of a space need, as `needs` gives the strictest policy of
 /// the files that hold or held each content: where this replica keeps nothing of the space,
@@ -556,6 +595,9 @@ impl Library {
 	/// own: asking that one to prove its copy would hold it there in turn, and the two would
 	/// keep each other from removing for as long as both try.
 	///
+	/// What a content needs is the strictest that was asked for it in the last 30 days, as the
+	/// passes found it and `records` keep it.
+	///
 	/// # Errors
 	///
 	/// Returns an error if the library or the records cannot be read.
@@ -575,8 +617,8 @@ impl Library {
 		let reached_keys: BTreeSet<[u8; 32]> = reached.keys().copied().collect();
 		// The backups plugged in here, which this replica reads itself: looked for only if
 		// anything may go.
-		let anything = plan.values().any(|keeps| *keeps != Keeps::All)
-			|| !self.moves_waiting_for_copies()?.is_empty();
+		let moves = self.moves_waiting_for_copies()?;
+		let anything = plan.values().any(|keeps| *keeps != Keeps::All) || !moves.is_empty();
 		let local = if anything {
 			self.backups_here(records)?
 		} else {
@@ -587,7 +629,8 @@ impl Library {
 			.map(|here| (here.prover, here.folder.clone()))
 			.collect();
 		let mut eligible = Vec::new();
-		let moving = self.contents_moving()?;
+		let moving = contents_moving(&moves);
+		let mut needs = BTreeMap::new();
 		// A device that waits before purging lets nothing go on another device's word before
 		// its wait has passed since it stopped keeping it.
 		let waits = self.space(self.info.personal)?.stored.waits()?;
@@ -606,6 +649,18 @@ impl Library {
 			let apart: BTreeSet<Hash> = (twins.iter().map(|(sealed, _, _)| *sealed))
 				.chain(spare.iter().map(|(sealed, _)| *sealed))
 				.collect();
+			let unkept = if *keeps == Keeps::All {
+				Vec::new()
+			} else {
+				self.unkept(space, keeps, &apart)?
+			};
+			let contents = (unkept.iter().map(|(_, content)| *content))
+				.chain(moving.get(&space).into_iter().flatten().copied());
+			let needs = needs.entry(space).or_insert(self.needs_standing(
+				space,
+				contents,
+				(records, wall_millis),
+			)?);
 			if *keeps != Keeps::All {
 				let waits = waiting.then_some((records, waits.as_slice()));
 				let standing = (
@@ -614,7 +669,8 @@ impl Library {
 					marks.get(&space).unwrap_or(&unmarked),
 				);
 				eligible.extend(self.eligible_in(
-					(space, keeps, &apart),
+					(space, keeps, needs),
+					unkept,
 					(standing, &held, moving.get(&space)),
 					(wall_millis, waits, &mut unkept_now),
 					&mut removals.waiting,
@@ -633,28 +689,18 @@ impl Library {
 			}
 		}
 		records.forget_unkept_but(&unkept_now)?;
-		// A window of the eligible from a random place, so that copies whose proofs keep
-		// failing do not take every pass's room.
-		if eligible.len() > REMOVALS_AT_ONCE {
-			let mut bytes = [0; 8];
-			rng.fill_bytes(&mut bytes);
-			let start =
-				usize::try_from(u64::from_le_bytes(bytes) % eligible.len() as u64).unwrap_or(0);
-			eligible.rotate_left(start);
-			removals.waiting += eligible.len() - REMOVALS_AT_ONCE;
-			eligible.truncate(REMOVALS_AT_ONCE);
-			removals.more = true;
-		}
-		for candidate in eligible {
+		records.forget_needs_but(&plan.keys().copied().collect())?;
+		for candidate in at_once(eligible, &mut removals, rng) {
 			self.put_challenges(&mut removals, candidate, rng)?;
 		}
-		for waiting in self.moves_waiting_for_copies()? {
+		for waiting in moves {
 			let standing = (
 				&reached_keys,
 				local.as_slice(),
 				marks.get(&waiting.now_in).unwrap_or(&unmarked),
 			);
-			self.plan_move_purge(&mut removals, waiting, standing, wall_millis, rng)?;
+			let needs = needs.entry(waiting.now_in).or_default();
+			self.plan_move_purge(&mut removals, (waiting, needs), standing, wall_millis, rng)?;
 		}
 		removals.provers = removals
 			.asking
@@ -722,17 +768,78 @@ impl Library {
 		Ok(standing)
 	}
 
-	/// The copies of a space that this replica could remove now, those it no longer keeps
-	/// as `keeps` says, each with the disks chosen to stand for it, as
-	/// [`Library::plan_removals`] says; `waiting` counts those that cannot go yet.
+	/// What the copies of each of these contents of a space need, as
+	/// [`Library::needs_of_contents`] gives it, before this replica removes its own or what a
+	/// move left behind of it: no less than what was asked in the last 30 days, as its passes
+	/// found it, which this brings up to date in the records as of `wall_millis`.
+	///
+	/// A content that the passes did not look at before, as it was kept, counts as one of which
+	/// as much was asked as of any file of the space; and in a space that they did not look at
+	/// before, that counts as what is asked of a file that no policy speaks of.
+	fn needs_standing(
+		&self,
+		space: SpaceId,
+		contents: impl IntoIterator<Item = Hash>,
+		(records, wall_millis): (&Records, u64),
+	) -> Result<BTreeMap<Hash, Needs>, NodeError> {
+		let at = (wall_millis, NEEDS_STAND);
+		let contents: BTreeSet<Hash> = contents.into_iter().collect();
+		let policies = self.read_policies(space)?;
+		let mut needs = self.needs_by(space, &policies, contents.iter().copied())?;
+		let of_any = policies.of_any_file();
+		let any_file = BTreeMap::from([(Vec::new(), Some(of_any))]);
+		let before = records.note_needs(
+			(space, AskedOf::AnyFile),
+			&any_file,
+			Some(Needs::FALLBACK),
+			at,
+		)?;
+		let any = (before.into_values()).fold(of_any, Needs::strictest);
+		let of_contents = (needs.iter())
+			.map(|(content, needs)| {
+				let more = (*needs != of_any).then_some(*needs);
+				(content.digest().to_vec(), more)
+			})
+			.collect();
+		let before = records.note_needs((space, AskedOf::Content), &of_contents, Some(any), at)?;
+		for (content, needs) in &mut needs {
+			if *needs == of_any {
+				*needs = any;
+			}
+			if let Some(asked) = before.get(content.digest()) {
+				*needs = needs.strictest(*asked);
+			}
+		}
+		// What the policies asked before they were changed, of the files that they speak of now.
+		let asked = (policies.asked())
+			.map(|(id, needs)| (id.as_bytes().to_vec(), Some(needs)))
+			.collect();
+		let before = records.note_needs((space, AskedOf::Policy), &asked, None, at)?;
+		if !before.is_empty() {
+			let mut raised = policies;
+			raised.raise(|id| before.get(id.as_bytes().as_slice()).copied());
+			for (content, asked) in self.needs_by(space, &raised, contents)? {
+				needs
+					.entry(content)
+					.and_modify(|needs| *needs = needs.strictest(asked))
+					.or_insert(asked);
+			}
+		}
+		Ok(needs)
+	}
+
+	/// The copies of a space that this replica could remove now, of those it no longer keeps
+	/// as `keeps` says, `unkept`, each with the disks chosen to stand for it, as many as its
+	/// content `needs`, as [`Library::plan_removals`] says; `waiting` counts those that cannot
+	/// go yet.
 	fn eligible_in(
 		&self,
-		(space, keeps, apart): (SpaceId, &Keeps, &BTreeSet<Hash>),
+		(space, keeps, needs): (SpaceId, &Keeps, &BTreeMap<Hash, Needs>),
+		mut unkept: Vec<(Hash, Hash)>,
 		(standing, held, moving): (Standing<'_>, &BTreeSet<Hash>, Option<&BTreeSet<Hash>>),
 		(wall_millis, waits, unkept_now): (u64, DeviceWaits<'_>, &mut BTreeSet<Hash>),
 		waiting: &mut usize,
 	) -> Result<Vec<Candidate>, NodeError> {
-		let mut unkept = self.unkept(space, keeps, apart)?;
 		// A copy that this replica's own move waits for stays until the move's leftovers go,
 		// as the replica checks the others' proofs against it.
 		if let Some(moving) = moving {
@@ -757,8 +864,6 @@ impl Library {
 		if unkept.is_empty() {
 			return Ok(Vec::new());
 		}
-		let contents = unkept.iter().map(|(_, content)| *content);
-		let needs = self.needs_of_contents(space, contents)?;
 		let since = wall_millis.saturating_sub(COUNTS_FOR_MILLIS);
 		// Originals stand for copies of a content only where its policy keeps it in place:
 		// read only if such a content is to go.
@@ -781,7 +886,7 @@ impl Library {
 				*waiting += 1;
 				continue;
 			}
-			let needs = needs_of(&needs, &content, keeps);
+			let needs = needs_of(needs, &content, keeps);
 			let own = usize::from(needs.kept == Kept::InPlace && originals.contains(&content));
 			let Some(chosen) = choose_disks((&sealed, &content), (needs, own), &disks, since)
 			else {
@@ -1190,19 +1295,6 @@ impl Library {
 			.collect())
 	}
 
-	/// The contents that this replica's own moves wait to purge what they left behind of, by
-	/// the spaces they moved into, whose copies there it keeps meanwhile.
-	fn contents_moving(&self) -> Result<BTreeMap<SpaceId, BTreeSet<Hash>>, NodeError> {
-		let mut moving: BTreeMap<SpaceId, BTreeSet<Hash>> = BTreeMap::new();
-		for waiting in self.moves_waiting_for_copies()? {
-			moving
-				.entry(waiting.now_in)
-				.or_default()
-				.extend(waiting.contents.iter().map(|(content, _)| *content));
-		}
-		Ok(moving)
-	}
-
 	/// The replicas reached on each disk of a space other than this replica's, whose keys
 	/// `standing` gives, with what their latest accounts list there, and the backups plugged
 	/// in here that hold the space; each disk marked as its marks stand.
@@ -1300,21 +1392,19 @@ impl Library {
 	/// content, a sealed copy in the new space that this replica holds, or one of a pack that
 	/// it reads the content from there, and replicas that the pass reaches on other disks, whose
 	/// keys `standing` gives, whose accounts there list it, as many as make, with this replica's
-	/// disk, the copies that the new entity's policy asks for, archive nodes' among them only
+	/// disk, the copies that the content `needs` there, archive nodes' among them only
 	/// once this replica's device is one or a disk of the new space stands as one, and none away
 	/// from home; with challenges for them. A move with a content that this replica holds in
 	/// neither way in the new space, or that too few disks hold, waits.
 	fn plan_move_purge(
 		&self,
 		removals: &mut Removals,
-		waiting: WaitingMove,
+		(waiting, needs): (WaitingMove, &BTreeMap<Hash, Needs>),
 		standing: Standing<'_>,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
 		let new_space = waiting.now_in;
-		let contents = waiting.contents.iter().map(|(content, _)| *content);
-		let needs = self.needs_of_contents(new_space, contents)?;
 		let own_archive = self.device_marks(self.info.device)?.role == DeviceRole::Archive;
 		let archive_counts = own_archive || standing.2.values().any(|marks| marks.archive);
 		let disks = self.disks_of(new_space, standing, false)?;
@@ -1595,7 +1685,17 @@ impl Library {
 		space: SpaceId,
 		contents: impl IntoIterator<Item = Hash>,
 	) -> Result<BTreeMap<Hash, Needs>, NodeError> {
-		let policies = self.read_policies(space)?;
+		self.needs_by(space, &self.read_policies(space)?, contents)
+	}
+
+	/// What the copies of each of these contents of a space need by `policies`, as
+	/// [`Library::needs_of_contents`] says.
+	fn needs_by(
+		&self,
+		space: SpaceId,
+		policies: &Policies,
+		contents: impl IntoIterator<Item = Hash>,
+	) -> Result<BTreeMap<Hash, Needs>, NodeError> {
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let mut needs: BTreeMap<Hash, Needs> = BTreeMap::new();

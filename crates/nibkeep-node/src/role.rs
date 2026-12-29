@@ -40,7 +40,7 @@ use crate::network::{
 	Answered, RemovalPass, SyncedWith, answer_connection, remove_unkept, retry_in_use,
 	sync_with_found,
 };
-use crate::{Closed, GitReader, Library, NodeError, Thumbnailer, ThumbnailsMade};
+use crate::{Closed, GitReader, Library, Needs, NodeError, Thumbnailer, ThumbnailsMade};
 
 /// The file whose lock is the sync role.
 const ROLE: &str = "sync.lock";
@@ -321,6 +321,15 @@ CREATE TABLE IF NOT EXISTS marks (
 	away INTEGER,
 	PRIMARY KEY (space, disk)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS needs (
+	space BLOB NOT NULL,
+	kind INTEGER NOT NULL,
+	what BLOB NOT NULL,
+	needs BLOB,
+	before BLOB,
+	until INTEGER,
+	PRIMARY KEY (space, kind, what)
+) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS packing (
 	file BLOB PRIMARY KEY,
 	since INTEGER,
@@ -398,6 +407,15 @@ pub(crate) struct MarkedSince {
 	pub(crate) away: Option<u64>,
 }
 
+/// What the table `needs` tells what is asked of: a policy, by its entity; any file of the
+/// space that nothing else is asked of, by nothing; or a content, by its hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AskedOf {
+	Policy = 0,
+	AnyFile = 1,
+	Content = 2,
+}
+
 /// What a replica found of a file's old versions when no pack of them was due, so that it reads
 /// them again only once one can be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -406,6 +424,37 @@ pub(crate) struct PackingLook {
 	pub(crate) counts: Counts,
 	/// How many versions it has at least once a pack can be due, if its packs stay as they are.
 	pub(crate) until: usize,
+}
+
+/// A row of the table `needs`: what is asked of something now, and the strictest that was asked
+/// of it before, with when it was last found to change.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct NeedsRow {
+	needs: Option<Needs>,
+	before: Option<(Needs, u64)>,
+}
+
+impl NeedsRow {
+	/// What the row becomes once `needs` is found asked at `at`, where `usual` stands for `None`,
+	/// and what was asked counts for `window` after it last changed.
+	fn after(self, needs: Option<Needs>, usual: Option<Needs>, (at, window): (u64, u64)) -> Self {
+		let before = self
+			.before
+			.filter(|(_, until)| until.saturating_add(window) > at);
+		if self.needs == needs {
+			return Self { needs, before };
+		}
+		let was = self.needs.or(usual);
+		let strictest = before
+			.map(|(asked, _)| asked)
+			.into_iter()
+			.chain(was)
+			.reduce(Needs::strictest);
+		Self {
+			needs,
+			before: strictest.map(|asked| (asked, at)),
+		}
+	}
 }
 
 impl PackingLook {
@@ -947,6 +996,120 @@ impl Records {
 		}
 		transaction.commit().map_err(database)?;
 		Ok(since)
+	}
+
+	/// Brings up to date, at `at`, what is asked of each of `found` in a space: `None` where no
+	/// more is asked than `usual`, which stands for what was asked of one that was not known, or
+	/// of which no more was asked. What `found` names no more is forgotten. Returns the strictest
+	/// that was asked before of each whose needs changed in the last `window` milliseconds, as
+	/// this replica found it, whatever date the change bears ([storage policies: removing
+	/// copies]).
+	///
+	/// [storage policies: removing copies]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/policies.md#7-removing-copies
+	pub(crate) fn note_needs(
+		&self,
+		(space, kind): (SpaceId, AskedOf),
+		found: &BTreeMap<Vec<u8>, Option<Needs>>,
+		usual: Option<Needs>,
+		(at, window): (u64, u64),
+	) -> Result<BTreeMap<Vec<u8>, Needs>, NodeError> {
+		let connection = self.database.connection();
+		let transaction = rusqlite::Transaction::new_unchecked(
+			connection,
+			rusqlite::TransactionBehavior::Immediate,
+		)
+		.map_err(database)?;
+		let of = (space.as_bytes().as_slice(), kind as i64);
+		let mut kept: BTreeMap<Vec<u8>, NeedsRow> = BTreeMap::new();
+		let mut before = BTreeMap::new();
+		{
+			let mut select = transaction
+				.prepare_cached(
+					"SELECT what, needs, before, until FROM needs WHERE space = ?1 AND kind = ?2",
+				)
+				.map_err(database)?;
+			let rows = select
+				.query_map(of, |row| {
+					let needs =
+						|bytes: Option<Vec<u8>>| bytes.and_then(|it| Needs::from_bytes(&it));
+					let asked = needs(row.get(2)?).zip(unsigned(row.get(3)?));
+					let row = (
+						row.get(0)?,
+						NeedsRow {
+							needs: needs(row.get(1)?),
+							before: asked,
+						},
+					);
+					Ok(row)
+				})
+				.map_err(database)?;
+			for row in rows {
+				let (what, row) = row.map_err(database)?;
+				kept.insert(what, row);
+			}
+			let mut write = transaction
+				.prepare_cached(
+					"INSERT OR REPLACE INTO needs (space, kind, what, needs, before, until)
+					 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+				)
+				.map_err(database)?;
+			let mut delete = transaction
+				.prepare_cached("DELETE FROM needs WHERE space = ?1 AND kind = ?2 AND what = ?3")
+				.map_err(database)?;
+			for (what, &needs) in found {
+				let was = kept.remove(what).unwrap_or_default();
+				let now = was.after(needs, usual, (at, window));
+				if let Some((asked, _)) = now.before {
+					before.insert(what.clone(), asked);
+				}
+				if now == was {
+					continue;
+				}
+				if now == NeedsRow::default() {
+					(delete.execute(params![of.0, of.1, what])).map_err(database)?;
+					continue;
+				}
+				let (asked, until) = now.before.unzip();
+				write
+					.execute(params![
+						of.0,
+						of.1,
+						what,
+						now.needs.map(Needs::to_bytes),
+						asked.map(Needs::to_bytes),
+						until.map(millis),
+					])
+					.map_err(database)?;
+			}
+			for what in kept.keys() {
+				(delete.execute(params![of.0, of.1, what])).map_err(database)?;
+			}
+		}
+		transaction.commit().map_err(database)?;
+		Ok(before)
+	}
+
+	/// Forgets what was asked in the spaces that are not among `spaces`.
+	pub(crate) fn forget_needs_but(&self, spaces: &BTreeSet<SpaceId>) -> Result<(), NodeError> {
+		let connection = self.database.connection();
+		let mut statement = connection
+			.prepare_cached("SELECT DISTINCT space FROM needs")
+			.map_err(database)?;
+		let known = statement
+			.query_map([], |row| row.get::<_, Vec<u8>>(0))
+			.and_then(Iterator::collect::<Result<Vec<_>, _>>)
+			.map_err(database)?;
+		for space in known {
+			if !spaces
+				.iter()
+				.any(|kept| kept.as_bytes().as_slice() == space)
+			{
+				connection
+					.execute("DELETE FROM needs WHERE space = ?1", [space])
+					.map_err(database)?;
+			}
+		}
+		Ok(())
 	}
 
 	/// What was found of the old versions of files, by the file, where no pack of them was due.
