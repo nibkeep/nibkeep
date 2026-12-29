@@ -9637,7 +9637,7 @@ mod tests {
 		imported(&report, std::path::Path::new("export"), false, &mut output).expect("prints");
 		assert!(
 			String::from_utf8(output).expect("text").ends_with(
-				"spaces\nYou are Ada Lovelace now, the person of the export's user; the person you were, with only a name, is deleted.\n"
+				"devices\nYou are Ada Lovelace now, the person of the export's user; the person you were, with only a name, is deleted.\n"
 			)
 		);
 		let mut output = Vec::new();
