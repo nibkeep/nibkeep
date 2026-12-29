@@ -854,6 +854,83 @@ fn the_upload_limit_resets_at_midnight_in_utc_and_counts_an_added_key_against_it
 }
 
 #[test]
+fn a_mailbox_takes_so_much_a_day_from_all_its_replicas_whatever_keys_come_and_go() {
+	let settings = Settings {
+		upload: 10_000,
+		..Settings::default()
+	};
+	let mut world = World::new("mailbox daily limit", settings, GIB);
+	let owner = world.owner.clone();
+	let most = 10_000 * mailbox::MOST_LIMITS;
+	// An owner device lists one key after another, each with an upload limit of its own.
+	let mut taken = 0;
+	for _ in 0..mailbox::MOST_LIMITS + 4 {
+		let device = world.device();
+		world.set_list(&[&device]);
+		let (bytes, sealed) = world.blob(9_000);
+		if world.upload(&device, &bytes, sealed, true) {
+			taken += 9_000;
+		}
+		assert!(world.state(&device).uploaded <= 10_000);
+	}
+	assert!(taken > most / 2, "{taken}");
+	assert!(taken <= most, "{taken}");
+	// Then it takes no more of any, the owner device included, whose state says so.
+	let left = 10_000 - world.state(&owner).uploaded;
+	assert_eq!(world.takes(&owner, left + 1, true), None);
+	// Until the relay's midnight.
+	world.clock.advance(DAY);
+	assert_eq!(world.takes(&owner, 9_000, true), Some(0));
+	world.assert_counted();
+}
+
+#[test]
+fn a_mailbox_lists_wrapped_keys_by_their_items_and_reads_each_as_it_is_asked_for() {
+	let mut world = World::new("mailbox lists items", Settings::default(), GIB);
+	let owner = world.owner.clone();
+	let caller = world.caller(&owner);
+	let space = world.space;
+	let sealed = [Hash::of(b"one"), Hash::of(b"two")];
+	for sealed in sealed {
+		let key: WrappedBlobKey = world.wrapped();
+		(world.store.receive_blob_key(&caller, space, sealed, key)).expect("receives");
+	}
+	let statement = StatementId::from_bytes([7; 16]);
+	let key: WrappedKey = world.wrapped();
+	(world
+		.store
+		.receive_record_key(&caller, space, statement, key))
+	.expect("receives");
+	let listed = world.store.listed(&caller, space).expect("lists");
+	assert_eq!((listed.record_keys.len(), listed.blob_keys.len()), (1, 2));
+	assert!(
+		!listed
+			.whole
+			.iter()
+			.any(|holding| matches!(holding, Holding::RecordKey { .. } | Holding::BlobKey { .. }))
+	);
+	for item in listed.record_keys.iter().chain(&listed.blob_keys) {
+		let read = world.store.key(&caller, space, item).expect("reads");
+		assert_eq!(read.as_ref().map(item_id), Some(*item));
+	}
+	assert_eq!(
+		world.store.key(&caller, space, &[9; 32]).expect("reads"),
+		None
+	);
+	// One that an order hides since is not read, nor listed.
+	let hides = Order::BadItems {
+		log: space,
+		items: vec![listed.record_keys[0]],
+	};
+	world.order(&hides).expect("orders");
+	let read = world.store.key(&caller, space, &listed.record_keys[0]);
+	assert_eq!(read.expect("reads"), None);
+	let again = world.store.listed(&caller, space).expect("lists");
+	assert_eq!(again.record_keys, Vec::<[u8; 32]>::new());
+	assert_eq!(again.blob_keys, listed.blob_keys);
+}
+
+#[test]
 fn temporary_files_go_after_thirty_days_and_parts_after_a_week() {
 	let mut world = World::new("mailbox temporary", Settings::default(), GIB);
 	let owner = world.owner.clone();
@@ -3645,6 +3722,7 @@ mod with_a_bucket {
 	again!(
 		the_storage_limit_takes_temporary_files_first_then_only_headers_and_keys,
 		the_upload_limit_resets_at_midnight_in_utc_and_counts_an_added_key_against_its_adder,
+		a_mailbox_takes_so_much_a_day_from_all_its_replicas_whatever_keys_come_and_go,
 		temporary_files_go_after_thirty_days_and_parts_after_a_week,
 		a_blob_that_the_mailbox_holds_takes_the_label_that_it_is_offered_with,
 		a_temporary_file_that_becomes_a_kept_one_counts_as_uploaded,

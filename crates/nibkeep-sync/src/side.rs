@@ -9,7 +9,7 @@ use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
 
 use crate::session::Peer;
-use crate::{BlobBytes, Challenge, Holder, Holding, SyncError};
+use crate::{BlobBytes, Challenge, Holder, Holding, Listed, SyncError};
 
 /// A blob offered through `nibkeep/blob/1` or to a mailbox: its sealed hash and whole size,
 /// and, to a mailbox, whether it is to keep it.
@@ -25,7 +25,9 @@ pub(crate) struct Offered {
 /// What one side of a sync holds of a space, and takes in, with whom it syncs given.
 pub(crate) trait Side {
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError>;
-	fn holdings(&mut self, space: SpaceId) -> Result<Vec<Holding>, SyncError>;
+	fn listed(&mut self, space: SpaceId) -> Result<Listed, SyncError>;
+	/// A wrapped key that this side listed by its item's ID, if it still holds it.
+	fn key(&mut self, space: SpaceId, item: &[u8; 32]) -> Result<Option<Holding>, SyncError>;
 	fn sends(&mut self, space: SpaceId, holding: &Holding) -> Result<bool, SyncError>;
 	/// A change to send: one that this side listed as `complete`, or as not.
 	fn parcel(
@@ -131,8 +133,14 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		self.holder.prepare(space).map_err(SyncError::holder)
 	}
 
-	fn holdings(&mut self, space: SpaceId) -> Result<Vec<Holding>, SyncError> {
-		self.holder.holdings(space).map_err(SyncError::holder)
+	fn listed(&mut self, space: SpaceId) -> Result<Listed, SyncError> {
+		let holdings = self.holder.holdings(space).map_err(SyncError::holder)?;
+		Ok(holdings.into())
+	}
+
+	fn key(&mut self, _: SpaceId, _: &[u8; 32]) -> Result<Option<Holding>, SyncError> {
+		// A replica lists its keys whole.
+		Ok(None)
 	}
 
 	fn sends(&mut self, space: SpaceId, holding: &Holding) -> Result<bool, SyncError> {

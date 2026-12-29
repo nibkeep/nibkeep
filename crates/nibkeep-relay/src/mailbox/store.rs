@@ -1,7 +1,7 @@
 //! The mailboxes as `nibkeep/mailbox/1` reads and changes them: [`Mailboxes`] for
 //! [`MailboxStore`], with the rules of section 5 of the specification.
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::Read;
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor as _, Value};
@@ -16,13 +16,14 @@ use nibkeep_sync::mailbox::{
 	MOST_OF_ONE_KEY, MOST_OF_ONE_MAILBOX, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes,
 	Order, PASS_LIFETIME, RecoveryCopy, Refusal, Token,
 };
-use nibkeep_sync::{BlobBytes, Holding, item_id};
+use nibkeep_sync::{BlobBytes, Holding, Listed, item_id};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{SqlHeaderStore, bytes, decoded};
 use super::{
-	DAY, Hide, Hides, LogRow, MAX_DRIFT, MailboxError, MailboxStore, Of, Place, Work, add_used,
-	hidden, hidden_all, key_id, keys, log_row, orders, plans, recount, recovery, space_id,
+	DAY, Hide, Hides, LogRow, MAX_DRIFT, MOST_LIMITS, MailboxError, MailboxStore, Of, Place, Work,
+	add_used, hidden, hidden_all, key_id, keys, log_row, orders, plans, recount, recovery,
+	space_id,
 };
 
 /// The item ID of a change, complete or not.
@@ -81,15 +82,29 @@ pub(super) fn uploaded(
 	})
 }
 
+/// How many bytes more `key` may upload to a mailbox today, where each replica may upload
+/// `limit` in a day, and all of them together [`MOST_LIMITS`] times that, whatever keys come
+/// and go.
+pub(super) fn may_still_upload(
+	db: &Connection,
+	mailbox: &[u8],
+	key: KeyId,
+	(limit, now): (u64, u64),
+) -> rusqlite::Result<u64> {
+	let own = limit.saturating_sub(uploaded(db, mailbox, key, now)?);
+	let all = limit.saturating_mul(MOST_LIMITS);
+	Ok(own.min(all.saturating_sub(plans::taken(db, mailbox, now)?)))
+}
+
 /// Whether `key` may upload `bytes` more to a mailbox today.
 pub(super) fn may_upload(
 	db: &Connection,
 	mailbox: &[u8],
 	key: KeyId,
 	bytes: u64,
-	(limit, now): (u64, u64),
+	limit: (u64, u64),
 ) -> rusqlite::Result<bool> {
-	Ok(uploaded(db, mailbox, key, now)?.saturating_add(bytes) <= limit)
+	Ok(bytes <= may_still_upload(db, mailbox, key, limit)?)
 }
 
 /// Counts `bytes` that `key` uploaded to a mailbox.
@@ -283,6 +298,29 @@ fn does_without(db: &Connection, log: i64, id: &[u8], key: KeyId) -> rusqlite::R
 		"SELECT EXISTS (SELECT 1 FROM does_without WHERE log = ?1 AND change = ?2 AND key = ?3)",
 	)?
 	.query_row(params![log, id, key.as_bytes()], |row| row.get(0))
+}
+
+/// The item IDs of a log's wrapped keys, as `query` gives them, each with what its key is of,
+/// but those of which `hides` names either.
+fn key_items(
+	db: &Connection,
+	query: &str,
+	log: i64,
+	(items, of): (&HashSet<Vec<u8>>, &HashSet<Vec<u8>>),
+) -> rusqlite::Result<Vec<[u8; 32]>> {
+	let mut query = db.prepare_cached(query)?;
+	let mut rows = query.query([log])?;
+	let mut listed = Vec::new();
+	while let Some(row) = rows.next()? {
+		let item = row.get_ref(0)?.as_blob()?;
+		if !items.contains(item) && !of.contains(row.get_ref(1)?.as_blob()?) {
+			listed.push(
+				item.try_into()
+					.map_err(|_| super::conversion("an item's ID"))?,
+			);
+		}
+	}
+	Ok(listed)
 }
 
 /// The changes of a log as it lists them to `caller`: those that no order hides, each complete
@@ -591,7 +629,12 @@ impl Mailboxes for MailboxStore {
 				used,
 				wait: wait_days(db, mailbox, settings.wait)?,
 				upload: settings.upload,
-				uploaded: uploaded(db, mailbox, payer(db, mailbox, caller.key.id())?, now)?,
+				uploaded: settings.upload.saturating_sub(may_still_upload(
+					db,
+					mailbox,
+					payer(db, mailbox, caller.key.id())?,
+					(settings.upload, now),
+				)?),
 				owners: owners.standing().collect(),
 				logs,
 				orders: orders::states(db, mailbox)?,
@@ -858,57 +901,36 @@ impl Mailboxes for MailboxStore {
 		})
 	}
 
+	/// Every wrapped key read at once, which a sync does not do ([`Self::listed`]).
 	fn holdings(&mut self, caller: &Caller, log: SpaceId) -> Result<Vec<Holding>, MailboxError> {
+		let listed = self.listed(caller, log)?;
+		let mut holdings = listed.whole;
+		for item in listed.record_keys.iter().chain(&listed.blob_keys) {
+			holdings.extend(self.key(caller, log, item)?);
+		}
+		Ok(holdings)
+	}
+
+	fn listed(&mut self, caller: &Caller, log: SpaceId) -> Result<Listed, MailboxError> {
 		self.read(|db| {
 			let mailbox = caller.mailbox.as_bytes();
 			let Some(row) = Self::open_log(db, caller, log)? else {
-				return Ok(Vec::new());
+				return Ok(Listed::default());
 			};
 			let hides = Hides::of(db, mailbox, log)?;
 			let mut holdings = change_holdings(db, (mailbox, caller.key.id()), row.id, &hides)?;
-			let mut query =
-				db.prepare_cached("SELECT item, statement, key FROM record_keys WHERE log = ?1")?;
-			let keys = query.query_map([row.id], |row| {
-				Ok((
-					row.get::<_, Vec<u8>>(0)?,
-					row.get::<_, Vec<u8>>(1)?,
-					row.get::<_, Vec<u8>>(2)?,
-				))
-			})?;
-			for key in keys {
-				let (item, statement, key) = key?;
-				if hides.items.contains(&item) || hides.statements.contains(&statement) {
-					continue;
-				}
-				holdings.push(Holding::RecordKey {
-					statement: StatementId::from_bytes(
-						statement
-							.as_slice()
-							.try_into()
-							.map_err(|_| super::conversion("a statement ID"))?,
-					),
-					key: decoded(&key)?,
-				});
-			}
-			let mut query =
-				db.prepare_cached("SELECT item, sealed, key FROM blob_keys WHERE log = ?1")?;
-			let keys = query.query_map([row.id], |row| {
-				Ok((
-					row.get::<_, Vec<u8>>(0)?,
-					row.get::<_, Vec<u8>>(1)?,
-					row.get::<_, Vec<u8>>(2)?,
-				))
-			})?;
-			for key in keys {
-				let (item, sealed, key) = key?;
-				if hides.items.contains(&item) || hides.blobs.contains(&sealed) {
-					continue;
-				}
-				holdings.push(Holding::BlobKey {
-					sealed: decoded(&sealed)?,
-					key: decoded(&key)?,
-				});
-			}
+			let record_keys = key_items(
+				db,
+				"SELECT item, statement FROM record_keys WHERE log = ?1",
+				row.id,
+				(&hides.items, &hides.statements),
+			)?;
+			let blob_keys = key_items(
+				db,
+				"SELECT item, sealed FROM blob_keys WHERE log = ?1",
+				row.id,
+				(&hides.items, &hides.blobs),
+			)?;
 			let mut query =
 				db.prepare_cached("SELECT id, issued, item FROM pages WHERE log = ?1")?;
 			let pages = query.query_map([row.id], |row| {
@@ -928,7 +950,61 @@ impl Mailboxes for MailboxStore {
 					issued,
 				});
 			}
-			Ok(holdings)
+			Ok(Listed {
+				whole: holdings,
+				record_keys,
+				blob_keys,
+			})
+		})
+	}
+
+	fn key(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		item: &[u8; 32],
+	) -> Result<Option<Holding>, MailboxError> {
+		self.read(|db| {
+			let mailbox = caller.mailbox.as_bytes();
+			let Some(row) = Self::open_log(db, caller, log)? else {
+				return Ok(None);
+			};
+			if hidden(db, mailbox, log, Hide::Item, item)? {
+				return Ok(None);
+			}
+			let read = |query: &str| -> rusqlite::Result<Option<(Vec<u8>, Vec<u8>)>> {
+				db.prepare_cached(query)?
+					.query_row(params![row.id, item], |row| Ok((row.get(0)?, row.get(1)?)))
+					.optional()
+			};
+			if let Some((statement, key)) =
+				read("SELECT statement, key FROM record_keys WHERE log = ?1 AND item = ?2")?
+			{
+				if hidden(db, mailbox, log, Hide::Statement, &statement)? {
+					return Ok(None);
+				}
+				return Ok(Some(Holding::RecordKey {
+					statement: StatementId::from_bytes(
+						statement
+							.as_slice()
+							.try_into()
+							.map_err(|_| super::conversion("a statement ID"))?,
+					),
+					key: decoded(&key)?,
+				}));
+			}
+			let Some((sealed, key)) =
+				read("SELECT sealed, key FROM blob_keys WHERE log = ?1 AND item = ?2")?
+			else {
+				return Ok(None);
+			};
+			if hidden(db, mailbox, log, Hide::Blob, &sealed)? {
+				return Ok(None);
+			}
+			Ok(Some(Holding::BlobKey {
+				sealed: decoded(&sealed)?,
+				key: decoded(&key)?,
+			}))
 		})
 	}
 
@@ -1494,6 +1570,26 @@ fn access(db: &Connection, caller: &Caller, now: u64) -> rusqlite::Result<Option
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::mailbox::Settings;
+
+	#[test]
+	fn what_the_ports_ask_waits_for_no_sync_of_a_mailbox() {
+		let folder = std::env::temp_dir().join(format!("nibkeep-ports-ask-{}", std::process::id()));
+		let store = MailboxStore::open(&folder, Settings::default()).expect("opens");
+		let (answer, answered) = std::sync::mpsc::channel();
+		store
+			.write(|_, _| {
+				// As a connection writes, another asks.
+				let asking = store.clone();
+				std::thread::spawn(move || answer.send(asking.forwards(&[1; 32])));
+				let answered = answered.recv_timeout(std::time::Duration::from_secs(20));
+				assert!(!answered.expect("does not wait").expect("reads"));
+				Ok(())
+			})
+			.expect("writes");
+		drop(store);
+		std::fs::remove_dir_all(folder).expect("deletes");
+	}
 
 	#[test]
 	fn orders_read_as_they_were_written() {

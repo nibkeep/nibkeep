@@ -62,6 +62,12 @@ pub enum Holding {
 	},
 }
 
+/// Where wrapped record keys come in the order in which items are sent.
+const RECORD_KEYS: (u8, u64) = (1, 0);
+
+/// Where wrapped blob keys come in it.
+const BLOB_KEYS: (u8, u64) = (2, 0);
+
 impl Holding {
 	/// The item's timestamp: a change's milliseconds, a page's or record's time of issue, and 0
 	/// for the rest.
@@ -78,8 +84,8 @@ impl Holding {
 	fn order(&self) -> (u8, u64) {
 		match self {
 			Self::Change { depth, .. } => (0, *depth),
-			Self::RecordKey { .. } => (1, 0),
-			Self::BlobKey { .. } => (2, 0),
+			Self::RecordKey { .. } => RECORD_KEYS,
+			Self::BlobKey { .. } => BLOB_KEYS,
 			Self::Account { .. } => (4, 0),
 			Self::Drafts { .. } => (5, 0),
 		}
@@ -109,28 +115,76 @@ pub fn item_id(holding: &Holding) -> [u8; 32] {
 		.unwrap_or_else(|_| unreachable!("BLAKE3 digests are 32 bytes"))
 }
 
+/// What one side of a sync holds of a space, as it lists it: each thing whole, or, of the
+/// wrapped keys that a mailbox holds, whose log may hold very many, only the item's ID
+/// ([`item_id`]), by which it reads the key once the other side lacks it.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Listed {
+	/// The things listed whole.
+	pub whole: Vec<Holding>,
+	/// The item IDs of wrapped record keys.
+	pub record_keys: Vec<[u8; 32]>,
+	/// The item IDs of wrapped blob keys.
+	pub blob_keys: Vec<[u8; 32]>,
+}
+
+impl From<Vec<Holding>> for Listed {
+	fn from(whole: Vec<Holding>) -> Self {
+		Self {
+			whole,
+			..Self::default()
+		}
+	}
+}
+
+/// A thing that a side listed and the other lacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Lacked {
+	/// One listed whole.
+	Whole(Holding),
+	/// A wrapped key listed by its item's ID.
+	Key([u8; 32]),
+}
+
 /// What a space holds, by item ID, and negentropy over it.
 pub(crate) struct Reconciling {
 	negentropy: Negentropy<'static, NegentropyStorageVector>,
 	held: BTreeMap<[u8; 32], Holding>,
+	/// The wrapped keys listed by their items' IDs, each sorted: record keys and blob keys.
+	keys: [Vec<[u8; 32]>; 2],
 }
 
 impl Reconciling {
 	/// Puts everything a space holds into negentropy's set.
-	pub(crate) fn new(holdings: Vec<Holding>) -> Result<Self, SyncError> {
+	pub(crate) fn new(listed: Listed) -> Result<Self, SyncError> {
 		let mut held = BTreeMap::new();
-		for holding in holdings {
+		for holding in listed.whole {
 			held.entry(item_id(&holding)).or_insert(holding);
 		}
-		let mut storage = NegentropyStorageVector::with_capacity(held.len());
+		let keys = [listed.record_keys, listed.blob_keys].map(|mut keys| {
+			keys.sort_unstable();
+			keys.dedup();
+			keys
+		});
+		let count = held.len() + keys.iter().map(Vec::len).sum::<usize>();
+		let mut storage = NegentropyStorageVector::with_capacity(count);
 		for (id, holding) in &held {
 			storage
 				.insert(holding.timestamp(), Id::from_byte_array(*id))
 				.map_err(negentropy_error)?;
 		}
+		for id in keys.iter().flatten() {
+			storage
+				.insert(0, Id::from_byte_array(*id))
+				.map_err(negentropy_error)?;
+		}
 		storage.seal().map_err(negentropy_error)?;
 		let negentropy = Negentropy::owned(storage, FRAME_LIMIT).map_err(negentropy_error)?;
-		Ok(Self { negentropy, held })
+		Ok(Self {
+			negentropy,
+			held,
+			keys,
+		})
 	}
 
 	/// The initiator's first message.
@@ -164,17 +218,26 @@ impl Reconciling {
 
 	/// What this side holds of these IDs, in the order they are to be sent; IDs it does not
 	/// hold are left out.
-	pub(crate) fn in_order(&self, ids: &[[u8; 32]]) -> Vec<Holding> {
-		let mut holdings: Vec<(&[u8; 32], &Holding)> = ids
+	pub(crate) fn in_order(&self, ids: &[[u8; 32]]) -> Vec<Lacked> {
+		let [record_keys, blob_keys] = &self.keys;
+		let mut lacked: Vec<_> = ids
 			.iter()
-			.filter_map(|id| self.held.get_key_value(id))
+			.filter_map(|id| {
+				let (order, lacked) = if let Some(holding) = self.held.get(id) {
+					(holding.order(), Lacked::Whole(holding.clone()))
+				} else if record_keys.binary_search(id).is_ok() {
+					(RECORD_KEYS, Lacked::Key(*id))
+				} else if blob_keys.binary_search(id).is_ok() {
+					(BLOB_KEYS, Lacked::Key(*id))
+				} else {
+					return None;
+				};
+				Some((order, id, lacked))
+			})
 			.collect();
-		holdings.sort_by(|(a_id, a), (b_id, b)| a.order().cmp(&b.order()).then(a_id.cmp(b_id)));
-		holdings.dedup_by(|(a, _), (b, _)| a == b);
-		holdings
-			.into_iter()
-			.map(|(_, holding)| holding.clone())
-			.collect()
+		lacked.sort_by_key(|(order, id, _)| (*order, *id));
+		lacked.dedup_by_key(|(_, id, _)| *id);
+		lacked.into_iter().map(|(_, _, lacked)| lacked).collect()
 	}
 }
 

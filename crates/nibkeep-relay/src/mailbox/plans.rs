@@ -219,6 +219,15 @@ pub(super) fn count_taken(
 	Ok(())
 }
 
+/// How many bytes a mailbox took on the day of `now`.
+pub(super) fn taken(db: &Connection, mailbox: &[u8], now: u64) -> rusqlite::Result<u64> {
+	let taken = db
+		.prepare_cached("SELECT taken FROM usage WHERE mailbox = ?1 AND day = ?2")?
+		.query_row(params![mailbox, now / DAY], |row| row.get(0))
+		.optional()?;
+	Ok(taken.unwrap_or_default())
+}
+
 /// Counts a connection that a mailbox answered on the day of `now`.
 pub(super) fn count_connection(db: &Connection, mailbox: &[u8], now: u64) -> rusqlite::Result<()> {
 	db.prepare_cached(

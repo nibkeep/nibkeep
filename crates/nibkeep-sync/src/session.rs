@@ -11,7 +11,7 @@ use nibkeep_governance::RecoveryListing;
 use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
 
 use crate::message::{Item, SyncMessage};
-use crate::reconcile::Reconciling;
+use crate::reconcile::{Lacked, Reconciling};
 use crate::side::{Side, WithPeer};
 use crate::{CHALLENGES_AT_ONCE, Challenge, Holding, SyncError, Transport};
 
@@ -832,7 +832,7 @@ fn sync_space<T: Transport, S: Side>(
 	mode: Mode,
 ) -> Result<(SpaceSynced, Vec<Hash>, bool), SyncError> {
 	holder.prepare(space)?;
-	let mut reconciling = Reconciling::new(holder.holdings(space)?)?;
+	let mut reconciling = Reconciling::new(holder.listed(space)?)?;
 	SyncMessage::Reconcile(space, reconciling.initiate()?).send(transport)?;
 	let (mut have, mut need) = (Vec::new(), Vec::new());
 	loop {
@@ -1242,9 +1242,9 @@ fn of_space<'c>(
 /// date, and what the space holds put into negentropy's set.
 fn begin_space<S: Side>(holder: &mut S, space: SpaceId) -> Result<Current, SyncError> {
 	holder.prepare(space)?;
-	let holdings = holder.holdings(space)?;
+	let listed = holder.listed(space)?;
 	Ok(Current {
-		reconciling: Reconciling::new(holdings)?,
+		reconciling: Reconciling::new(listed)?,
 		synced: SpaceSynced {
 			space,
 			sent: Counts::default(),
@@ -1268,12 +1268,12 @@ fn send_wanted<T: Transport, S: Side>(
 	let space = now.synced.space;
 	// Sending may take long, and what came before is not to wait meanwhile.
 	holder.pause()?;
-	for holding in now.reconciling.in_order(ids) {
+	for lacked in now.reconciling.in_order(ids) {
 		send_item(
 			transport,
 			holder,
 			(space, false),
-			&holding,
+			lacked,
 			&mut now.synced.sent,
 		)?;
 	}
@@ -1362,20 +1362,20 @@ fn send_lacked<T: Transport, S: Side>(
 	transport: &mut T,
 	holder: &mut S,
 	(space, mailbox): (SpaceId, bool),
-	lacked: Vec<Holding>,
+	lacked: Vec<Lacked>,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
 	if mailbox {
 		let changes: Vec<ChangeId> = (lacked.iter())
-			.filter_map(|holding| match holding {
-				Holding::Change { id, .. } => Some(*id),
+			.filter_map(|lacked| match lacked {
+				Lacked::Whole(Holding::Change { id, .. }) => Some(*id),
 				_ => None,
 			})
 			.collect();
 		holder.sends_changes(space, &changes)?;
 	}
-	for holding in lacked {
-		send_item(transport, holder, (space, mailbox), &holding, sent)?;
+	for lacked in lacked {
+		send_item(transport, holder, (space, mailbox), lacked, sent)?;
 	}
 	Ok(())
 }
@@ -1386,13 +1386,20 @@ fn send_item<T: Transport, S: Side>(
 	transport: &mut T,
 	holder: &mut S,
 	(space, mailbox): (SpaceId, bool),
-	holding: &Holding,
+	lacked: Lacked,
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
-	if !holder.sends(space, holding)? {
+	let holding = match lacked {
+		Lacked::Whole(holding) => holding,
+		Lacked::Key(item) => match holder.key(space, &item)? {
+			Some(holding) => holding,
+			None => return Ok(()),
+		},
+	};
+	if !holder.sends(space, &holding)? {
 		return Ok(());
 	}
-	match holding {
+	match &holding {
 		Holding::Change { id, complete, .. } => {
 			if let Some(parcel) = holder.parcel(space, *id, *complete)? {
 				// One that is complete here without the recipe that its header names, as a pack

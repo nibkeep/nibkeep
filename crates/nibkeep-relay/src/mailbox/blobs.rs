@@ -370,7 +370,7 @@ pub(super) fn takes(
 			return Ok(vec![None; offers.len()]);
 		}
 		let payer = super::store::payer(db, mailbox, caller.key.id())?;
-		let allowed = limit.saturating_sub(super::store::uploaded(db, mailbox, payer, now)?);
+		let allowed = super::store::may_still_upload(db, mailbox, payer, (limit, now))?;
 		// What the offers taken so far count of the sender's limit, and the room they take.
 		let (mut planned, mut room) = (0_u64, 0_u64);
 		let mut taken = Vec::with_capacity(offers.len());
@@ -549,7 +549,7 @@ impl Transfer<'_> {
 			return Ok(Step::Check);
 		}
 		let limit = self.store.settings().upload;
-		let allowed = limit.saturating_sub(super::store::uploaded(db, &mailbox, payer, now)?);
+		let allowed = super::store::may_still_upload(db, &mailbox, payer, (limit, now))?;
 		let next = SLICE.min(self.offer.size - self.at).min(allowed);
 		if next == 0 {
 			return Ok(Step::Stop(false));
