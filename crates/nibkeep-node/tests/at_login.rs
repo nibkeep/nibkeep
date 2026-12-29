@@ -823,6 +823,11 @@ fn the_run_key_starts_the_listed_copy_and_keeps_the_persons_off() {
 		EntryState::Missing,
 		"never made"
 	);
+	// A program that Windows could not start from its value changes nothing, the record neither.
+	let odd = PathBuf::from("C:\\Ada's \"tools\"\\nibsync.exe");
+	assert!(entry.make(&odd).is_err());
+	assert_eq!(entry.state().expect("reads"), EntryState::Missing);
+	assert!(marks.get_raw_value("NibKeep Sync 0123456789abcdef").is_ok());
 	assert_eq!(entry.make(&newer).expect("makes"), EntryState::On(newer));
 	entry.remove().expect("removes");
 }

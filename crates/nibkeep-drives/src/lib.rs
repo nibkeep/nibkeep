@@ -10,7 +10,8 @@
 //! way of the programs that save it ([technical design: live places]), and whether one has it
 //! open for writing; and hearing that something changed in a folder. And a link to a folder that
 //! takes no right that a user lacks. And whether the computer runs on its battery. And files that
-//! take no space until a program opens them ([technical design: files on demand]).
+//! take no space until a program opens them ([technical design: files on demand]). And the folder
+//! that holds Windows' own programs.
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
@@ -29,6 +30,8 @@ mod number;
 mod power;
 #[cfg(windows)]
 mod rename;
+#[cfg(windows)]
+mod system;
 #[cfg(windows)]
 mod watch;
 #[cfg(windows)]
@@ -50,6 +53,8 @@ pub use number::{file_identity, file_number};
 pub use power::on_battery;
 #[cfg(windows)]
 pub use rename::rename_new;
+#[cfg(windows)]
+pub use system::system_folder;
 #[cfg(windows)]
 pub use watch::FolderWatch;
 #[cfg(windows)]

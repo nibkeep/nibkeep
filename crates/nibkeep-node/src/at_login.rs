@@ -1592,6 +1592,8 @@ mod run {
 		program: &Path,
 		anew: bool,
 	) -> Result<(), NodeError> {
+		// Before anything changes.
+		let value = value_of(program).map_err(NodeError::file(program))?;
 		if anew {
 			let removed = RegKey::predef(HKEY_CURRENT_USER)
 				.open_subkey_with_flags(approved, winreg::enums::KEY_SET_VALUE)
@@ -1605,8 +1607,21 @@ mod run {
 		let (run, _) = RegKey::predef(HKEY_CURRENT_USER)
 			.create_subkey(key)
 			.map_err(failed(key))?;
-		run.set_value(name, &format!("\"{}\"", program.display()))
-			.map_err(failed(key))
+		run.set_value(name, &value).map_err(failed(key))
+	}
+
+	/// The value that starts `program`, its path in quotes: only of a path that reads back from
+	/// them as it is, so none with a quote or a control character in it, or that is not Unicode.
+	fn value_of(program: &Path) -> io::Result<String> {
+		match program.to_str() {
+			Some(path) if !path.contains(|c: char| c == '"' || c.is_control()) => {
+				Ok(format!("\"{path}\""))
+			}
+			_ => Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"its path holds a quote, a control character or no Unicode, so Windows cannot start it at login",
+			)),
+		}
 	}
 
 	pub(super) fn remove(key: &str, approved: &str, name: &str) -> Result<(), NodeError> {
@@ -1623,6 +1638,24 @@ mod run {
 			}
 		}
 		Ok(())
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use std::path::Path;
+
+		use super::value_of;
+
+		#[test]
+		fn only_a_path_that_reads_back_from_its_quotes_is_written() {
+			assert_eq!(
+				value_of(Path::new(r"C:\Ada's tools\nibsync.exe")).expect("a path"),
+				r#""C:\Ada's tools\nibsync.exe""#
+			);
+			for path in ["C:\\a\" --service \"b.exe", "C:\\a\nb.exe", "C:\\a\0b.exe"] {
+				assert!(value_of(Path::new(path)).is_err(), "{path:?}");
+			}
+		}
 	}
 }
 
@@ -1645,10 +1678,12 @@ pub enum FirewallBlock {
 /// private networks, by port.
 #[cfg(windows)]
 pub mod firewall {
-	use std::io::Read;
-	use std::path::PathBuf;
+	use std::io::{self, Read};
+	use std::path::{Path, PathBuf};
 	use std::process::{Command, Stdio};
 	use std::time::{Duration, Instant};
+
+	use nibkeep_drives::system_folder;
 
 	use super::FirewallBlock;
 
@@ -1670,11 +1705,34 @@ pub mod firewall {
 	/// find each other, into any program, on private networks.
 	#[must_use]
 	pub fn add_rule() -> bool {
-		let commands = "/c netsh advfirewall firewall delete rule name=NibKeep & netsh advfirewall firewall add rule name=NibKeep dir=in action=allow protocol=UDP localport=53300-53309,5353 profile=private";
-		let _ = powershell(&format!(
-			"Start-Process -FilePath cmd -ArgumentList '{commands}' -Verb RunAs -Wait -WindowStyle Hidden"
-		));
+		if let Ok(system) = system_folder() {
+			let commands = [
+				"advfirewall firewall delete rule name=NibKeep",
+				"advfirewall firewall add rule name=NibKeep dir=in action=allow protocol=UDP localport=53300-53309,5353 profile=private",
+			];
+			let _ = powershell(&format!("{} -Verb RunAs", netsh_script(&system, &commands)));
+		}
 		has_rule()
+	}
+
+	/// The script that runs `commands` of `netsh` one after the other, in one start of `cmd`, for
+	/// which Windows asks once, and waits for them. Both programs are named in full, in Windows'
+	/// folder `system`, where they start too: with the administrator's rights, a program of
+	/// their name in the current folder would run in their place. `/d` has `cmd` run nothing that
+	/// the person's registry names first, and `/s` takes off the outer quotes alone.
+	fn netsh_script(system: &Path, commands: &[&str]) -> String {
+		let netsh = system.join("netsh.exe");
+		let commands = commands
+			.iter()
+			.map(|command| format!("\"{}\" {command}", netsh.display()))
+			.collect::<Vec<_>>()
+			.join(" & ");
+		format!(
+			"Start-Process -FilePath {} -ArgumentList {} -WorkingDirectory {} -Wait -WindowStyle Hidden",
+			quoted(&system.join("cmd.exe").display().to_string()),
+			quoted(&format!("/d /s /c \"{commands}\"")),
+			quoted(&system.display().to_string()),
+		)
 	}
 
 	/// What of Windows' firewall may keep the person's other devices from reaching this
@@ -1800,24 +1858,26 @@ foreach ($program in $programs) {{
 		None
 	}
 
-	/// PowerShell, to run a script with no console window, as from an app.
-	fn powershell_command(script: &str) -> Command {
+	/// Windows' own PowerShell, to run a script with no console window, as from an app, in
+	/// Windows' folder of programs, whatever the current one holds.
+	fn powershell_command(script: &str) -> io::Result<Command> {
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-		let mut command = Command::new("powershell");
+		let system = system_folder()?;
+		let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
 		command
+			.current_dir(&system)
 			.creation_flags(CREATE_NO_WINDOW)
 			.args(["-NoProfile", "-NonInteractive", "-Command", script])
 			.stdin(Stdio::null())
 			.stderr(Stdio::null());
-		command
+		Ok(command)
 	}
 
 	/// Runs a script of PowerShell: whether it succeeded.
 	fn powershell(script: &str) -> bool {
 		powershell_command(script)
-			.stdout(Stdio::null())
-			.status()
+			.and_then(|mut command| command.stdout(Stdio::null()).status())
 			.is_ok_and(|status| status.success())
 	}
 
@@ -1826,8 +1886,7 @@ foreach ($program in $programs) {{
 	/// is ended.
 	fn powershell_output(script: &str, patience: Duration) -> Option<String> {
 		let mut child = powershell_command(script)
-			.stdout(Stdio::piped())
-			.spawn()
+			.and_then(|mut command| command.stdout(Stdio::piped()).spawn())
 			.ok()?;
 		let mut stdout = child.stdout.take()?;
 		let reader = std::thread::spawn(move || {
@@ -1859,9 +1918,58 @@ foreach ($program in $programs) {{
 		use std::time::{Duration, Instant};
 
 		use super::{
-			FirewallBlock, PATIENCE, blocks_script, parse_blocks, powershell_output,
-			without_verbatim,
+			FirewallBlock, PATIENCE, blocks_script, netsh_script, parse_blocks, powershell_command,
+			powershell_output, system_folder, without_verbatim,
 		};
+
+		/// `netsh help`, twice, run as the rule's commands are, but without the administrator's
+		/// rights, from a folder that holds programs of the same names: Windows' own run, which
+		/// write to `out.txt` there, and none of the folder's.
+		#[test]
+		fn windows_own_programs_run_and_none_of_the_current_folder() {
+			let name = format!("nibkeep-node-firewall decoys-{}", std::process::id());
+			let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+			for program in ["netsh", "cmd", "powershell"] {
+				let decoy = format!("@echo it ran>\"%~dp0{program}.ran\"\r\n");
+				std::fs::write(folder.join(format!("{program}.bat")), decoy).expect("writes");
+			}
+			let system = system_folder().expect("Windows says it");
+			let help = format!("help >> \"{}\"", folder.join("out.txt").display());
+			// The current folder is the decoys', which `cmd` looks in first where nothing in the
+			// environment forbids it.
+			let script = netsh_script(&system, &[&help, &help]);
+			let here = format!("-WorkingDirectory '{}'", folder.display());
+			let there = format!("-WorkingDirectory '{}'", system.display());
+			assert!(script.contains(&there), "{script}");
+			for script in [script.replace(&there, &here), script] {
+				let ran = powershell_command(&script)
+					.expect("PowerShell is found")
+					.env_remove("NoDefaultCurrentDirectoryInExePath")
+					.current_dir(&folder)
+					.status()
+					.expect("PowerShell starts");
+				assert!(ran.success(), "{script}");
+				let printed = std::fs::read(folder.join("out.txt")).expect("netsh wrote");
+				let printed = String::from_utf8_lossy(&printed).into_owned();
+				assert_eq!(printed.matches("advfirewall").count() % 2, 0, "{printed}");
+				assert!(printed.contains("advfirewall"), "{printed}");
+				std::fs::remove_file(folder.join("out.txt")).expect("removes");
+				for program in ["netsh", "cmd", "powershell"] {
+					let ran = folder.join(format!("{program}.ran"));
+					assert!(!ran.exists(), "the folder's {program} ran");
+				}
+			}
+		}
+
+		#[test]
+		fn powershell_is_windows_own_and_starts_in_its_folder() {
+			let system = system_folder().expect("Windows says it");
+			let command = powershell_command("exit 0").expect("PowerShell is found");
+			let program = PathBuf::from(command.get_program());
+			assert!(program.starts_with(&system), "{}", program.display());
+			assert!(program.is_file(), "{}", program.display());
+			assert_eq!(command.get_current_dir(), Some(system.as_path()));
+		}
 
 		#[test]
 		fn what_the_script_prints_is_read_once_each() {
