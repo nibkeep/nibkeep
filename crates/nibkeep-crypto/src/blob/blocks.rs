@@ -35,6 +35,10 @@ const ENTRY: usize = 3;
 /// The length of the encrypted table's length, which ends the sealed blob.
 const TABLE_LEN: u64 = 4;
 
+/// The most bytes that an encrypted table takes, as a reader makes room for it before it can
+/// check it: that of a content of 5.8 TB in blocks of 64 KiB.
+const MOST_TABLE: u64 = 256 << 20;
+
 /// How many blocks go from one position that a reader keeps to the next. It finds the blocks
 /// between them from the table.
 const MARKED: usize = 256;
@@ -225,6 +229,9 @@ impl<W: Write> Writer<W> {
 		stored.clear();
 		stored.extend_from_slice(frame.unwrap_or(block));
 		let len = u32::try_from(stored.len()).map_err(|_| too_long())?;
+		if (self.table.len() + ENTRY) as u64 + TAG_LEN > MOST_TABLE {
+			return Err(too_long());
+		}
 		self.table
 			.extend_from_slice(&len.to_be_bytes()[4 - ENTRY..]);
 		let tag = encrypt(&self.cipher, &chunk_nonce(self.blocks, false), &mut stored)?;
@@ -281,6 +288,9 @@ impl Blocks {
 		let mut table_len = [0; 4];
 		read_exact(sealed, &mut table_len)?;
 		let table_len = u64::from(u32::from_be_bytes(table_len));
+		if table_len > MOST_TABLE {
+			return Err(damaged());
+		}
 		let entries = table_len
 			.checked_sub(TABLE_START as u64 + TAG_LEN)
 			.filter(|entries| entries.is_multiple_of(ENTRY as u64))

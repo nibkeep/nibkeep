@@ -210,6 +210,64 @@ fn compressed_blobs_follow_the_specification() {
 	);
 }
 
+/// A sealed blob of zeros, but for its suite and how long it says that its table is, which
+/// notes the longest read of it.
+struct Claiming {
+	length: u64,
+	table: u32,
+	at: u64,
+	longest: usize,
+}
+
+impl Read for Claiming {
+	fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+		self.longest = self.longest.max(buffer.len());
+		let end = self.length - 4;
+		let mut read = 0;
+		for byte in buffer {
+			*byte = match self.at {
+				0 => 2,
+				at if at >= self.length => break,
+				at if at >= end => {
+					self.table.to_be_bytes()[usize::try_from(at - end).expect("fits")]
+				}
+				_ => 0,
+			};
+			self.at += 1;
+			read += 1;
+		}
+		Ok(read)
+	}
+}
+
+impl Seek for Claiming {
+	fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+		self.at = match to {
+			SeekFrom::Start(at) => at,
+			SeekFrom::End(by) => self.length.checked_add_signed(by).expect("fits"),
+			SeekFrom::Current(by) => self.at.checked_add_signed(by).expect("fits"),
+		};
+		Ok(self.at)
+	}
+}
+
+#[test]
+fn a_table_longer_than_any_is_not_read() {
+	for table in [(256 << 20) + 1, u32::MAX] {
+		// One that has room for as many blocks, and one that differs by where entries end.
+		for table in table..=table.saturating_add(2) {
+			let mut sealed = Claiming {
+				length: 1 << 40,
+				table,
+				at: 0,
+				longest: 0,
+			};
+			assert!(BlobReader::new(&key(), Hash::of(b""), &mut sealed).is_err());
+			assert!(sealed.longest <= HEADER_LEN, "{} bytes", sealed.longest);
+		}
+	}
+}
+
 #[test]
 fn a_content_that_does_not_get_shorter_is_sealed_as_it_is() {
 	for size in [0, 1, 1000, BLOCK, 3 * BLOCK + 5, 16 * BLOCK] {
