@@ -511,7 +511,7 @@ A replica that drops a space deletes the records of it that it keeps.
 
 ## 13. What always holds
 
-The rules above decide one case at a time. The ten safety rules here say what they are for. They hold whatever a device that turned against its user writes, and in whatever order changes arrive. They add nothing to which changes count: where one of them does not hold, the rules above or an engine are at fault. Tests check them, and name them by their numbers.
+The rules above decide one case at a time. The ten safety rules here say what they are for. They are to hold whatever a device that turned against its user writes, and in whatever order changes arrive. They add nothing to which changes count: where one of them does not hold, the rules above or an engine are at fault. Tests check them, and name them by their numbers.
 
 1. **Everyone decides alike.** Replicas that hold the same changes, and have read the same ones, agree on which changes count, who has which role, and what is purged.
 2. **What could never count changes nothing.** A change that its author never had the right to make sets no other change aside, keeps none waiting, and makes nobody come first. It can only show two things: that its author saw a claim (section 10), and that a record is taken, so that an invitation that builds on it makes no new member of that record (section 8).
