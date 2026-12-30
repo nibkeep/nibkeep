@@ -8,6 +8,8 @@ mod bucket;
 mod certificate;
 mod conformance;
 mod forward;
+mod life;
+mod limits;
 mod mailbox;
 mod store;
 mod transfer;
