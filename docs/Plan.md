@@ -188,16 +188,56 @@ Quick tests run on every push. The end-to-end tests run by hand when a change to
 
 The scenario tests double as a progress report: the scenarios that pass show what NibKeep can do.
 
-**Guarantees that tests keep,** beyond the scenarios, written first in each phase:
+**Guarantees that tests keep,** beyond the scenarios, written first in each phase. Beside each are tests that fail if it breaks, by crate, module and name; `scripts/tests/test_guarantees.py` checks that they are there. A guarantee without a test beside it is a wish, so a new one comes with its test.
 
-- Replicas converge whatever the order of changes, payloads and keys. Concurrent writes keep both values. Concurrent moves in an ordered list neither lose nor duplicate items. A change with a bad signature is rejected.
-- After a restart or a crash, exactly what was committed is there. A damaged blob is detected. The state file always equals the state rebuilt from the log.
-- A purged value never comes back when its payload or key is sent again. A purge never changes which value is current. After a purge, neither file holds what was purged.
-- Secret fields never enter the search index or the state file unsealed. A sentinel password never shows up in logs, panic messages or crash reports. Copying marks the clipboard as sensitive and clears it.
-- A pairing or invitation code allows three tries and expires, and a wrong one shows on both sides. A new device tries each device that announces its code's first two digits. Changes from a revoked device that the revoker had not received are set aside.
-- An AI agent's replica gets no secrets key, no tool result holds anything secret, and every replica refuses the agent's purges and its changes that govern a space.
-- A path that leaves its place, names `.nib` or a `.git`, or goes through a link is never written or cloned into. An edited copy never loses its edits. `.nibignore` leaves out what `git check-ignore` would for the same rules. No credential in a remote's address is recorded.
-- Nobody acts on a role they did not know they had. Only admins accept set-aside changes, and accepting never lifts a role's limits. No change leaves a space without a direct admin.
+Of what converges:
+
+- Replicas converge whatever the order of changes, payloads and keys: `nibkeep-log log::changes_payloads_and_keys_in_any_order_give_one_state`, `nibkeep-log governance::every_order_of_arrival_ends_the_same`. Honest ones do whatever an infected one sends: `nibkeep-node infected_simulation::honest_devices_keep_their_guarantees_whatever_an_infected_one_sends`.
+- Concurrent writes keep both values: `nibkeep-log log::concurrent_writes_keep_both_values`.
+- Concurrent moves in an ordered list neither lose nor duplicate items: `nibkeep-log list::concurrent_moves_neither_lose_nor_duplicate_items`.
+- A change with a bad signature is rejected: `nibkeep-log log::a_change_with_a_bad_signature_is_rejected`, `nibkeep-node verify::a_forged_signature_with_the_devices_own_tag_is_reported`.
+
+Of what is kept:
+
+- After a restart or a crash, exactly what was committed is there: `nibkeep-store crash::a_crash_while_writing_leaves_the_last_committed_state`, `nibkeep-store crash::a_crash_while_saving_batches_keeps_whole_batches`. After a power cut too, which only the long tests try ([power cuts](Development.md#power-cuts)).
+- A damaged blob is detected: `nibkeep-store blobs::a_damaged_blob_is_detected`.
+- The state file always equals the state rebuilt from the log: `nibkeep-store state::the_state_file_answers_as_the_log_whatever_happens_to_it`.
+
+Of what is purged:
+
+- A purged value never comes back when its payload or key is sent again, and a purge never changes which value is current: `nibkeep-log purge::a_purged_value_never_comes_back`, `nibkeep-log purge::changes_payloads_keys_and_purges_in_any_order_give_one_state`.
+- After a purge, neither file holds what was purged: `nibkeep-store state::after_a_purge_neither_file_holds_what_was_purged`, `nibkeep-store crash::a_crash_while_purging_leaves_nothing_purged_in_either_file`.
+
+Of secrets:
+
+- What is written to a secret field never enters the search index or the state file unsealed: `nibkeep-store state::the_state_file_answers_as_the_log_whatever_happens_to_it`, `nibkeep-node secrets::a_secret_value_that_an_infected_device_writes_without_sealing_it_does_not_count`. A value that was there before its field became secret stays unsealed until it is written again or purged.
+- What a release prints of a value for whoever looks for a fault, as a panic may, does not tell what the value holds: `nibkeep-model value::a_release_never_prints_what_a_value_holds`.
+- Copying a secret marks the clipboard as sensitive and clears it: `nibkeep-passwords clipboard::a_secret_is_copied_marked_as_sensitive_and_cleared`, `nibkeep-cli passwords::a_copied_secret_is_marked_sensitive_and_cleared_after_a_while`.
+
+Of new devices and members:
+
+- A pairing or invitation code allows three tries and expires: `nibkeep-node sync::a_code_takes_three_tries_and_the_last_that_fails_spends_it`, `nibkeep-node sync::a_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node invitations::an_invitation_takes_three_tries_and_expires`. A wrong one shows on both sides: `nibkeep-node sync::a_mistyped_code_is_typed_again_while_it_has_tries_left`.
+- A new device tries the devices that announce its code's first two digits, three at most: `nibkeep-node sync::a_new_replica_tries_each_device_that_announces_the_digits_of_its_code`.
+- Changes from a revoked device that the revoker had not received are set aside: `nibkeep-log governance::a_revoked_replicas_changes_that_the_revoker_lacked_are_set_aside`.
+
+Of AI agents:
+
+- An AI agent's replica gets no secrets key, and an AI client that works on the person's own library neither has its secrets nor reads the saves: `nibkeep-node secrets::an_ai_agent_is_never_given_the_secrets`, `nibkeep-node place_saves_secret::an_ai_client_never_has_the_secrets_of_the_library_that_it_works_on`, `nibkeep-node place_saves::an_ai_client_gets_no_save`.
+- No tool result holds anything secret: `nibkeep-cli mcp::nothing_secret_reaches_an_ai_agent`.
+- Every replica refuses an AI agent's purges and its changes that govern a space: `nibkeep-log governance::an_ai_agents_purge_is_set_aside_and_never_accepted`, `nibkeep-node ai_agents::what_an_ai_agent_may_not_write_counts_nowhere_it_arrives`, `nibkeep-node ai_agent_keys::what_an_ai_clients_key_may_not_write_counts_nowhere`.
+
+Of places:
+
+- A path that leaves its place, names `.nib` or a `.git`, or goes through a link is never written or cloned into: `nibkeep-node place_history::what_a_change_says_is_never_written_outside_the_place_or_into_git_or_the_library`, `nibkeep-node place_devices::an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile`, `nibkeep-node place_git::a_clone_is_never_made_through_a_link_nor_into_git_s_folders`.
+- An edited copy never loses its edits: `nibkeep-node place_devices::an_edited_copy_never_loses_its_edits_whatever_its_size_and_time`, `nibkeep-node place_in_step::devices_that_save_at_random_end_alike_and_lose_no_text`.
+- `.nibignore` leaves out what `git check-ignore` would for the same rules: `nibkeep-node places::nibignore_leaves_out_what_git_would_and_nothing_else`.
+- No credential in a remote's address is recorded: `nibkeep-node place_git::a_commit_records_each_repository_by_its_remotes_with_no_credential`, `nibkeep-node git::no_credential_in_an_address_is_recorded`.
+
+Of roles:
+
+- Nobody acts on a role they did not know they had: `nibkeep-log roles::nobody_acts_on_a_role_they_did_not_know_they_had`.
+- Only admins accept set-aside changes, and accepting never lifts a role's limits: `nibkeep-log roles::what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it`, `nibkeep-log governance::a_replica_cannot_accept_what_it_keeps_back`, `nibkeep-node leaving::acceptance_never_lifts_what_a_role_did_not_allow`.
+- No change leaves a space without a direct admin: `nibkeep-log roles::no_change_leaves_the_space_without_a_direct_admin`.
 
 ### Benchmarks
 
