@@ -20,6 +20,7 @@
 //! [what always holds]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#13-what-always-holds
 
 mod blob_keys;
+mod plain_values;
 mod purges;
 mod secrets;
 
