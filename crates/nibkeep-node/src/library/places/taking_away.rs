@@ -125,12 +125,17 @@ impl Library {
 }
 
 /// Deletes a copy if it holds what `entry` says it did when it was last recorded or written.
+/// It is read for that, as some programs give a file that they changed its old time back, and
+/// nothing keeps the edit once it is deleted; but not a file on demand whose content is not
+/// here, which holds no edit.
 fn remove_copy(on_disk: &Path, entry: &Entry) -> bool {
 	let Ok(found) = look(on_disk) else {
 		return false;
 	};
-	let holds =
-		|| copy_version(&found).is_some_and(|holds| same_version(&found, &holds, &entry.version));
-	let unchanged = entry.untouched(found.size, found.modified) || holds();
+	let unchanged = if found.away {
+		entry.untouched(found.size, found.modified)
+	} else {
+		copy_version(&found).is_some_and(|holds| same_version(&found, &holds, &entry.version))
+	};
 	unchanged && still_the_copy(&found) && fs::remove_file(on_disk).is_ok()
 }

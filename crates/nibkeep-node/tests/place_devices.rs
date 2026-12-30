@@ -10,6 +10,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
+use crate::common::copies::edit_unseen;
 use crate::common::{library, now, sync_in_memory};
 use nibkeep_base::EntityId;
 use nibkeep_node::{
@@ -685,6 +686,179 @@ fn an_edited_copy_never_loses_its_edits_whatever_its_size_and_time() {
 		.update_place(personal, two.folder)
 		.expect("updates");
 	assert_eq!(read(&two.on_desk, "notes.md"), "AAAA\nkeep\nBBBB\n");
+}
+
+/// Two devices, with an edit of `notes.md` on the laptop that only the hash of its copy tells,
+/// and none of `plan.md` and `rest.md`.
+fn edited_unseen(name: &str) -> Two {
+	let two = Two::new(
+		name,
+		&[
+			("notes.md", b"aaaa\n"),
+			("plan.md", b"plan\n"),
+			("rest.md", b"rest\n"),
+		],
+	);
+	edit_unseen(&two.on_laptop.join("notes.md"), b"AAAA\n");
+	let personal = two.laptop.personal_space();
+	let status = two.laptop.place_status(personal, two.folder);
+	// Its size and time tell nothing, as a status that reads no copy shows.
+	nibkeep_testkit::assert_empty!(status.expect("status").changes);
+	two
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_stays_when_the_folder_is_taken_away() {
+	let mut two = edited_unseen("place taken away, edited unseen");
+	let at = two.tick();
+	let personal = two.laptop.personal_space();
+	let taken = (two.laptop).take_away_place(personal, two.folder, at, &mut two.rng);
+	let left = fs::read(two.on_laptop.join("notes.md")).ok();
+	assert_eq!(left.as_deref(), Some(&b"AAAA\n"[..]), "the edit: {taken:?}");
+	match taken {
+		Ok(taken) => {
+			assert_eq!(taken.left, ["notes.md"]);
+			assert!(!two.on_laptop.join("plan.md").exists());
+		}
+		Err(NodeError::PlaceNotRecorded(paths)) => assert_eq!(paths, ["notes.md"]),
+		Err(error) => panic!("{error}"),
+	}
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_outlives_a_purge_of_the_version_under_it() {
+	let mut two = edited_unseen("place purged elsewhere, edited unseen");
+	let personal = two.desk.personal_space();
+	let entries = two.desk.folder_entries(personal, two.folder);
+	for entry in entries.expect("lists") {
+		if entry.path == "rest.md" {
+			continue;
+		}
+		let content = fs::read(two.on_desk.join(&entry.path)).expect("reads");
+		let content = nibkeep_model::Value::content(nibkeep_base::Hash::of(&content));
+		let at = two.tick();
+		(two.desk)
+			.purge(
+				personal,
+				entry.entity,
+				&nibkeep_std::CONTENT,
+				Some(&content),
+				at,
+				&mut two.rng,
+			)
+			.expect("purges");
+	}
+	two.sync();
+	assert!(!two.on_laptop.join("plan.md").exists());
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\n");
+	(two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\n");
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_outlives_a_deletion_on_another_device() {
+	let mut two = edited_unseen("place deleted elsewhere, edited unseen");
+	for path in ["notes.md", "plan.md"] {
+		fs::remove_file(two.on_desk.join(path)).expect("deletes");
+	}
+	two.commit_on_desk("Desk deletes");
+	two.sync();
+	let personal = two.laptop.personal_space();
+	let updated = (two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	assert_eq!(updated.deleted, ["plan.md"]);
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_edit_that_only_its_hash_tells_outlives_a_link_that_another_device_puts_there() {
+	let mut two = edited_unseen("place linked elsewhere, edited unseen");
+	for path in ["notes.md", "plan.md"] {
+		let on_desk = two.on_desk.join(path);
+		fs::remove_file(&on_desk).expect("deletes");
+		std::os::unix::fs::symlink("elsewhere.md", &on_desk).expect("links");
+	}
+	two.commit_on_desk("Desk links");
+	two.sync();
+	let personal = two.laptop.personal_space();
+	(two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	let link = fs::read_link(two.on_laptop.join("plan.md"));
+	assert_eq!(link.expect("a link"), Path::new("elsewhere.md"));
+	assert!(kept_somewhere(&two, "AAAA\n"));
+}
+
+/// Whether the laptop has `text` in a file of its copy, or in a save.
+fn kept_somewhere(two: &Two, text: &str) -> bool {
+	let copies = fs::read_dir(&two.on_laptop).expect("lists");
+	let saves = crate::place_saves::texts(&two.laptop, two.folder);
+	(copies.filter_map(|entry| fs::read_to_string(entry.ok()?.path()).ok()))
+		.chain(saves.into_iter().map(|(_, saved, _)| saved))
+		.any(|held| held == text)
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_is_kept_as_a_save_when_a_command_writes_over_it() {
+	let two = edited_unseen("place restored, edited unseen");
+	let personal = two.laptop.personal_space();
+	let refused =
+		(two.laptop).remove_in_folder(personal, two.folder, &["notes.md".to_owned()], false);
+	assert!(
+		matches!(refused, Err(NodeError::EditedCopy(_))),
+		"{refused:?}"
+	);
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\n");
+	(two.laptop)
+		.restore_in_folder(personal, two.folder, "notes.md", FolderPoint::Now)
+		.expect("restores");
+	assert_eq!(read(&two.on_laptop, "notes.md"), "aaaa\n");
+	assert!(kept_somewhere(&two, "AAAA\n"));
+	edit_unseen(&two.on_laptop.join("plan.md"), b"PLAN\n");
+	(two.laptop)
+		.remove_in_folder(personal, two.folder, &["plan.md".to_owned()], true)
+		.expect("deletes");
+	assert!(!two.on_laptop.join("plan.md").exists());
+	assert!(kept_somewhere(&two, "PLAN\n"));
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_from_a_save_is_not_taken_for_that_save() {
+	let mut two = Two::new(
+		"place edited over a save, unseen",
+		&[("notes.md", b"aaaa\nkeep\nbbbb\n")],
+	);
+	let personal = two.laptop.personal_space();
+	let on_laptop = two.on_laptop.join("notes.md");
+	fs::write(&on_laptop, b"aaaa\nkeep\nBBBB, one\n").expect("edits");
+	age(&on_laptop, 1_800);
+	(two.laptop)
+		.keep_saves(personal, two.folder, nibkeep_node::Keeping::new())
+		.expect("keeps a save");
+	assert!(kept_somewhere(&two, "aaaa\nkeep\nBBBB, one\n"));
+	edit_unseen(&on_laptop, b"aaaa\nkeep\nBBBB, two\n");
+	// Merged with what comes, and kept before a command writes over it.
+	write(&two.on_desk, "notes.md", b"AAAA\nkeep\nbbbb\n");
+	two.commit_on_desk("Desk");
+	two.sync();
+	(two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\nkeep\nBBBB, two\n");
+	age(&on_laptop, 900);
+	(two.laptop)
+		.keep_saves(personal, two.folder, nibkeep_node::Keeping::new())
+		.expect("keeps a save");
+	edit_unseen(&on_laptop, b"AAAA\nkeep\nBBBB, six\n");
+	(two.laptop)
+		.restore_in_folder(personal, two.folder, "notes.md", FolderPoint::Now)
+		.expect("restores");
+	assert_eq!(read(&two.on_laptop, "notes.md"), "AAAA\nkeep\nbbbb\n");
+	assert!(kept_somewhere(&two, "AAAA\nkeep\nBBBB, six\n"));
 }
 
 #[test]
