@@ -60,7 +60,7 @@ pub struct Written {
 	/// `NAME.orig`, or the first free of `NAME.orig-2` and on.
 	pub aside: Vec<(String, String)>,
 	/// The copies with edits not committed that a restore wrote over, each path with the save
-	/// that holds its edits ([`KeptSaves::in_folder`]).
+	/// that holds its edits ([`KeptSaves::in_folder`](crate::KeptSaves::in_folder)).
 	pub kept: Vec<(String, SaveId)>,
 	/// The folders that the person moved or renamed here and a restore moved back, each with
 	/// where it was and where it is now, with a `/` after each.
@@ -96,7 +96,7 @@ pub struct CopiesRemoved {
 	/// reached, that was never written here, or a new file that no save could be kept of.
 	pub skipped: Vec<(String, String)>,
 	/// The saves that the edits and the new files it deleted are kept as, by path
-	/// ([`KeptSaves::restore`] brings one back).
+	/// ([`KeptSaves::restore`](crate::KeptSaves::restore) brings one back).
 	pub kept: Vec<(String, SaveId)>,
 }
 
