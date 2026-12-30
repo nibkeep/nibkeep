@@ -375,6 +375,13 @@ fn a_move_neither_brings_back_what_another_device_deletes_nor_loses_what_it_inse
 		again.retain(|item| *item != first);
 		again.insert(0, first);
 		assert_eq!(agreed(&devices, list), again);
+		let member = membership(&devices[0], list, first);
+		let positions = (devices[0].log.state()).current(member, &list::POSITION);
+		assert_eq!(
+			positions.infallible().len(),
+			1,
+			"its places before are replaced"
+		);
 	}
 }
 
