@@ -4,6 +4,8 @@
 //! says, unless it is one that nothing trusts. And a relay's mailboxes, kept in memory, at a
 //! mailbox endpoint of their own ([`TestMailbox`]).
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;

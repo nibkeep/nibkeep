@@ -1,6 +1,8 @@
 //! The crate's integration tests, one binary of them: each file is a module. Their plugins
 //! are components written in WebAssembly's text format, each run compiled and interpreted.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod cache;
 mod calls;
 mod imports;

@@ -5,6 +5,8 @@
 //!
 //! The format is specified in `docs/spec/storage.md`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 mod blob_keys;
 mod blobs;
 mod changes;
@@ -19,6 +21,7 @@ mod index;
 mod lines;
 mod lock;
 mod lock_file;
+mod marks;
 mod parts;
 mod rows;
 mod salvage;

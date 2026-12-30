@@ -3,6 +3,8 @@
 //! `nibsync` named in it; and the service, which holds each listed library's sync role,
 //! follows the list, waits for a locked keyring, and says what it cannot serve.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod common;
 
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};

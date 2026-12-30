@@ -2,6 +2,8 @@
 //! and a mode, it serves one run; started otherwise, it runs the tests. Its `main` is its
 //! own, as the harness would take the helper's standard streams.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::env;
 use std::io::Write;
 use std::process::{self, Command, Stdio};

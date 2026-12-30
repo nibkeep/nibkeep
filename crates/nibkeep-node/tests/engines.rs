@@ -3,6 +3,8 @@
 //! that finds them of a later version opens nothing, writes nothing, and asks for an update
 //! (technical design: separate apps on one library).
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod common;
 
 use std::fs;

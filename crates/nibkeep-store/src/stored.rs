@@ -2,7 +2,7 @@
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -28,6 +28,7 @@ use crate::file::{KeptRow, LogFile, PlaceCheck, StoredPage, StoredPageId, Writes
 use crate::gone::{self, LogChanges};
 use crate::index::{self, Fields, Postings};
 use crate::lock::SpaceLock;
+use crate::marks;
 use crate::salvage::Salvage;
 use crate::small::SmallBlob;
 use crate::state_file::{Savepoint, SpecialFields};
@@ -3984,7 +3985,7 @@ impl StoredLog {
 		if self.lock.alone() {
 			return true;
 		}
-		let _ = File::create(&self.remake);
+		let _ = marks::put(&self.remake);
 		let waited = Instant::now();
 		while waited.elapsed() < PURGE_WAIT {
 			std::thread::sleep(PURGE_LOOK);

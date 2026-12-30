@@ -77,7 +77,7 @@ impl InUse {
 				if mark.exists() {
 					return Err(NodeError::UncleanRemoval);
 				}
-				File::create(&mark)
+				File::create_new(&mark)
 					.and_then(|made| made.sync_all())
 					.map_err(NodeError::file(&mark))?;
 				sync_folder(folder);

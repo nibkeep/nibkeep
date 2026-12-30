@@ -16,6 +16,8 @@
 //!
 //! [technical design: end-to-end tests]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#18-end-to-end-tests
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod process;
 
 use std::cell::{Cell, RefCell};

@@ -1,5 +1,7 @@
 //! The program's tests, one binary of them: each file is a module.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod mailboxes;
 mod moves;
 // Its tests end the program with signals, which Windows lacks.

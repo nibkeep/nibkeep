@@ -1,6 +1,8 @@
 //! Helpers shared by the tests of NibKeep: randomness that repeats from run to run, the
 //! identifiers and keys made from it, and wall clock times on given dates.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;

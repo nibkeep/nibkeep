@@ -9,9 +9,8 @@ pub(crate) fn on_battery() -> bool {
 /// Whether this computer runs on its battery now: not if it has none, or if that cannot be told.
 #[cfg(target_os = "macos")]
 pub(crate) fn on_battery() -> bool {
-	let told = std::process::Command::new("/usr/bin/pmset")
-		.args(["-g", "batt"])
-		.output();
+	let told = crate::programs::command(std::path::Path::new("/usr/bin/pmset"))
+		.and_then(|mut command| command.args(["-g", "batt"]).output());
 	told.is_ok_and(|told| draws_from_battery(&String::from_utf8_lossy(&told.stdout)))
 }
 

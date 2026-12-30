@@ -4,6 +4,8 @@
 //! other file there, nor a folder's `main.rs`, so a file without its `mod` line would
 //! silently never run.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::fs;
 use std::path::Path;
 

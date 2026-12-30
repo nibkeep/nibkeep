@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -24,7 +24,7 @@ pub mod app;
 
 use crate::info::write_file;
 use crate::locks::take_alone;
-use crate::{Background, BackgroundOptions, Closed, Library, NodeError};
+use crate::{Background, BackgroundOptions, Closed, Library, NodeError, programs};
 
 /// The list of libraries that the service syncs from login, and the copy that serves them.
 const LIST: &str = "sync-at-login";
@@ -393,7 +393,8 @@ pub fn service_running(settings: &Path) -> Result<bool, NodeError> {
 /// within a few seconds, as one that is gone.
 #[must_use]
 pub fn service_version(program: &Path) -> Option<String> {
-	let mut child = Command::new(program)
+	let mut child = programs::command(program)
+		.ok()?
 		.arg("--version")
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -486,7 +487,7 @@ fn name_in(list: &mut AtLogin, own: &Path, version_of: &VersionOf<'_>) -> (bool,
 ///
 /// Returns an error if it cannot be started.
 pub fn start_service(program: &Path) -> Result<(), NodeError> {
-	let mut command = Command::new(program);
+	let mut command = programs::command(program).map_err(NodeError::file(program))?;
 	command
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
@@ -1864,7 +1865,8 @@ foreach ($program in $programs) {{
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let system = system_folder()?;
-		let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+		let program = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+		let mut command = crate::programs::command(&program)?;
 		command
 			.current_dir(&system)
 			.creation_flags(CREATE_NO_WINDOW)

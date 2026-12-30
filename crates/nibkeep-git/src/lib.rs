@@ -11,7 +11,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_node::{GitReader, GitRepository, Library, ToClone};
+use nibkeep_node::{GitReader, GitRepository, Library, ToClone, programs};
 
 /// Clears from a command of Git the variables that would make it work on another repository
 /// than the folder it is given, as a hook or an alias of Git that runs `nib` sets them.
@@ -51,11 +51,11 @@ pub struct Git {
 }
 
 impl Git {
-	/// The `git` that the system finds, with none of the variables that would point it
+	/// The `git` that is installed here ([`programs::installed`]), with none of the variables that would point it
 	/// elsewhere.
 	#[must_use]
 	pub fn person() -> Self {
-		let mut git = Command::new("git");
+		let mut git = programs::installed("git");
 		clear_variables(&mut git);
 		Self::from_template(&git)
 	}
@@ -74,6 +74,10 @@ impl Git {
 	}
 
 	/// A command of it, to give arguments to.
+	#[expect(
+		clippy::disallowed_methods,
+		reason = "the program that is installed here, by its full path, or a test's own"
+	)]
 	fn command(&self) -> Command {
 		let mut command = Command::new(&self.program);
 		for (key, value) in &self.variables {

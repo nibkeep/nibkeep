@@ -25,7 +25,7 @@ use nibkeep_store::{
 use nibkeep_time::Timestamp;
 
 use crate::engines;
-use crate::info::Info;
+use crate::info::{Info, write_file};
 use crate::library::entities::{referred, user_name};
 use crate::place::{self, PLACE, PlaceFile, Verdict};
 use crate::{MemberRole, NodeError};
@@ -533,8 +533,7 @@ impl Library {
 	pub fn allow_fat(directory: &Path) -> Result<(), NodeError> {
 		check_local(directory)?;
 		fs::create_dir_all(directory).map_err(NodeError::file(directory))?;
-		let path = directory.join(FAT_ALLOWED);
-		fs::write(&path, b"").map_err(NodeError::file(&path))
+		write_file(&directory.join(FAT_ALLOWED), b"")
 	}
 
 	/// Says that the drive of the library in `directory` was checked, as by `fsck` or

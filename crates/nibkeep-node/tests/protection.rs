@@ -3,6 +3,8 @@
 //! secrets' key; and a closed library that keeps its secrets unlocked, for an app that opens
 //! the library for each operation.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod common;
 
 use std::any::Any;

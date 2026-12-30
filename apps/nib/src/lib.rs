@@ -3276,6 +3276,13 @@ pub fn printable(line: &str) -> std::borrow::Cow<'_, str> {
 		.into()
 }
 
+/// Writes a line to standard error, as [`printable`] shows it: whatever `nib` says beside a
+/// command's output, such as an error, is written here.
+#[expect(clippy::disallowed_macros, reason = "the line is printable")]
+pub fn say(line: &str) {
+	eprintln!("{}", printable(line));
+}
+
 /// A writer that writes until nothing reads what it writes, as when `head` has read
 /// enough, and then takes what is written without writing it: a command finishes its work
 /// whether or not its output is read, and says nothing of output that nobody reads.
@@ -10647,6 +10654,10 @@ fn write_key_file(mut file: std::fs::File, path: &Path, text: &str) -> Result<()
 
 /// Synchronizes the folder that holds `path`, so that a new file in it stays after a power
 /// cut: on Unix; elsewhere, synchronizing the file is enough.
+#[cfg_attr(
+	not(unix),
+	expect(clippy::unnecessary_wraps, reason = "it can fail only on Unix")
+)]
 fn synchronize_folder(path: &Path) -> io::Result<()> {
 	#[cfg(unix)]
 	{

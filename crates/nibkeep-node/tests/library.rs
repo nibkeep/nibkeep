@@ -1,5 +1,7 @@
 //! A replica's library: started, opened again, and described.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Once};
