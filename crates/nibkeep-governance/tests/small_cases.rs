@@ -375,6 +375,26 @@ fn three_admins() -> Cases {
 	}
 }
 
+/// Two admins who remove each other, and a word for the later one that could never count: by a
+/// device of the founder's, which does not know that it is listed.
+fn admins_in_turn() -> Cases {
+	Cases {
+		step: SECOND,
+		beginning: vec![
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::List(Key::Laptop, Person::Founder)),
+			(Key::Desktop, Act::Invite(Key::Partners, Role::Admin)),
+			(Key::Desktop, Act::Invite(Key::Sisters, Role::Admin)),
+		],
+		moves: vec![
+			(Key::Laptop, Act::Give(Person::Sister, Role::Admin)),
+			(Key::Partners, Act::Give(Person::Sister, Role::None)),
+			(Key::Sisters, Act::Give(Person::Partner, Role::None)),
+		],
+		group: None,
+	}
+}
+
 /// Devices that list and revoke each other in a space with members, for themselves and for
 /// others, and people who are removed and invited.
 fn devices() -> Cases {
@@ -657,6 +677,13 @@ fn some_rings_of_three_admins() {
 	assert!(checked.is_ok(), "{checked:?}");
 }
 
+/// One in seven of the cases of [`every_two_admins_in_turn`].
+#[test]
+fn some_of_two_admins_in_turn() {
+	let checked = admins_in_turn().check("admins in turn", 3, 7);
+	assert!(checked.is_ok(), "{checked:?}");
+}
+
 /// Every case with two changes added, half a million of them. By hand:
 /// `cargo test --profile checked -p nibkeep-governance -- small_cases::every --include-ignored`.
 #[test]
@@ -669,5 +696,12 @@ fn every_two_added() {
 #[ignore = "a third of a million cases, for a release build"]
 fn every_ring_of_three_admins() {
 	let checked = three_admins().check("three admins", 3, 1);
+	assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+#[ignore = "fifty thousand cases, for a release build"]
+fn every_two_admins_in_turn() {
+	let checked = admins_in_turn().check("admins in turn", 3, 1);
 	assert!(checked.is_ok(), "{checked:?}");
 }
