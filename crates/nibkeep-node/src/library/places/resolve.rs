@@ -20,7 +20,7 @@ use super::layout::{Layout, is_at_or_within};
 use super::locate::{Located, located};
 use super::secrecy::Rules;
 use super::walk::{Found, look, open_found, walk};
-use super::write::{Content, Place, copy_version, set_executable};
+use super::write::{Content, Place, copy_version, set_executable, still_the_copy};
 use super::{FolderState, is_safe_path};
 use crate::NodeError;
 use crate::library::Library;
@@ -274,12 +274,24 @@ impl Library {
 				Resolution::Mine | Resolution::TheirsAs(_) => Some(conflict.ours.clone()),
 				Resolution::Theirs => Some(conflict.theirs.clone()),
 			};
-			if let Some(side) = side {
-				self.take_side(space, place, (&at, &conflict), side.as_ref())?;
-			}
-			// The other side under its own name, once this side is in place.
-			if let (Resolution::TheirsAs(name), Some(theirs)) = (how, &conflict.theirs) {
-				self.write_stage(space, place, (name, theirs, conflict.secret))?;
+			// The other side under its own name first, so that a name which this system does not
+			// take leaves the copy as it was.
+			let named = match (how, &conflict.theirs) {
+				(Resolution::TheirsAs(name), Some(theirs)) => {
+					Some(self.write_stage(space, place, (name, theirs, conflict.secret))?)
+				}
+				_ => None,
+			};
+			if let Some(side) = side
+				&& let Err(error) = self.take_side(space, place, (&at, &conflict), side.as_ref())
+			{
+				// Else the name would be taken at the next try.
+				if let Some(named) = named
+					&& still_the_copy(&named)
+				{
+					let _ = fs::remove_file(&named.on_disk);
+				}
+				return Err(error);
 			}
 			// Of files of different kinds at one path, the one whose side was chosen stays.
 			if how == Resolution::Theirs
@@ -342,13 +354,13 @@ impl Library {
 		Ok(())
 	}
 
-	/// Writes a stage at a path where nothing is.
+	/// Writes a stage at a path where nothing is, and returns what is there then.
 	fn write_stage(
 		&self,
 		space: SpaceId,
 		place: Place<'_>,
 		(path, stage, secret): (&str, &Stage, bool),
-	) -> Result<(), NodeError> {
+	) -> Result<Found, NodeError> {
 		let piece = self
 			.stage_piece(space, stage, secret)?
 			.ok_or(NodeError::SecretsLocked)?;
@@ -357,7 +369,6 @@ impl Library {
 			None => Content::of(&stage.version, secret),
 		};
 		self.write_new(space, place, path, &content)
-			.map(drop)
 			.map_err(|why| NodeError::NotWritten(path.to_owned(), why))
 	}
 
@@ -384,7 +395,7 @@ impl Library {
 			return Ok(());
 		};
 		let Some(found) = found else {
-			return self.write_stage(space, place, (at, side, conflict.secret));
+			return (self.write_stage(space, place, (at, side, conflict.secret))).map(drop);
 		};
 		let piece = self
 			.stage_piece(space, side, conflict.secret)?
