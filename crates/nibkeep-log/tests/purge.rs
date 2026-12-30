@@ -258,6 +258,118 @@ fn a_purged_value_never_comes_back() {
 }
 
 #[test]
+fn the_key_of_a_purged_change_sent_alone_brings_nothing_back() {
+	let mut space = space("a key alone");
+	let edited = edited(&mut space);
+	// The laptop holds the payload already, but no key that opens it.
+	let mut unopened = edited.first.clone();
+	unopened.keys.clear();
+	(space.laptop.log)
+		.receive(unopened, &space.keys, start() + 90_000)
+		.expect("takes the change");
+	let purge = space
+		.phone
+		.log
+		.purge(
+			&space.phone.key,
+			&space.keys,
+			[edited.old_address],
+			start() + 120_000,
+			&mut space.rng,
+		)
+		.expect("purges");
+	space
+		.laptop
+		.receive_from(&space.phone, &space.keys, start() + 130_000);
+	assert!(purge.change.purges().changes.contains(&edited.first.id()));
+	for device in [&mut space.phone, &mut space.laptop] {
+		let log = &mut device.log;
+		for key in edited.first.keys.clone() {
+			assert_eq!(
+				log.receive_change_key(edited.first.id(), key, &space.keys),
+				Ok(false)
+			);
+		}
+		nibkeep_testkit::assert_empty!(log.change_keys_of(edited.first.id()).infallible());
+		assert_eq!(log.state().statement(edited.old_address).infallible(), None);
+		// Nor does the payload, sent after the key.
+		let payload = edited.first.payload.clone().expect("a payload");
+		assert_eq!(
+			log.receive_payload(edited.first.id(), payload, &space.keys),
+			Ok(false)
+		);
+		assert_eq!(log.state().statement(edited.old_address).infallible(), None);
+		assert_eq!(texts(log, space.ada, NOTE), ["met at the library"]);
+	}
+}
+
+#[test]
+fn a_purge_of_one_of_two_competing_values_leaves_the_other_current() {
+	let mut space = space("competing values");
+	let ada = space.ada;
+	let name = add(&mut space.rng, ada, NAME, text("Ada"));
+	space
+		.phone
+		.commit(&space.keys, vec![name], start(), &mut space.rng);
+	(space.laptop).receive_from(&space.phone, &space.keys, start() + 10_000);
+	// Each device replaces the name without knowing of the other, the phone beside a note.
+	let on_phone = set(&mut space.rng, &space.phone.log, ada, NAME, text("Ada L."));
+	let note = add(&mut space.rng, ada, NOTE, text("met at the library"));
+	let on_laptop = set(
+		&mut space.rng,
+		&space.laptop.log,
+		ada,
+		NAME,
+		text("Lady Ada"),
+	);
+	let purged = asserted(&on_phone);
+	(space.phone).commit(
+		&space.keys,
+		vec![on_phone, note],
+		start() + 20_000,
+		&mut space.rng,
+	);
+	(space.laptop).commit(
+		&space.keys,
+		vec![on_laptop],
+		start() + 30_000,
+		&mut space.rng,
+	);
+	(space.phone).receive_from(&space.laptop, &space.keys, start() + 40_000);
+	(space.laptop).receive_from(&space.phone, &space.keys, start() + 40_000);
+	for device in [&space.phone, &space.laptop] {
+		assert_eq!(names(&device.log, ada), ["Ada L.", "Lady Ada"]);
+	}
+	// One of the two is purged. The other stays, and neither the purged one nor the name that
+	// it replaced takes its place.
+	space
+		.laptop
+		.log
+		.purge(
+			&space.laptop.key,
+			&space.keys,
+			[purged],
+			start() + 50_000,
+			&mut space.rng,
+		)
+		.expect("purges");
+	(space.phone).receive_from(&space.laptop, &space.keys, start() + 60_000);
+	for device in [&space.phone, &space.laptop] {
+		assert_eq!(names(&device.log, ada), ["Lady Ada"]);
+		assert_eq!(texts(&device.log, ada, NOTE), ["met at the library"]);
+		assert_eq!(device.log.state().statement(purged).infallible(), None);
+	}
+	assert_eq!(space.phone.log.state(), space.laptop.log.state());
+}
+
+/// The current names of an entity, sorted.
+fn names(log: &Log, entity: EntityId) -> Vec<String> {
+	let mut names = texts(log, entity, NAME);
+	names.sort();
+	names
+}
+
+#[test]
 fn a_device_that_applied_the_change_builds_its_state_again() {
 	let mut space = space("again");
 	let edited = edited(&mut space);
