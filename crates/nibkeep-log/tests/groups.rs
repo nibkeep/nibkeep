@@ -511,6 +511,35 @@ fn through_a_group_a_person_has_the_lower_role_and_over_every_path_the_highest()
 }
 
 #[test]
+fn nobody_acts_on_a_role_through_a_group_that_they_did_not_know_they_had() {
+	// The household becomes editors of the family, and the son writes before he hears of it.
+	let mut families = household_in_family("unknown in the space", &[MOTHER, SON], VIEWER);
+	let record = families.group_record();
+	let promoting = families.give_role_to(Which::Space, 0, record, EDITOR);
+	let before = families.caption(1, "before he knew");
+	families.sync_all();
+	assert!(families.counts(&promoting));
+	assert!(!families.counts(&before));
+	let after = families.caption(1, "once he knew");
+	families.sync_all();
+	assert!(families.counts(&after));
+	// The same where the household makes him an editor, which the space knows by an anchor.
+	let mut families = household_in_family("unknown in the group", &[MOTHER, SON], EDITOR);
+	families.give_role(Which::Group, 0, SON, VIEWER);
+	families.anchor(0);
+	families.sync_all();
+	families.give_role(Which::Group, 0, SON, EDITOR);
+	let anchoring = families.anchor(0);
+	let before = families.caption(1, "before he knew");
+	families.sync_all();
+	assert!(families.counts(&anchoring));
+	assert!(!families.counts(&before));
+	let after = families.caption(1, "once he knew");
+	families.sync_all();
+	assert!(families.counts(&after));
+}
+
+#[test]
 fn a_group_is_never_an_admin_of_a_space() {
 	let mut families = household_in_family("never an admin", &[MOTHER, SON, GRANDMA], EDITOR);
 	let record = families.group_record();

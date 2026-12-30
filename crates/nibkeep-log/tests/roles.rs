@@ -618,6 +618,21 @@ fn nobody_acts_on_a_role_they_did_not_know_they_had() {
 }
 
 #[test]
+fn nobody_governs_by_a_role_they_did_not_know_they_had() {
+	let mut family = family("unknown promotion");
+	// The founder makes the partner an admin; the partner gives a role before they hear of it.
+	let promoting = family.give_role(0, PARTNER, ADMIN);
+	let before = family.give_role(1, SISTER, EDITOR);
+	family.sync_all();
+	assert!(family.counts(&promoting));
+	assert!(!family.counts(&before));
+	let after = family.give_role(1, SISTER, EDITOR);
+	family.sync_all();
+	assert!(family.counts(&after));
+	assert!(!family.counts(&before));
+}
+
+#[test]
 fn what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it() {
 	let mut family = family("lower roles");
 	let (known, _) = family.caption(1, "before");
