@@ -88,8 +88,8 @@ pub fn cbor(data: &[u8]) {
 // new numbers, and other bytes choose nothing.
 
 /// The parts of a space's log: changes, which a log of their space then receives,
-/// payloads, and keys; and changes with their sealed payloads, recipes and wrapped keys,
-/// which a log receives and opens with [`space_keys`].
+/// payloads, keys and recipes; and changes with their sealed payloads, recipes and wrapped
+/// keys, which a log receives and opens with [`space_keys`].
 pub fn log(data: &[u8]) {
 	match data.split_first() {
 		Some((0, data)) => {
@@ -141,6 +141,9 @@ pub fn log(data: &[u8]) {
 				let _ = record.open(&space_keys());
 			}
 		}
+		Some((8, data)) => {
+			round_trip::<nibkeep_versions::Recipe>(data);
+		}
 		_ => {}
 	}
 }
@@ -186,13 +189,14 @@ pub fn write_parcel(parcel: &Parcel) -> Vec<u8> {
 	cbor::encode(&cbor::Value::Array(items))
 }
 
-/// Receives a change into a log of its space, and reads its payload.
+/// Receives a change into a log of its space, and reads its payload and its recipe.
 fn receive(parcel: Parcel) {
 	let id = parcel.id();
 	let mut log = Log::new(parcel.change.space(), Clock::new(3_600_000));
 	let keys = space_keys();
 	if log.receive(parcel, &keys, 1_800_000_000_000).is_ok() {
 		let _ = log.payload(id, &keys);
+		let _ = log.recipe(id, &keys);
 	}
 }
 
@@ -272,15 +276,17 @@ pub fn pack(data: &[u8]) {
 		return;
 	};
 	let mut comparing = pack.comparing(Cursor::new(data), (u64::MAX, &|| false));
+	// Contents that repeat the text may be far longer than the pack, alone or together.
+	let mut most: u64 = 4 << 20;
 	for (content, length) in pack.contents() {
 		let Ok(Some(reader)) = pack.reader(content, Cursor::new(data)) else {
 			continue;
 		};
 		assert_eq!(reader.len(), length);
-		// One that repeats its text may be far longer than the pack.
-		if length > 1 << 20 {
+		let Some(left) = most.checked_sub(length) else {
 			continue;
-		}
+		};
+		most = left;
 		let mut bytes = Vec::new();
 		if { reader }.read_to_end(&mut bytes).is_ok() {
 			assert_eq!(bytes.len() as u64, length);

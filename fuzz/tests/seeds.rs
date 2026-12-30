@@ -242,10 +242,13 @@ fn write_account_seeds() {
 }
 
 /// Envelopes and sealed messages sealed with other keys than the crypto target opens them
-/// with, and a sealed blob of two chunks and more, sealed with the key it reads them with.
+/// with, and a sealed blob of two chunks and more, sealed with the key it reads them with, as
+/// it is and compressed.
 fn write_crypto_seeds() {
 	use nibkeep_base::cbor;
-	use nibkeep_crypto::{DecryptionKey, Envelope, Key, SealedMessage, seal_blob};
+	use nibkeep_crypto::{
+		BlobBlocks, DecryptionKey, Envelope, Key, SealedMessage, seal_blob, seal_compressed_blob,
+	};
 	use nibkeep_testkit::TestRng;
 
 	let mut rng = TestRng::new("fuzz seeds");
@@ -261,13 +264,17 @@ fn write_crypto_seeds() {
 	);
 	let mut blob = Vec::new();
 	let key = Key::from_slice(&[7; 32]).expect("32 bytes");
-	seal_blob(&key, nibkeep_fuzz::blob_content(), &mut blob, &mut rng).expect("seals");
+	let content = nibkeep_fuzz::blob_content();
+	seal_blob(&key, content, &mut blob, &mut rng).expect("seals");
+	let (mut compressed, blocks) = (Vec::new(), BlobBlocks::Contents);
+	seal_compressed_blob(&key, blocks, content, &mut compressed, &mut rng).expect("seals");
 	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/crypto");
 	fs::create_dir_all(&directory).expect("makes the directory");
 	for (choice, name, bytes) in [
 		(0_u8, "envelope", cbor::to_vec(&envelope)),
 		(1, "sealed-message", cbor::to_vec(&message)),
 		(2, "blob", blob),
+		(2, "compressed-blob", compressed),
 	] {
 		let mut seed = vec![choice];
 		seed.extend(bytes);
@@ -702,18 +709,19 @@ fn write_restore_seeds() {
 	fs::write(directory.join("restore-parcel"), parcel).expect("writes the seed");
 }
 
-/// Writes the seeds of a change that names a recipe: alone and with its parts for the log
-/// target, and as an item of the sync target with the recipe, without it, and with word that
+/// Writes the seeds of a recipe, and of a change that names one: alone and with its parts for
+/// the log target, and as an item of the sync target with the recipe, without it, and with word that
 /// the sender does without it: `cargo test write_recipe_seeds -- --ignored`.
 #[test]
 #[ignore = "writes seeds once"]
 fn write_recipe_seeds() {
 	use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
-	use nibkeep_base::{EntityId, StatementId};
+	use nibkeep_base::{EntityId, Hash, StatementId};
 	use nibkeep_log::Log;
 	use nibkeep_model::{Operation, Statement, Value};
 	use nibkeep_testkit::TestRng;
 	use nibkeep_time::Clock;
+	use nibkeep_versions::{Piece, Recipe};
 
 	let mut rng = TestRng::new("recipe seeds");
 	let keys = nibkeep_fuzz::space_keys();
@@ -743,6 +751,17 @@ fn write_recipe_seeds() {
 	};
 	write("log/recipe", 0, cbor::to_vec(&parcel.change));
 	write("log/recipe-parcel", 4, nibkeep_fuzz::write_parcel(&parcel));
+	let first = Hash::of(b"the first version");
+	let pieces = [
+		Piece::New(b"The second".to_vec()),
+		Piece::Taken {
+			content: 0,
+			start: 9,
+			length: 8,
+		},
+	];
+	let read = Recipe::new(&[first], pieces).expect("a recipe");
+	write("log/recipe-read", 8, cbor::to_vec(&read));
 	let payload = parcel.payload.as_ref().expect("a payload").to_cbor();
 	let wrapped = Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect());
 	for (name, recipe) in [
