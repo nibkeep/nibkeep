@@ -89,6 +89,21 @@ struct Ancestors {
 	/// For each revocation, how deep its walk went, and the changes it found.
 	walked: BTreeMap<ChangeId, (u64, BTreeSet<ChangeId>)>,
 }
+
+/// Whether a change that makes a field secret for good by `before` does so no longer by
+/// `after`, and whether another still makes such a field secret.
+fn lost_marks(before: &Governance, after: &Governance) -> (bool, bool) {
+	let (mut lost, mut others_stay) = (false, false);
+	for (field, marks) in before.secret_fields() {
+		let stay = after.made_secret(field);
+		if !stay.is_some_and(|stay| marks.is_subset(stay)) {
+			lost = true;
+			others_stay |= stay.is_some();
+		}
+	}
+	(lost, others_stay)
+}
+
 impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// What the governing changes that count say, read from them and their statuses unless
 	/// known already.
@@ -1301,16 +1316,15 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.is_some_and(|view| view.lost_listings(before.view().unwrap_or(&View::default())));
 		// A change that makes a field secret for good, which counts now: the ordinary changes
 		// that it does not build on may have written the field in plain since, or at the same
-		// time, and then add nothing. What it builds on stays as it was.
+		// time, and then add nothing. What it builds on was written before the field became
+		// secret, and adds what it holds, also where another such change, which did not know
+		// it, came first and it added nothing.
 		let built_on = self.ancestors_of_marks(after, before)?;
 		// One that no longer counts: those whose payloads added nothing, as they wrote the
-		// field in plain, may add what they hold again.
-		let freed = self.ancestors_of_marks(before, after)?;
-		if newly_governed
-			|| !losing.is_empty()
-			|| !built_on.is_empty()
-			|| !freed.is_empty()
-			|| purges_again
+		// field in plain, may add what they hold again; and if another still makes the field
+		// secret, those that only the first built on add nothing any more.
+		let (unmarked, exposed) = lost_marks(before, after);
+		if newly_governed || !losing.is_empty() || !built_on.is_empty() || unmarked || purges_again
 		{
 			for id in self.read(self.history.ids())? {
 				let Some(change) = self.read(self.history.change(id))? else {
@@ -1318,14 +1332,15 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				};
 				let ordinary = change.kind() == Kind::Ordinary;
 				let unseen = ordinary && built_on.iter().any(|ancestors| !ancestors.contains(&id));
-				let unmarked = ordinary
-					&& freed.iter().any(|ancestors| !ancestors.contains(&id))
+				let added_nothing = ordinary
+					&& (unmarked || !built_on.is_empty())
 					&& self.read(self.history.status(id))? == Some(Status::Ignored);
 				if newly_governed
 					|| losing.contains(change.author().as_bytes())
 					|| (purges_again && change.purges_or_restores())
 					|| unseen
-					|| unmarked
+					|| added_nothing
+					|| (ordinary && exposed)
 				{
 					candidates.insert(id);
 				}
@@ -1343,7 +1358,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			walked: BTreeMap::new(),
 		};
 		let mut recount = false;
-		let read_payloads = !built_on.is_empty();
+		let read_payloads = !built_on.is_empty() || exposed;
 		for id in candidates {
 			recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
 		}
@@ -1465,17 +1480,17 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 	}
 
-	/// The ancestors of each change that makes a field secret for good by `of` and not by
-	/// `other`.
+	/// The ancestors of each change that makes a field secret for good by `after` and not by
+	/// `before`.
 	fn ancestors_of_marks(
 		&self,
-		of: &Governance,
-		other: &Governance,
+		after: &Governance,
+		before: &Governance,
 	) -> Result<Vec<BTreeSet<ChangeId>>, LogError> {
 		let mut ancestors = Vec::new();
-		for (field, marks) in of.secret_fields() {
+		for (field, marks) in after.secret_fields() {
 			for &mark in marks {
-				if !other
+				if !before
 					.made_secret(field)
 					.is_some_and(|known| known.contains(&mark))
 				{

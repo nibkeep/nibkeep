@@ -1274,6 +1274,72 @@ fn a_value_written_plainly_counts_only_where_its_fields_mark_builds_on_it() {
 }
 
 #[test]
+fn a_value_written_plainly_counts_whichever_of_two_marks_comes_first() {
+	let mut space = Space::new("two marks", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for to in [1, 2] {
+		space.sync(0, to);
+	}
+	// The phone writes a value, and then makes its field secret; the desk, which does not
+	// know, makes it secret too.
+	let before = vec![add(&mut space.rng, space.thing, PASSWORD, text("before"))];
+	let before = space.commit(1, before);
+	let marking = space.making_secret(1, PASSWORD);
+	space.commit(1, marking);
+	let marking = space.making_secret(2, PASSWORD);
+	space.commit(2, marking);
+	// The laptop learns of the desk's first, and the phone of its own.
+	space.sync(2, 0);
+	space.sync(1, 0);
+	space.sync(2, 1);
+	space.sync(1, 2);
+	for device in [0, 1, 2] {
+		assert_eq!(space.status(device, before.id()), Status::Applied);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			["before"]
+		);
+	}
+}
+
+#[test]
+fn a_value_written_plainly_adds_nothing_once_the_mark_that_builds_on_it_no_longer_counts() {
+	let mut space = Space::new("one mark of two set aside", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for to in [1, 2, 3] {
+		space.sync(0, to);
+	}
+	// The laptop writes a value, and the phone, which has it, makes its field secret; the desk
+	// makes it secret without knowing of the value.
+	let written = vec![add(&mut space.rng, space.thing, PASSWORD, text("written"))];
+	let written = space.commit(0, written);
+	space.sync(0, 1);
+	let marking = space.making_secret(1, PASSWORD);
+	space.commit(1, marking);
+	let marking = space.making_secret(2, PASSWORD);
+	space.commit(2, marking);
+	space.sync(1, 3);
+	space.sync(2, 3);
+	assert_eq!(space.status(3, written.id()), Status::Applied);
+	// The laptop revokes the phone, not knowing what it did: of the two, only the desk's counts.
+	let revoking = space.revoking(1);
+	space.commit(0, revoking);
+	space.sync(0, 3);
+	space.sync(3, 0);
+	space.sync(3, 2);
+	for device in [0, 2, 3] {
+		assert_eq!(space.status(device, written.id()), Status::Ignored);
+		nibkeep_testkit::assert_empty!(texts(&space.devices[device].log, space.thing, PASSWORD));
+	}
+}
+
+#[test]
 fn a_replica_cannot_replace_a_secret_by_leaving_the_mark_out_of_its_parents() {
 	let mut space = Space::new("mark left out", 2);
 	let listing = space.listing(1);
