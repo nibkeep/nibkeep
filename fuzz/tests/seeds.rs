@@ -1,36 +1,105 @@
 //! Replays the inputs in `seeds/` through the fuzz targets, with stable Rust, so that every
-//! input that once failed keeps passing.
+//! input that once failed keeps passing; and large inputs, which are made here.
+
+mod large;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 /// A fuzz target, by its name.
 type Target = (&'static str, fn(&[u8]));
 
+const TARGETS: [Target; 10] = [
+	("cbor", nibkeep_fuzz::cbor),
+	("log", nibkeep_fuzz::log),
+	("model", nibkeep_fuzz::model),
+	("keys", nibkeep_fuzz::keys),
+	("crypto", nibkeep_fuzz::crypto),
+	("text", nibkeep_fuzz::text),
+	("merge", nibkeep_fuzz::merge),
+	("encrypted", nibkeep_fuzz::encrypted),
+	("sync", nibkeep_fuzz::sync),
+	("pack", nibkeep_fuzz::pack),
+];
+
+/// The most time that a target may take for one input: none takes 3 seconds in a debug build.
+const MOST_TIME: Duration = Duration::from_secs(20);
+
+/// The most memory that the tests may take for themselves, used or not, in MiB. The longest
+/// message takes 430.
+const MOST_MEMORY: u64 = 768;
+
+/// Runs a target with an input, within the limits of time and memory.
+fn run((name, target): Target, input: &str, data: &[u8]) {
+	let before = taken();
+	target(data);
+	let (Some((start, _)), Some((end, memory))) = (before, taken()) else {
+		return;
+	};
+	let time = end.saturating_sub(start);
+	assert!(time < MOST_TIME, "{name}, {input}: took {time:?}");
+	assert!(memory < MOST_MEMORY, "{name}, {input}: took {memory} MiB");
+}
+
+/// The time that the processor worked for this thread, which other programs do not make
+/// longer, and the most memory that the process has taken for itself, in MiB. Only Linux tells
+/// both.
+fn taken() -> Option<(Duration, u64)> {
+	let times = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
+	let worked = times.split(' ').next()?.parse().ok()?;
+	let status = fs::read_to_string("/proc/self/status").ok()?;
+	let peak = status
+		.lines()
+		.find_map(|line| line.strip_prefix("VmPeak:"))?;
+	let kib: u64 = peak.trim().strip_suffix(" kB")?.parse().ok()?;
+	Some((Duration::from_nanos(worked), kib / 1024))
+}
+
 #[test]
 fn every_seed_passes() {
-	let targets: [Target; 10] = [
-		("cbor", nibkeep_fuzz::cbor),
-		("log", nibkeep_fuzz::log),
-		("model", nibkeep_fuzz::model),
-		("keys", nibkeep_fuzz::keys),
-		("crypto", nibkeep_fuzz::crypto),
-		("text", nibkeep_fuzz::text),
-		("merge", nibkeep_fuzz::merge),
-		("encrypted", nibkeep_fuzz::encrypted),
-		("sync", nibkeep_fuzz::sync),
-		("pack", nibkeep_fuzz::pack),
-	];
 	let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
-	for (name, target) in targets {
+	for target in TARGETS {
+		let (name, _) = target;
 		let entries = fs::read_dir(seeds.join(name)).expect("every target has seeds");
 		let mut replayed = 0;
 		for entry in entries {
 			let path = entry.expect("an entry").path();
-			target(&fs::read(&path).expect("reads the seed"));
+			let seed = fs::read(&path).expect("reads the seed");
+			let input = path.display().to_string();
+			run(target, &input, &seed);
+			for (number, grown) in large::grown(&seed).iter().enumerate() {
+				run(
+					target,
+					&format!("{input}, its part {number} made long"),
+					grown,
+				);
+			}
 			replayed += 1;
 		}
 		assert!(replayed > 0, "the {name} target has seeds");
+		for (input, made) in large::inputs(name) {
+			run(target, input, &made());
+		}
+	}
+}
+
+/// Writes the large inputs that are no longer than the fuzzer makes one to `corpus/`, which is
+/// not kept, for a run to start from: `cargo test write_large_inputs -- --ignored`.
+#[test]
+#[ignore = "writes inputs for a run"]
+fn write_large_inputs() {
+	for (name, _) in TARGETS {
+		let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("corpus")
+			.join(name);
+		fs::create_dir_all(&directory).expect("makes the directory");
+		for (input, made) in large::inputs(name) {
+			let made = made();
+			if made.len() <= large::FUZZED {
+				fs::write(directory.join(input), made).expect("writes the input");
+			}
+		}
 	}
 }
 

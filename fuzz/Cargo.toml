@@ -26,6 +26,11 @@ nibkeep-sync = { path = "../crates/nibkeep-sync" }
 nibkeep-time = { path = "../crates/nibkeep-time" }
 nibkeep-versions = { path = "../crates/nibkeep-versions" }
 
+# The replay's large inputs take a while without: nearly all of their bytes go through these.
+[profile.dev.package]
+nibkeep-base.opt-level = 2
+nibkeep-merge.opt-level = 2
+
 [lints.rust]
 unsafe_code = "forbid"
 
