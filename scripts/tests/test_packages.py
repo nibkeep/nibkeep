@@ -86,6 +86,33 @@ class Packages(unittest.TestCase):
 				used |= set(table.get("dependencies", {}))
 			self.assertFalse(used & UNPUBLISHED, manifest["package"]["name"])
 
+	def test_the_packages_can_be_published_one_after_another(self):
+		# Cargo publishes a package after all that it names by a version, those of its tests
+		# too, so no package may lead back to itself that way. A dependency for tests with a
+		# path alone is dropped as Cargo packs.
+		internal = workspace()["dependencies"]
+		needs = {}
+		for manifest in manifests().values():
+			if not published(manifest):
+				continue
+			named = set()
+			for tables in (manifest, *manifest.get("target", {}).values()):
+				for kind in ("dependencies", "build-dependencies", "dev-dependencies"):
+					for name, dependency in tables.get(kind, {}).items():
+						if isinstance(dependency, dict) and dependency.get("workspace"):
+							dependency = internal[name]
+						if isinstance(dependency, dict) and "path" in dependency and "version" in dependency:
+							named.add(name)
+			needs[manifest["package"]["name"]] = named
+		while ready := {name for name, named in needs.items() if not named & needs.keys()}:
+			for name in ready:
+				del needs[name]
+		# Of what is left, those that no other needs only wait for the circle.
+		while needs and (waiting := needs.keys() - set().union(*needs.values())):
+			for name in waiting:
+				del needs[name]
+		self.assertEqual(sorted(needs), [], "these wait for each other")
+
 	def test_the_readme_of_every_published_package_links_by_full_addresses(self):
 		# crates.io takes a relative link in a package's readme as relative to the package's
 		# own folder in the repository, where the documents it names are not.
