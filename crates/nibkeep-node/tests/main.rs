@@ -35,6 +35,7 @@ mod import;
 mod infected_backups;
 mod infected_files;
 mod infected_in_groups;
+mod infected_kinds;
 mod infected_mailbox;
 mod infected_simulation;
 mod invitations;

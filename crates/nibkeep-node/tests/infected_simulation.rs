@@ -53,6 +53,7 @@ use std::io::Read;
 use std::path::PathBuf;
 
 use crate::common::in_process::{Pipe, pipes, settle};
+use crate::common::kinds::{self, Kinds};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
 use nibkeep_base::cbor::{self, ToCbor as _};
@@ -327,6 +328,8 @@ struct Run {
 	after: BTreeMap<EntityId, BTreeSet<String>>,
 	log: Vec<String>,
 	seen: BTreeMap<&'static str, usize>,
+	/// The kinds of what the infected device's changes hold.
+	wrote: Kinds,
 	/// What came of each forged change, as counted in `seen` once.
 	fates: BTreeSet<(ChangeId, &'static str)>,
 	mail: Mail,
@@ -371,6 +374,35 @@ const SITUATIONS: [&str; 34] = [
 	"the infected device presented a token of the person's mailbox",
 	"the mailbox refused the infected device",
 	"time passed",
+];
+
+/// The kinds of what the infected device's changes hold, over the ordinary runs: the parts of a
+/// change that it fills, its operations, and the governing fields that it states.
+/// `infected_kinds.rs` holds them against all that the engine has.
+pub(crate) const WRITTEN: [&str; 23] = [
+	"a governing change",
+	"a retraction",
+	"an assertion",
+	"an ordinary change",
+	"no parents",
+	"operations",
+	"org.nibkeep.accepted",
+	"org.nibkeep.ai-agent",
+	"org.nibkeep.listing",
+	"org.nibkeep.mailbox",
+	"org.nibkeep.new-spaces",
+	"org.nibkeep.owner",
+	"org.nibkeep.revoked",
+	"org.nibkeep.role",
+	"org.nibkeep.secrets-encryption-key",
+	"org.nibkeep.secrets-from",
+	"org.nibkeep.secrets-key",
+	"org.nibkeep.signing-key",
+	"org.nibkeep.space-choice",
+	"org.nibkeep.space-key",
+	"parents",
+	"purged changes",
+	"restored changes",
 ];
 
 macro_rules! check {
@@ -470,6 +502,7 @@ impl Run {
 			after: BTreeMap::new(),
 			log: vec![format!("the infected device is {infection:?}")],
 			seen: BTreeMap::new(),
+			wrote: Kinds::new(),
 			fates: BTreeSet::new(),
 			mail,
 			mailbox_moves: TestRng::new(&format!("{name}, mailbox moves")),
@@ -1838,6 +1871,15 @@ impl Run {
 		if of_disks {
 			operations.extend(self.of_disks());
 		}
+		self.wrote.extend(
+			operations
+				.iter()
+				.map(|it| kinds::of_operation(it).to_owned()),
+		);
+		if governs {
+			self.wrote
+				.extend(operations.iter().filter_map(governing_field));
+		}
 		let revokes = self.revoked_in(&operations);
 		let mut draft = Draft::new(
 			parents.iter().copied(),
@@ -1854,6 +1896,7 @@ impl Run {
 				.changes
 				.insert(known[self.below(known.len())].0);
 		}
+		self.wrote.extend(kinds::of_draft(&draft));
 		let (parcel, readable, epoch) = self.seal(&draft);
 		let shape = if governs {
 			Shape::Governing
@@ -3740,7 +3783,20 @@ impl Holder for Infected<'_> {
 	}
 }
 
-fn simulate(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
+/// The field that an operation of a governing change states, if it governs.
+fn governing_field(operation: &Operation) -> Option<String> {
+	match operation {
+		Operation::Assert { statement, .. } => {
+			let field = statement.field.to_string();
+			kinds::governing_fields().contains(&field).then_some(field)
+		}
+		_ => None,
+	}
+}
+
+/// Runs one simulation: how often it came to each situation, and the kinds that the infected
+/// device wrote.
+fn simulate(seed: u64, steps: usize) -> (BTreeMap<&'static str, usize>, Kinds) {
 	// A panic that does not go through the run's report, such as the engine's, still names
 	// the seed.
 	eprintln!("infected simulation seed {seed}");
@@ -3751,11 +3807,12 @@ fn simulate(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
 	run.finish();
 	let folders = run.folders();
 	let situations = std::mem::take(&mut run.seen);
+	let wrote = std::mem::take(&mut run.wrote);
 	drop(run);
 	for folder in folders {
 		let _ = std::fs::remove_dir_all(folder);
 	}
-	situations
+	(situations, wrote)
 }
 
 #[test]
@@ -3779,7 +3836,7 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 	let workers = std::thread::available_parallelism()
 		.map_or(1, usize::from)
 		.min(8);
-	let reports: Vec<Vec<BTreeMap<&str, usize>>> = std::thread::scope(|scope| {
+	let reports: Vec<Vec<(BTreeMap<&str, usize>, Kinds)>> = std::thread::scope(|scope| {
 		let handles: Vec<_> = (0..workers)
 			.map(|_| {
 				scope.spawn(|| {
@@ -3803,8 +3860,12 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 			})
 			.collect()
 	});
-	for (situation, count) in reports.into_iter().flatten().flatten() {
-		*situations.entry(situation).or_default() += count;
+	let mut wrote = Kinds::new();
+	for (seen, by_run) in reports.into_iter().flatten() {
+		for (situation, count) in seen {
+			*situations.entry(situation).or_default() += count;
+		}
+		wrote.extend(by_run);
 	}
 	println!("situations: {situations:#?}");
 	let missed: Vec<&str> = SITUATIONS
@@ -3812,4 +3873,13 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 		.filter(|situation| !situations.contains_key(situation))
 		.collect();
 	assert!(missed.is_empty(), "the runs never came to: {missed:?}");
+	println!("the infected device wrote: {wrote:#?}");
+	let unwritten: Vec<&str> = WRITTEN
+		.into_iter()
+		.filter(|kind| !wrote.contains(*kind))
+		.collect();
+	assert!(
+		unwritten.is_empty(),
+		"the infected device never wrote: {unwritten:?}"
+	);
 }
