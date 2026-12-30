@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Key, KeyId, SigningKey, key_hash};
+use nibkeep_crypto::{Envelope, Key, KeyId, SigningKey, key_hash};
 use nibkeep_governance::rules::{Fact, Governance};
 use nibkeep_governance::{Followed, Role};
 use nibkeep_model::storage::{AsOf, Layers, Memory, Origin, Statements};
@@ -1827,8 +1827,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 		}
 		let changes = self.asserting(&ordinary, keys)?;
-		// What the purged changes held besides, by the change each part came from.
+		// What the purged changes held besides, by the change each part came from. Of a
+		// statement that several of them seal, as devices that run one migration at once do,
+		// only what it is opened from, or else the first by its change's time: a payload holds
+		// a sealed statement once, or adds nothing at all.
 		let mut restating = Restating::default();
+		let mut sealing: BTreeMap<StatementId, (Sealing, ChangeId, Envelope)> = BTreeMap::new();
 		for &change in &changes {
 			let accepted = self
 				.read(self.history.get(change))?
@@ -1849,15 +1853,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 						.filter_map(|operation| without(operation, &ordinary)),
 				);
 				for (id, envelope) in sealed {
-					if secret.contains(&id) {
+					let Some(&record_key) = accepted.change.sealed().get(&id) else {
 						continue;
+					};
+					let opened = self.read(self.state.storage().get(id))?;
+					let by = Sealing {
+						unopened: opened.and_then(|opened| opened.change) != Some(*change.hash()),
+						at: accepted.change.timestamp(),
+						change,
+						record_key,
+					};
+					if !secret.contains(&id)
+						&& (sealing.get(&id)).is_none_or(|(before, ..)| by < *before)
+					{
+						sealing.insert(id, (by, source, envelope));
 					}
-					if let Some(&hash) = accepted.change.sealed().get(&id) {
-						restating.record_keys.insert(id, hash);
-					}
-					entry.sealed.insert(id, envelope);
 				}
 			}
+		}
+		for (id, (by, source, envelope)) in sealing {
+			restating.record_keys.insert(id, by.record_key);
+			let entry = restating.payload.restated.entry(source).or_default();
+			entry.sealed.insert(id, envelope);
 		}
 		restating
 			.payload
@@ -3169,6 +3186,18 @@ fn without(operation: Operation, purged: &BTreeSet<StatementId>) -> Option<Opera
 struct TakingSecrets {
 	sealing: BTreeMap<StatementId, EntityId>,
 	taken: BTreeSet<StatementId>,
+}
+
+/// How a change that is purged seals a statement which the purge states again, in the order in
+/// which one of several is taken: the change it is opened from here, and then the first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Sealing {
+	/// Whether the statement is not opened from this change here.
+	unopened: bool,
+	at: Timestamp,
+	change: ChangeId,
+	/// The hash of the statement's record key that the change names.
+	record_key: Hash,
 }
 
 /// What a purge states again: its payload, and the hashes of the record keys of the

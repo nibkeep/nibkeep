@@ -960,3 +960,95 @@ fn a_secret_sealed_twice_opens_whichever_change_and_key_come_first() {
 	assert_eq!(texts(&desktop.log, ada, PASSWORD), ["hunter2"]);
 	assert_eq!(desktop.log.wrapped_keys().infallible().len(), 2);
 }
+
+#[test]
+fn what_two_changes_sealed_beside_a_value_stays_as_the_value_is_purged() {
+	// Two devices that run one migration at once write the same values, a secret one among
+	// them, each sealed with a record key of its own.
+	let mut space = space("sealed twice, beside a purged value");
+	let ada = space.ada;
+	let note = add(&mut space.rng, ada, NOTE, text("met at the library"));
+	let address = add(&mut space.rng, ada, "org.example.address", text("1 Road"));
+	let password = add(&mut space.rng, ada, PASSWORD, text("hunter2"));
+	let id = asserted(&note);
+	let values = vec![note, address, password];
+	space
+		.phone
+		.commit(&space.keys, values.clone(), start(), &mut space.rng);
+	space
+		.laptop
+		.commit(&space.keys, values, start() + 1_000, &mut space.rng);
+	let wall = start() + 2_000;
+	space.phone.receive_from(&space.laptop, &space.keys, wall);
+	space.laptop.receive_from(&space.phone, &space.keys, wall);
+	let purge = space
+		.laptop
+		.log
+		.purge(
+			&space.laptop.key,
+			&space.keys,
+			[id],
+			wall + 1_000,
+			&mut space.rng,
+		)
+		.expect("purges");
+	space
+		.phone
+		.log
+		.receive(purge, &space.keys, wall + 1_000)
+		.expect("accepts");
+	for device in [&space.phone, &space.laptop] {
+		nibkeep_testkit::assert_empty!(texts(&device.log, ada, NOTE));
+		assert_eq!(texts(&device.log, ada, "org.example.address"), ["1 Road"]);
+		assert_eq!(texts(&device.log, ada, PASSWORD), ["hunter2"]);
+	}
+	assert_eq!(space.phone.log.state(), space.laptop.log.state());
+}
+
+#[test]
+fn a_purge_states_a_secret_again_from_the_change_that_it_opens_from() {
+	// The laptop turned against its user: it writes the phone's note again, dated before it, and
+	// names the phone's record key for a password that the key does not open.
+	let mut space = space("sealed badly, beside a purged value");
+	let ada = space.ada;
+	let note = add(&mut space.rng, ada, NOTE, text("met at the library"));
+	let password = add(&mut space.rng, ada, PASSWORD, text("hunter2"));
+	let ids = [&note, &password].map(asserted);
+	let values = vec![note, password];
+	let phones = (space.phone).commit(&space.keys, values.clone(), start(), &mut space.rng);
+	let laptops = (space.laptop).commit(&space.keys, values, start(), &mut space.rng);
+	let sealed = laptops.payload.as_ref().expect("a payload");
+	let mut draft = nibkeep_log::Draft::new(
+		[],
+		nibkeep_time::Timestamp::new(start() - 1_000, 0),
+		(laptops.change)
+			.open(sealed, &laptops.keys[0], &space.keys)
+			.expect("opens"),
+	);
+	draft.record_keys.clone_from(phones.change.sealed());
+	let bad = nibkeep_log::Change::create(
+		space.phone.log.space(),
+		&space.keys,
+		&space.laptop.key,
+		&draft,
+		&mut space.rng,
+	);
+	let wall = start() + 1_000;
+	(space.phone.log)
+		.receive(bad, &space.keys, wall)
+		.expect("accepts");
+	assert_eq!(texts(&space.phone.log, ada, PASSWORD), ["hunter2"]);
+	let changes = (space.phone.log).changes_to_purge([ids[0]], &space.keys);
+	assert_eq!(changes.expect("finds them").len(), 2);
+	(space.phone.log)
+		.purge(
+			&space.phone.key,
+			&space.keys,
+			[ids[0]],
+			wall,
+			&mut space.rng,
+		)
+		.expect("purges");
+	nibkeep_testkit::assert_empty!(texts(&space.phone.log, ada, NOTE));
+	assert_eq!(texts(&space.phone.log, ada, PASSWORD), ["hunter2"]);
+}
