@@ -422,7 +422,6 @@ Relays, in phase 8, let devices that never meet on one network sync. A device st
 
 - **Tests that failed once or twice and passed when run again,** each worth a look if it comes back:
   - The tests of several programs on one replica (`several.rs`) on Windows, where a busy writer keeps another program's opening waiting past SQLite's 5 s. The burst that commits by itself, above, may end it.
-  - The test that runs the firewall script on Windows (`at_login.rs`), beside the whole suite: PowerShell took longer than the 10 s it is given.
   - The end-to-end story of two devices, when every story ran at once, listed the revoked device with its last sync instead of `(revoked)` alone: once as `(synced …; revoked)`, and once as `(last sync failed …: the other device is no replica of this library; revoked)`. Alone, it passed both times.
   - The end-to-end story of a recovered computer, when every story ran at once, listed the restored device with its last sync, `(synced …; holds the secrets)`, instead of `(holds the secrets)` alone. Alone, it passed.
 

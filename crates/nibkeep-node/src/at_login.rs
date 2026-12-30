@@ -1920,7 +1920,7 @@ foreach ($program in $programs) {{
 		use std::time::{Duration, Instant};
 
 		use super::{
-			FirewallBlock, PATIENCE, blocks_script, netsh_script, parse_blocks, powershell_command,
+			FirewallBlock, blocks_script, netsh_script, parse_blocks, powershell_command,
 			powershell_output, system_folder, without_verbatim,
 		};
 
@@ -2016,12 +2016,16 @@ foreach ($program in $programs) {{
 			);
 		}
 
+		/// How long a test waits for PowerShell, which takes far longer than a person waits
+		/// while the other tests keep the computer busy.
+		const UNHURRIED: Duration = Duration::from_mins(2);
+
 		#[test]
 		fn the_script_runs_to_its_end_in_windows_powershell() {
 			// Programs with quotes of every kind, which no rule names, and no network: the
 			// script gets to its end, and what it prints, without a byte order mark, parses.
 			let programs = [PathBuf::from(r"C:\Ada's O’Brien ‘tools‛\nib.exe")];
-			let printed = powershell_output(&blocks_script(&[], &programs), PATIENCE)
+			let printed = powershell_output(&blocks_script(&[], &programs), UNHURRIED)
 				.expect("PowerShell starts");
 			assert_eq!(printed.trim_end(), "end", "{printed:?}");
 			// And what this computer's own networks and rules come to: no rule blocks a
@@ -2042,7 +2046,7 @@ foreach ($program in $programs) {{
 			// its interface, so each must be one that Windows gives a network.
 			let indices = powershell_output(
 				"Get-NetConnectionProfile | ForEach-Object { $_.InterfaceIndex }",
-				PATIENCE,
+				UNHURRIED,
 			)
 			.expect("PowerShell starts");
 			let indices: Vec<u32> = indices
