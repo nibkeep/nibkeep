@@ -1,5 +1,7 @@
 //! Values of fields.
 
+use std::fmt;
+
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash};
 use nibkeep_time::Edtf;
@@ -10,7 +12,10 @@ use crate::kinds::{Decimal, Name, Quantity};
 ///
 /// In CBOR, a value is the array `[kind, payload]`. Values that this version of NibKeep
 /// cannot read are kept as they are.
-#[derive(Clone, Debug, PartialEq, Eq)]
+///
+/// A value may be a person's secret, and does not know it. So in a release build its debug form,
+/// which a panic or a log prints, tells its kind and nothing that it holds.
+#[derive(Clone, PartialEq, Eq)]
 pub enum Value {
 	/// Text.
 	Text(String),
@@ -46,8 +51,9 @@ pub enum Value {
 /// A value that this version of NibKeep cannot read: one of a kind it does not know, or
 /// one whose payload it cannot parse, such as a date in a newer format.
 ///
-/// Only decoding makes one, so it never equals a value that this version can read.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Only decoding makes one, so it never equals a value that this version can read. Its debug form
+/// hides what it holds as that of [`Value`] does.
+#[derive(Clone, PartialEq, Eq)]
 pub struct UnknownValue {
 	kind: u64,
 	payload: Cbor,
@@ -64,6 +70,56 @@ impl UnknownValue {
 	#[must_use]
 	pub const fn payload(&self) -> &Cbor {
 		&self.payload
+	}
+}
+
+/// Whether the debug form of a value tells what it holds: only in builds for development, whose
+/// values are those of tests.
+const TELLS_VALUES: bool = cfg!(debug_assertions);
+
+impl fmt::Debug for Value {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		debug_value(self, TELLS_VALUES, f)
+	}
+}
+
+impl fmt::Debug for UnknownValue {
+	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+		debug_unknown(self, TELLS_VALUES, f)
+	}
+}
+
+/// Writes a value's debug form: what it holds too if `tells`, else its kind alone.
+fn debug_value(value: &Value, tells: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+	if !tells {
+		return write!(f, "{:?}(..)", value.kind());
+	}
+	match value {
+		Value::Text(text) => f.debug_tuple("Text").field(text).finish(),
+		Value::Integer(integer) => f.debug_tuple("Integer").field(integer).finish(),
+		Value::Boolean(boolean) => f.debug_tuple("Boolean").field(boolean).finish(),
+		Value::Date(date) => f.debug_tuple("Date").field(date).finish(),
+		Value::Reference(entity) => f.debug_tuple("Reference").field(entity).finish(),
+		Value::Blob { hash, length } => (f.debug_struct("Blob"))
+			.field("hash", hash)
+			.field("length", length)
+			.finish(),
+		Value::Decimal(decimal) => f.debug_tuple("Decimal").field(decimal).finish(),
+		Value::Quantity(quantity) => f.debug_tuple("Quantity").field(quantity).finish(),
+		Value::Name(name) => f.debug_tuple("Name").field(name).finish(),
+		Value::Bytes(bytes) => f.debug_tuple("Bytes").field(bytes).finish(),
+		Value::Unknown(unknown) => f.debug_tuple("Unknown").field(unknown).finish(),
+	}
+}
+
+/// Writes the debug form of a value that cannot be read, as [`debug_value`] does.
+fn debug_unknown(value: &UnknownValue, tells: bool, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+	let mut shown = f.debug_struct("UnknownValue");
+	shown.field("kind", &value.kind);
+	if tells {
+		shown.field("payload", &value.payload).finish()
+	} else {
+		shown.finish_non_exhaustive()
 	}
 }
 
@@ -348,4 +404,53 @@ fn content_from(payload: &Cbor) -> Option<Value> {
 		hash: Hash::from_cbor(hash).ok()?,
 		length: Some(length),
 	})
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A value's debug form as a release build writes it.
+	struct Released<'a>(&'a Value);
+
+	impl fmt::Debug for Released<'_> {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			debug_value(self.0, false, f)
+		}
+	}
+
+	struct ReleasedUnknown<'a>(&'a UnknownValue);
+
+	impl fmt::Debug for ReleasedUnknown<'_> {
+		fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+			debug_unknown(self.0, false, f)
+		}
+	}
+
+	#[test]
+	fn a_release_never_prints_what_a_value_holds() {
+		let unknown = UnknownValue {
+			kind: 99,
+			payload: Cbor::Text("hunter2".to_owned()),
+		};
+		for value in [
+			Value::Text("hunter2".to_owned()),
+			Value::Name(Name::new("hunter2")),
+			Value::Bytes(b"hunter2".to_vec()),
+			Value::Unknown(unknown.clone()),
+		] {
+			// For whoever develops, it does, as an assertion that fails has to say.
+			let told = format!("{value:?}");
+			let bytes = format!("{:?}", b"hunter2");
+			let is_told = told.contains("hunter2") || told.contains(&bytes);
+			assert_eq!(is_told, TELLS_VALUES, "{told}");
+			let released = format!("{:?} {:#?}", Released(&value), Released(&value));
+			assert!(released.contains("(..)"), "{released}");
+			assert!(!released.contains("hunter2") && !released.contains(&bytes));
+		}
+		let released = format!("{:?}", ReleasedUnknown(&unknown));
+		assert_eq!(released, "UnknownValue { kind: 99, .. }");
+		let integer = format!("{:?}", Released(&Value::Integer(4_111)));
+		assert_eq!(integer, "Integer(..)");
+	}
 }
