@@ -24,8 +24,9 @@ const CHILD: &str = "NIBKEEP_SEVERAL_CHILD";
 /// How many people each program adds side by side.
 const SIDE_BY_SIDE: usize = 25;
 
-/// How many people a program that writes without a pause adds, if nothing ends it before.
-const AT_MOST: usize = 5_000;
+/// How many people a program that writes without a pause adds, if nothing ends it before: far
+/// more than it gets to on a busy phone, some 5,000, while another adds [`SIDE_BY_SIDE`].
+const AT_MOST: usize = 50_000;
 
 /// A child that ends with the test, also when that fails.
 struct Ended(std::process::Child);
@@ -231,13 +232,15 @@ fn a_program_that_writes_without_a_pause_lets_this_one_write() {
 		add_person(&mut library, &format!("Patientperson {number}"), &mut rng);
 	}
 	// Neither gave up: the other still writes.
-	assert!(
-		other.0.try_wait().expect("looks").is_none(),
-		"{}",
-		child::errors_written(test)
-	);
+	let ended = other.0.try_wait().expect("looks");
 	drop(other);
 	library.catch_up().expect("catches up");
+	assert!(
+		ended.is_none(),
+		"{ended:?} after {} people: {}",
+		found(&library, "Busyperson").len(),
+		child::errors_written(test)
+	);
 	assert_eq!(found(&library, "Patientperson").len(), SIDE_BY_SIDE);
 	assert_ne!(found(&library, "Busyperson").len(), 0);
 	let report = library.verify(now()).expect("verifies");

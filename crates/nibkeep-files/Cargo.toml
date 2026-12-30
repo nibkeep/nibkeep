@@ -19,7 +19,9 @@ nibkeep-time = { workspace = true }
 unicode-normalization = { workspace = true }
 
 [dev-dependencies]
-nibkeep-store = { workspace = true }
+# By its path alone, so that Cargo drops it as it packs: nibkeep-store needs this crate, and
+# each would wait for the other to be published.
+nibkeep-store = { path = "../nibkeep-store" }
 nibkeep-testkit = { workspace = true }
 proptest = { workspace = true }
 
