@@ -336,15 +336,7 @@ fn a_secret_file_has_no_checkouts_and_its_saved_copies_are_not_recorded() {
 			.join("passport.pdf")
 	);
 	assert_eq!(std::fs::read(&saved).expect("reads"), scan());
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let mode = std::fs::metadata(&saved)
-			.expect("reads")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o777, 0o600, "only its owner reads it");
-	}
+	assert!(nibkeep_testkit::is_private(&saved));
 	let leftovers: Vec<_> = std::fs::read_dir(&folder)
 		.expect("lists")
 		.map(|entry| entry.expect("an entry").file_name())

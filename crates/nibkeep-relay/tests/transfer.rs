@@ -151,14 +151,8 @@ fn a_backup_taken_while_the_relay_runs_is_the_relay_as_it_was() {
 	);
 	world.assert_counted();
 	// Its files and database are its owner's alone.
-	#[cfg(unix)]
 	for name in ["mailboxes.sqlite", "endpoint.key"] {
-		use std::os::unix::fs::PermissionsExt as _;
-		let mode = std::fs::metadata(copy.join(name))
-			.expect("there")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o077, 0, "{name}");
+		assert!(nibkeep_testkit::is_private(&copy.join(name)), "{name}");
 	}
 }
 

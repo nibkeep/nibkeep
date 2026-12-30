@@ -427,14 +427,10 @@ fn bucket_settings_that_do_not_hold_end_it_with_status_2() {
 	let id = std::fs::read_to_string(&wrong).expect("reads");
 	let id = id.lines().next().expect("an ID").to_owned();
 	std::fs::write(&wrong, format!("{id}\nnot-the-secret\n")).expect("writes");
-	#[cfg(unix)]
-	let open_text = {
-		use std::os::unix::fs::PermissionsExt as _;
-		let open = folder.join("open.keys");
-		fake.write_keys(&open).expect("writes");
-		std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o644)).expect("sets");
-		text(&open)
-	};
+	let open = folder.join("open.keys");
+	fake.write_keys(&open).expect("writes");
+	nibkeep_testkit::let_others_read(&open);
+	let open_text = text(&open);
 	let url = fake.url();
 	let keys_text = text(&keys);
 	let wrong_text = text(&wrong);
@@ -461,7 +457,6 @@ fn bucket_settings_that_do_not_hold_end_it_with_status_2() {
 			],
 			"refuses its key",
 		),
-		#[cfg(unix)]
 		(
 			vec![
 				"--bucket",

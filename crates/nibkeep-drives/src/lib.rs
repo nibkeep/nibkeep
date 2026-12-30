@@ -15,6 +15,9 @@
 //!
 //! These are calls into Windows of their own, so `unsafe` code, kept to this crate.
 //!
+//! One thing is here for every system, so that each program asks it the same way: files and
+//! folders that only their owner opens, and whether others can open one.
+//!
 //! [technical design: where the copies are]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#96-where-the-copies-are
 //! [technical design: files on demand]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#159-files-on-demand
 //! [technical design: live places]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#154-live-places
@@ -28,6 +31,7 @@ mod junction;
 mod number;
 #[cfg(windows)]
 mod power;
+mod private;
 #[cfg(windows)]
 mod rename;
 #[cfg(windows)]
@@ -51,6 +55,7 @@ pub use junction::link_to_folder;
 pub use number::{file_identity, file_number};
 #[cfg(windows)]
 pub use power::on_battery;
+pub use private::{how_to_make_private, make_private_file, make_private_folder, others_may_open};
 #[cfg(windows)]
 pub use rename::rename_new;
 #[cfg(windows)]

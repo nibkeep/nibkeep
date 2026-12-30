@@ -65,15 +65,7 @@ fn an_authors_key_is_a_file_of_its_own() {
 		written.starts_with("nibkeep plugin author key 2\n"),
 		"{written}"
 	);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let mode = fs::metadata(test.here.join("author.key"))
-			.expect("reads")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o077, 0, "only its owner reads it");
-	}
+	assert!(nibkeep_testkit::is_private(&test.here.join("author.key")));
 	let again = test.nib(&["plugin", "key", "author.key"]);
 	assert!(matches!(again, Err(CliError::Exists(_))), "{again:?}");
 	assert_eq!(

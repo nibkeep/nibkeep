@@ -913,15 +913,7 @@ fn a_secret_copy_stays_while_the_secrets_are_locked_and_goes_with_a_purge_of_its
 		.expect("writes");
 	assert_eq!(written.written, [".env", "notes.md"]);
 	assert_eq!(read(&copy, ".env"), SENTINEL);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let mode = fs::metadata(copy.join(".env"))
-			.expect("there")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o077, 0, "only its owner reads it");
-	}
+	assert!(nibkeep_testkit::is_private(&copy.join(".env")));
 	desk.lock_secrets();
 	let status = desk.place_status(personal, folder).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);

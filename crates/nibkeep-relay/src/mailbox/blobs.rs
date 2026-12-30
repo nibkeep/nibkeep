@@ -685,11 +685,8 @@ fn open_part(path: &std::path::Path, at: u64) -> io::Result<fs::File> {
 	if let Some(folder) = path.parent() {
 		super::private_folder(folder)?;
 	}
-	let mut options = fs::OpenOptions::new();
-	options.write(true).create(true).truncate(false);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	let mut file = options.open(path)?;
+	super::private_file(path)?;
+	let mut file = fs::OpenOptions::new().write(true).open(path)?;
 	file.set_len(at)?;
 	file.seek(SeekFrom::Start(at))?;
 	Ok(file)

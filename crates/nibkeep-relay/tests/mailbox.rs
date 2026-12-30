@@ -1542,6 +1542,9 @@ fn the_endpoint_key_and_the_database_are_made_readable_by_their_owner_alone() {
 	let secret = mailbox::endpoint_secret(&folder).expect("makes it");
 	assert_eq!(mailbox::endpoint_secret(&folder).expect("reads it"), secret);
 	drop(mailbox::MailboxStore::open(&folder, Settings::default()).expect("opens"));
+	for name in [mailbox::ENDPOINT_KEY, mailbox::DATABASE] {
+		assert!(nibkeep_testkit::is_private(&folder.join(name)), "{name}");
+	}
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt as _;
@@ -1556,6 +1559,11 @@ fn the_endpoint_key_and_the_database_are_made_readable_by_their_owner_alone() {
 		assert_eq!(mode(mailbox::DATABASE), 0o600);
 		assert_eq!(mode(mailbox::BLOBS), 0o700);
 	}
+	// One that others can read is no secret any more, so the relay does not start with it.
+	nibkeep_testkit::let_others_read(&folder.join(mailbox::ENDPOINT_KEY));
+	let refused = mailbox::endpoint_secret(&folder).expect_err("others read it");
+	assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+	assert!(refused.to_string().contains("others can read"), "{refused}");
 }
 
 #[test]

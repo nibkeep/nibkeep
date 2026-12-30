@@ -893,15 +893,7 @@ fn private_folder(
 	let mut name = [0u8; 8];
 	rng.fill_bytes(&mut name);
 	let folder = parent.join(format!(".{what}-{}", super::hex(&name)));
-	#[cfg(unix)]
-	let builder = {
-		let mut builder = fs::DirBuilder::new();
-		std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-		builder
-	};
-	#[cfg(not(unix))]
-	let builder = fs::DirBuilder::new();
-	builder.create(&folder).map_err(NodeError::file(&folder))?;
+	nibkeep_drives::make_private_folder(&folder).map_err(NodeError::file(&folder))?;
 	Ok(folder)
 }
 

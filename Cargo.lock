@@ -3215,6 +3215,7 @@ dependencies = [
  "keyring-core",
  "nibkeep-base",
  "nibkeep-crypto",
+ "nibkeep-drives",
  "nibkeep-git",
  "nibkeep-import",
  "nibkeep-model",
@@ -3517,6 +3518,7 @@ dependencies = [
  "iroh-relay",
  "nibkeep-base",
  "nibkeep-crypto",
+ "nibkeep-drives",
  "nibkeep-log",
  "nibkeep-sync",
  "nibkeep-testkit",
@@ -3627,6 +3629,7 @@ dependencies = [
  "blake3",
  "nibkeep-base",
  "nibkeep-crypto",
+ "nibkeep-drives",
  "nibkeep-time",
  "rustix",
 ]

@@ -271,27 +271,23 @@ fn the_service_needs_a_library_and_its_key_file() {
 			"nibsync: --service needs the library, with --library FOLDER or NIBKEEP_LIBRARY, and its key file, with --key-file FILE or NIBKEEP_KEY_FILE\n"
 		);
 	}
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(&key, std::fs::Permissions::from_mode(0o644))
-			.expect("lets others read it");
-		let (code, said) = Service::start(&[
-			"--library",
-			library,
-			"--key-file",
-			key.to_str().expect("UTF-8"),
-		])
-		.end();
-		assert_eq!(code, Some(1), "{said}");
-		assert_eq!(
-			said,
-			format!(
-				"nibsync: others can read the key file {}; make it yours alone, such as with chmod 600\n",
-				key.display()
-			)
-		);
-	}
+	nibkeep_testkit::let_others_read(&key);
+	let (code, said) = Service::start(&[
+		"--library",
+		library,
+		"--key-file",
+		key.to_str().expect("UTF-8"),
+	])
+	.end();
+	assert_eq!(code, Some(1), "{said}");
+	assert_eq!(
+		said,
+		format!(
+			"nibsync: others can read the key file {}; {}\n",
+			key.display(),
+			nibkeep_drives::how_to_make_private(&key)
+		)
+	);
 }
 
 #[test]

@@ -94,13 +94,13 @@ fn a_secret_file_is_kept_while_the_secrets_are_locked_and_read_once_they_are_not
 	assert_eq!(written.kept.len(), 1);
 	assert_eq!(place.read(".env"), "TOKEN=two\n");
 	assert_eq!(all_held(&place)[0], "TOKEN=four\n");
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let file = fs::metadata(place.root.join(".env")).expect("is there");
-		assert_eq!(file.permissions().mode() & 0o077, 0, "only its owner reads");
-	}
-	let again = place.library.restore_save(&saves[1]).expect("restores");
+	assert!(nibkeep_testkit::is_private(&place.root.join(".env")));
+	let again = place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&saves[1])
+		.expect("restores");
 	assert_empty!(again.written);
 	// A commit makes them past, as of any file, and has the one it records.
 	place.commit(&Commit::new(Some("Two")));

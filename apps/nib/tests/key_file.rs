@@ -44,12 +44,7 @@ fn init_makes_the_key_file_which_then_unlocks_the_library() {
 			.all(|c| c.is_ascii_digit() || ('a'..='f').contains(&c)),
 		"{written:?}"
 	);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let mode = std::fs::metadata(&key).expect("reads").permissions().mode();
-		assert_eq!(mode & 0o777, 0o600, "readable by its owner alone");
-	}
+	assert!(nibkeep_testkit::is_private(&key));
 
 	assert!(
 		test.nib(&["--key-file", text(&key), "status"])

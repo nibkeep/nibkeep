@@ -160,14 +160,7 @@ fn key_command<E: Environment>(
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
 	let key = AuthorKey::generate(environment.rng());
-	let mut options = std::fs::OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::OpenOptionsExt;
-		options.mode(0o600);
-	}
-	let mut written = match options.open(file) {
+	let mut written = match nibkeep_drives::make_private_file(file) {
 		Ok(written) => written,
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
 			return Err(CliError::Exists(file.to_owned()));

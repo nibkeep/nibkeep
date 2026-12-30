@@ -308,13 +308,10 @@ impl MailboxStore {
 	) -> Result<Self, MailboxError> {
 		private_folder(folder)?;
 		private_folder(&folder.join(BLOBS))?;
-		// Readable by its owner alone, as SQLite gives its journal the database's permissions.
+		// Readable by its owner alone. SQLite gives its journal the database's permissions on
+		// Unix; on Windows the journal takes the folder's, which is private if this made it.
 		let path = folder.join(DATABASE);
-		let mut options = fs::OpenOptions::new();
-		options.append(true).create(true);
-		#[cfg(unix)]
-		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-		drop(options.open(&path)?);
+		private_file(&path)?;
 		let mut db = Connection::open(&path)?;
 		db.busy_timeout(BUSY_TIMEOUT)?;
 		rusqlite::vtab::array::load_module(&db)?;
@@ -590,25 +587,40 @@ impl MailboxStore {
 ///
 /// # Errors
 ///
-/// Returns an error if the file cannot be read or made, or does not hold 32 bytes.
+/// Returns an error if the file cannot be read or made, does not hold 32 bytes, or others may
+/// read it.
 pub fn endpoint_secret(folder: &Path) -> io::Result<[u8; 32]> {
 	private_folder(folder)?;
 	let path = folder.join(ENDPOINT_KEY);
-	let mut options = fs::OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	match options.open(&path) {
+	match nibkeep_drives::make_private_file(&path) {
 		Ok(mut file) => {
 			let mut secret = [0; 32];
-			getrandom::fill(&mut secret).map_err(io::Error::other)?;
-			file.write_all(&secret)?;
-			file.sync_all()?;
+			let written = getrandom::fill(&mut secret)
+				.map_err(io::Error::other)
+				.and_then(|()| file.write_all(&secret))
+				.and_then(|()| file.sync_all());
+			if let Err(error) = written {
+				// Else the next start would find a file that holds no key.
+				drop(file);
+				let _ = fs::remove_file(&path);
+				return Err(error);
+			}
 			Ok(secret)
 		}
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
 			let mut bytes = Vec::new();
-			fs::File::open(&path)?.read_to_end(&mut bytes)?;
+			let mut file = fs::File::open(&path)?;
+			if nibkeep_drives::others_may_open(&file)? {
+				return Err(io::Error::new(
+					io::ErrorKind::PermissionDenied,
+					format!(
+						"others can read {}; {}",
+						path.display(),
+						nibkeep_drives::how_to_make_private(&path)
+					),
+				));
+			}
+			file.read_to_end(&mut bytes)?;
 			bytes.try_into().map_err(|_| {
 				io::Error::new(
 					io::ErrorKind::InvalidData,
@@ -620,13 +632,31 @@ pub fn endpoint_secret(folder: &Path) -> io::Result<[u8; 32]> {
 	}
 }
 
-/// Makes a folder, readable by its owner alone where it is new.
+/// Makes a folder, with those above it that are missing, each readable by its owner alone
+/// where it is new.
 fn private_folder(folder: &Path) -> io::Result<()> {
-	let mut builder = fs::DirBuilder::new();
-	builder.recursive(true);
-	#[cfg(unix)]
-	std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-	builder.create(folder)
+	if folder.is_dir() {
+		return Ok(());
+	}
+	if let Some(above) = folder
+		.parent()
+		.filter(|above| !above.as_os_str().is_empty())
+	{
+		private_folder(above)?;
+	}
+	match nibkeep_drives::make_private_folder(folder) {
+		// Another program made it meanwhile.
+		Err(_) if folder.is_dir() => Ok(()),
+		made => made,
+	}
+}
+
+/// Makes an empty file, readable by its owner alone, unless a file is there.
+fn private_file(path: &Path) -> io::Result<()> {
+	match nibkeep_drives::make_private_file(path) {
+		Err(error) if error.kind() != io::ErrorKind::AlreadyExists => Err(error),
+		_ => Ok(()),
+	}
 }
 
 /// Bytes as lowercase hexadecimal, for file names.

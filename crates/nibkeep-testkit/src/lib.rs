@@ -231,27 +231,57 @@ pub fn copy_folder(from: &Path, to: &Path) {
 	}
 }
 
-/// Writes a file that nobody else may read, as a passphrase file must be: on Unix, readable
-/// and writable by its owner alone.
+/// Writes a file that nobody else may read, as a passphrase file must be, in place of one that
+/// is there.
 ///
 /// # Panics
 ///
 /// Panics if the file cannot be written.
 pub fn write_private(path: &Path, text: &str) {
 	use std::io::Write;
-	let mut options = std::fs::OpenOptions::new();
-	options.write(true).create(true).truncate(true);
-	// Private from the start, and private too if it was there before.
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	let mut file = options.open(path).expect("opens the file");
+	if path.exists() {
+		std::fs::remove_file(path).expect("removes the file that is there");
+	}
+	let mut file = nibkeep_drives::make_private_file(path).expect("makes the file");
+	file.write_all(text.as_bytes()).expect("writes the file");
+}
+
+/// Whether a file is its owner's alone.
+///
+/// # Panics
+///
+/// Panics if the file cannot be opened, or the system does not tell its rights.
+#[must_use]
+pub fn is_private(path: &Path) -> bool {
+	let file = std::fs::File::open(path).expect("opens the file");
+	!nibkeep_drives::others_may_open(&file).expect("the system tells the file's rights")
+}
+
+/// Lets the other users of the computer read a file.
+///
+/// # Panics
+///
+/// Panics if the system does not let the test give the right.
+pub fn let_others_read(path: &Path) {
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt;
-		file.set_permissions(std::fs::Permissions::from_mode(0o600))
-			.expect("makes it private");
+		std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o644))
+			.expect("lets others read it");
 	}
-	file.write_all(text.as_bytes()).expect("writes the file");
+	#[cfg(windows)]
+	{
+		let program = nibkeep_drives::system_folder()
+			.expect("Windows says it")
+			.join("icacls.exe");
+		// The group of users, by the name that every language of Windows has for it.
+		let done = std::process::Command::new(program)
+			.arg(path)
+			.args(["/grant", "*S-1-5-32-545:R"])
+			.output()
+			.expect("runs icacls");
+		assert!(done.status.success(), "{done:?}");
+	}
 }
 
 /// Whether any file under a directory, in the directories in it too, holds these bytes: to

@@ -65,13 +65,7 @@ impl Setup {
 		pair(&mut library, &agent.join(".nib"), &mut rng);
 		drop(library);
 		let passphrase_file = test.here.join("agent passphrase");
-		std::fs::write(&passphrase_file, "battery staple\n").expect("writes");
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt;
-			std::fs::set_permissions(&passphrase_file, std::fs::Permissions::from_mode(0o600))
-				.expect("makes it private");
-		}
+		nibkeep_testkit::write_private(&passphrase_file, "battery staple\n");
 		Self {
 			test,
 			user,
@@ -668,13 +662,7 @@ fn requests_that_the_server_cannot_serve_get_errors() {
 /// A file that gives the user's passphrase, readable by its owner alone.
 fn user_passphrase(setup: &Setup) -> PathBuf {
 	let file = setup.test.here.join("user passphrase");
-	std::fs::write(&file, "correct horse\n").expect("writes");
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600))
-			.expect("makes it private");
-	}
+	nibkeep_testkit::write_private(&file, "correct horse\n");
 	file
 }
 

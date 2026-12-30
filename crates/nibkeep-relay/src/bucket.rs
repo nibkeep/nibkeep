@@ -272,7 +272,7 @@ impl BucketKeys {
 	}
 
 	/// The keys in the file at `path`: the access key's ID on its first line, and its secret
-	/// on its second. On Unix, the file must be readable by its owner alone, as other users
+	/// on its second. The file must be readable by its owner alone, as other users
 	/// of the server could otherwise read the secret.
 	///
 	/// # Errors
@@ -290,14 +290,11 @@ impl BucketKeys {
 		// Of the file once open, so that what is read is what was looked at.
 		let mut file = std::fs::File::open(path).map_err(cannot)?;
 		let metadata = file.metadata().map_err(cannot)?;
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt as _;
-			if metadata.permissions().mode() & 0o077 != 0 {
-				return Err(format!(
-					"{shown} holds the bucket's secret, but other users may read it: chmod 600 {shown}"
-				));
-			}
+		if nibkeep_drives::others_may_open(&file).map_err(cannot)? {
+			return Err(format!(
+				"{shown} holds the bucket's secret, but other users may read it: {}",
+				nibkeep_drives::how_to_make_private(path)
+			));
 		}
 		if !metadata.is_file() {
 			return Err(no_file());

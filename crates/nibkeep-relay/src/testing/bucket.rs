@@ -119,12 +119,10 @@ impl FakeBucket {
 	///
 	/// If the file cannot be written.
 	pub fn write_keys(&self, path: &Path) -> io::Result<()> {
-		let mut options = std::fs::OpenOptions::new();
-		options.write(true).create(true).truncate(true);
-		#[cfg(unix)]
-		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-		options
-			.open(path)?
+		if path.exists() {
+			std::fs::remove_file(path)?;
+		}
+		nibkeep_drives::make_private_file(path)?
 			.write_all(format!("{KEY_ID}\n{SECRET}\n").as_bytes())
 	}
 
