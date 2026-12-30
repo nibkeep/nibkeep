@@ -31,7 +31,7 @@ enum Deed {
 	PurgesOldAddress,
 	PurgesPhone,
 	PurgesPassword,
-	/// Purges the current addresses, the phone number and the password.
+	/// Purges every value that is current.
 	PurgesAll,
 	/// Restores everything that is purged.
 	Restores,
