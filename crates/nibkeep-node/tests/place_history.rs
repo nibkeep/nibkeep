@@ -1422,9 +1422,17 @@ fn revert_keeps_an_executable_bit_that_a_later_revision_set_and_refuses_one_not_
 		.restore_in_folder(personal, folder, "run.sh", FolderPoint::Revision(edit))
 		.expect("restores");
 	assert_eq!(read(&root, "run.sh"), "two\n");
-	let save = library.save(restored.kept[0].1).expect("is kept");
+	let save = library
+		.saves()
+		.expect("the person's")
+		.get(restored.kept[0].1)
+		.expect("is kept");
 	assert!(!save.executable, "the edit's bit stays with it");
-	library.restore_save(&save).expect("restores");
+	library
+		.saves()
+		.expect("the person's")
+		.restore(&save)
+		.expect("restores");
 	let mode = fs::metadata(root.join("run.sh"))
 		.expect("reads")
 		.permissions()

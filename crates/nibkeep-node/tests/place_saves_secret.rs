@@ -40,7 +40,11 @@ fn save(place: &mut Place, content: &str) {
 }
 
 fn held(library: &Library, save: &Save) -> String {
-	let held = library.open_secret_save(save).expect("opens");
+	let held = library
+		.saves()
+		.expect("the person's")
+		.open_secret(save)
+		.expect("opens");
 	String::from_utf8(held.to_vec()).expect("text")
 }
 
@@ -66,30 +70,56 @@ fn a_secret_file_is_kept_while_the_secrets_are_locked_and_read_once_they_are_not
 	assert!(saves[0].entity.is_some());
 	assert_eq!(saves[0].from.len(), 1);
 	for refused in [
-		place.library.open_secret_save(&saves[1]).map(drop),
-		place.library.restore_save(&saves[1]).map(drop),
+		place
+			.library
+			.saves()
+			.expect("the person's")
+			.open_secret(&saves[1])
+			.map(drop),
+		place
+			.library
+			.saves()
+			.expect("the person's")
+			.restore(&saves[1])
+			.map(drop),
 	] {
 		assert!(
 			matches!(refused, Err(NodeError::SecretsLocked)),
 			"{refused:?}"
 		);
 	}
-	assert!(place.library.open_save(&saves[1]).is_err());
+	assert!(
+		place
+			.library
+			.saves()
+			.expect("the person's")
+			.open(&saves[1])
+			.is_err()
+	);
 	// Nothing shows what it holds but by saying that it changed.
 	let shown = (place.library)
-		.save_diff((&saves[1], Some(&saves[0])), (true, 3))
+		.saves()
+		.expect("the person's")
+		.diff((&saves[1], Some(&saves[0])), (true, 3))
 		.expect("compares");
 	assert!(shown[0].secret && shown[0].patch.is_none());
 	place.library.unlock_secrets(&SECRETS).expect("unlocks");
 	assert_eq!(all_held(&place), ["TOKEN=three\n", "TOKEN=two\n"]);
 	let shown = (place.library)
-		.save_diff((&saves[1], Some(&saves[0])), (true, 0))
+		.saves()
+		.expect("the person's")
+		.diff((&saves[1], Some(&saves[0])), (true, 0))
 		.expect("compares");
 	let patch = shown[0].patch.as_deref().expect("a patch");
 	assert!(patch.ends_with("\n-TOKEN=two\n+TOKEN=three\n"), "{patch}");
 	// It goes back, and what it writes over is kept.
 	place.write(".env", "TOKEN=four\n");
-	let written = place.library.restore_save(&saves[1]).expect("restores");
+	let written = place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&saves[1])
+		.expect("restores");
 	assert_eq!(written.written, [".env"]);
 	assert_eq!(written.kept.len(), 1);
 	assert_eq!(place.read(".env"), "TOKEN=two\n");
@@ -122,7 +152,12 @@ fn a_new_secret_file_is_kept_sealed_also_when_it_is_written_over() {
 	assert_eq!(secret[0].path, "keys/own.txt");
 	// The copy that a save is written over is not looked at by a status first.
 	place.write("keys/own.txt", "the second key\n");
-	place.library.restore_save(&secret[0]).expect("restores");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&secret[0])
+		.expect("restores");
 	assert_eq!(place.read("keys/own.txt"), "the first key\n");
 	let saves = list(&place.library, place.folder);
 	assert!(is_secret(&&saves[0]), "{:?}", saves[0]);
@@ -198,4 +233,24 @@ fn a_purge_taken_in_with_the_secrets_locked_takes_all_that_may_hold_it() {
 		.collect();
 	assert_eq!(secret, ["TOKEN=three\n"]);
 	assert_eq!(saves.len(), 2);
+}
+
+/// A program may have unlocked them for the person before it serves a client.
+#[test]
+fn an_ai_client_never_has_the_secrets_of_the_library_that_it_works_on() {
+	let mut place = with_secret("secrets of an AI client", "TOKEN=one\n");
+	let personal = place.library.personal_space();
+	assert!(place.library.secrets_unlocked(personal));
+	let key = Library::secrets_key(place.library.directory(), &SECRETS).expect("opens");
+	(place.library.enable_ai_agents(&mut place.rng)).expect("allows");
+	(place.library)
+		.act_as_ai_agent("a client", now() + 9_000, &mut place.rng)
+		.expect("acts");
+	assert!(!place.library.secrets_unlocked(personal));
+	assert!(matches!(
+		place.library.unlock_secrets_with(&key),
+		Err(NodeError::AiAgentMayNot(_))
+	));
+	assert!(!place.library.unlock_kept_secrets().expect("reads"));
+	assert!(!place.library.secrets_unlocked(personal));
 }

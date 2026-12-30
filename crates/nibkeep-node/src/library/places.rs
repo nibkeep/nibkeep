@@ -35,6 +35,7 @@ mod update;
 mod walk;
 mod write;
 
+pub use saves::KeptSaves;
 pub(super) use state::LogChanges;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -260,7 +261,7 @@ pub struct PlaceStatus {
 	/// out whole is, though the space holds files in it, which stay among the others.
 	pub ignored: Vec<String>,
 	/// The edits that this device could not keep by itself, by path, with why
-	/// ([`Library::saves_in_folder`]).
+	/// ([`KeptSaves::in_folder`]).
 	pub not_kept: Vec<(String, String)>,
 }
 
@@ -1098,8 +1099,9 @@ impl Library {
 	/// [`NodeError::PlaceGone`] if its place is gone; [`NodeError::SecretsNeeded`] if a change
 	/// of a secret file needs the secrets, locked or not set up, and the errors of setting up
 	/// a shared space's secrets for its first secret file, such as [`NodeError::AdminsOnly`]
-	/// or [`NodeError::SpaceSecretsElsewhere`], unless the commit leaves such changes; and an
-	/// error if a file cannot be read or the changes saved.
+	/// or [`NodeError::SpaceSecretsElsewhere`], unless the commit leaves such changes;
+	/// [`NodeError::AiAgentMayNot`] if the library acts as an AI client, as what the person has
+	/// not committed is theirs; and an error if a file cannot be read or the changes saved.
 	pub fn commit_place(
 		&mut self,
 		space: SpaceId,
@@ -1108,6 +1110,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Committed, NodeError> {
+		self.check_reads_saves()?;
 		self.check_not_revoked(space)?;
 		let _locked = self.lock_places()?;
 		let Kept {

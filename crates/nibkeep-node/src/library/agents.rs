@@ -192,7 +192,8 @@ impl Library {
 
 	/// Acts as the AI client named `name` from now on, for as long as the library is open:
 	/// its key signs every change, the library refuses what an AI agent may not do, and it
-	/// keeps only the personal space, so that nothing reads another. The client's key is made
+	/// keeps only the personal space, so that nothing reads another, and locks the secrets, which
+	/// stay locked. The client's key is made
 	/// the first time, and listed by this replica.
 	///
 	/// # Errors
@@ -257,6 +258,7 @@ impl Library {
 			self.commit(personal, operations, wall_millis, rng)?;
 		}
 		drop(lock);
+		self.lock_secrets();
 		self.spaces.retain(|&space, _| space == personal);
 		self.chosen = None;
 		self.acting = Some(Acting {

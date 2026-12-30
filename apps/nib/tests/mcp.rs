@@ -1251,7 +1251,10 @@ fn nib_mcp_reads_no_save_of_the_persons() {
 			.and_then(|file| file.set_modified(rested))
 			.expect("ages");
 		library.place_status(personal, folder).expect("tells");
-		let saves = library.saves_in_folder(personal, folder).expect("lists");
+		let saves = library
+			.saves()
+			.and_then(|saves| saves.in_folder(personal, folder));
+		let saves = saves.expect("lists");
 		save = format!("save:{}", saves[0].id);
 	});
 	let mut server = serves_the_person(&mut setup);

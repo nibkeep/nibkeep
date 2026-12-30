@@ -1063,42 +1063,6 @@ fn nibignore_leaves_out_what_git_would_and_nothing_else() {
 		return;
 	};
 	assert!(version.status.success());
-	let rules = [
-		(
-			"",
-			"*.log\n!keep.log\nbuild/\n/root-only.txt\ndocs/**/*.tmp\n**/cache\na?c.txt\n[ab]*.bak\n\\#hash.txt\nspaced\\ \n",
-		),
-		("sub/", "*.md\n!README.md\n/local.txt\n"),
-	];
-	let files = [
-		"keep.log",
-		"other.log",
-		"build/out.o",
-		"src/build/out.o",
-		"root-only.txt",
-		"src/root-only.txt",
-		"docs/a/b/c.tmp",
-		"docs/c.tmp",
-		"other/c.tmp",
-		"x/cache/file",
-		"cache/file",
-		"abc.txt",
-		"axc.txt",
-		"abbc.txt",
-		"a1.bak",
-		"b2.bak",
-		"c3.bak",
-		"#hash.txt",
-		"spaced ",
-		"spaced",
-		"sub/notes.md",
-		"sub/README.md",
-		"sub/local.txt",
-		"sub/deeper/local.txt",
-		"sub/deeper/other.md",
-		".hidden/file",
-		"plain.txt",
-	];
 	let tree_root = scratch("nibignore like git, place");
 	let git_root = scratch("nibignore like git, git");
 	for (folder, rule) in RULES {

@@ -20,6 +20,7 @@ use nibkeep_store::{
 	StoreError,
 };
 
+use super::KeptSaves;
 use crate::NodeError;
 use crate::library::places::index::SecretVersions;
 use crate::library::places::paths::is_safe_path;
@@ -702,126 +703,6 @@ impl Library {
 		Ok(())
 	}
 
-	/// What the user's other devices hold in their places of a folder that no commit recorded, as
-	/// far as each told this one: of each path the last save, the newest first. A device that
-	/// broke told it before; one that works tells it as it syncs, until it is committed there.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
-	/// the folder is unknown, or the drafts cannot be read.
-	pub fn saves_on_other_devices(
-		&self,
-		space: SpaceId,
-		folder: nibkeep_base::EntityId,
-	) -> Result<Vec<Save>, NodeError> {
-		self.check_reads_saves()?;
-		let own = self.replica.signing.id();
-		let state = self.space(space)?.stored.log().state();
-		let folder = state.canonical(folder)?;
-		let mut saves = Vec::new();
-		for kept in self.records_of_drafts()? {
-			if kept.of.space != space || kept.of.replica == own {
-				continue;
-			}
-			let of = kept.of;
-			let drafts = self.told(kept)?.map_or_default(|told| told.drafts);
-			for draft in drafts {
-				if is_safe_path(&draft.path) && state.canonical(draft.folder)? == folder {
-					let folder = Save {
-						folder,
-						..as_save(of, &draft)
-					};
-					saves.push(folder);
-				}
-			}
-		}
-		saves.sort_by_key(|save| (std::cmp::Reverse(save.kept_at), save.device, save.id));
-		Ok(saves)
-	}
-
-	/// The devices that told this one of drafts of a space that this library has open, by the
-	/// keys of their replicas, but itself.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
-	/// the drafts cannot be read.
-	pub fn devices_with_saves(&self) -> Result<BTreeSet<KeyId>, NodeError> {
-		self.check_reads_saves()?;
-		let own = self.replica.signing.id();
-		Ok((self.records_of_drafts()?.into_iter())
-			.filter(|kept| self.spaces.contains_key(&kept.of.space))
-			.map(|kept| kept.of.replica)
-			.filter(|replica| *replica != own)
-			.collect())
-	}
-
-	/// One of the saves that another of the user's devices told of, by the key of its replica.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSaveOf`] if it told of none such, or tells of it no more, or it is
-	/// of a space that this library does not have open, [`NodeError::AiAgentMayNot`] if the
-	/// library acts as an AI client, and an error if the drafts cannot be read.
-	pub fn save_of(&self, device: KeyId, id: SaveId) -> Result<Save, NodeError> {
-		self.check_reads_saves()?;
-		for kept in self.records_of_drafts()? {
-			if kept.of.replica != device || !self.spaces.contains_key(&kept.of.space) {
-				continue;
-			}
-			let of = kept.of;
-			let drafts = self.told(kept)?.map_or_default(|told| told.drafts);
-			let found = (drafts.iter())
-				.find(|draft| draft.number == id.number() && is_safe_path(&draft.path));
-			if let Some(draft) = found {
-				let state = self.space(of.space)?.stored.log().state();
-				return Ok(Save {
-					folder: state.canonical(draft.folder)?,
-					..as_save(of, draft)
-				});
-			}
-		}
-		Err(NodeError::NoSaveOf(id))
-	}
-
-	/// Deletes saves that other devices told of, here and, as they sync, on the user's others. A
-	/// device that still has such a save tells of it again.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSaveOf`] if one of them is not kept, and deletes none then,
-	/// [`NodeError::AiAgentMayNot`] if this replica is an AI agent's, and an error if the drafts
-	/// cannot be read or written.
-	pub fn delete_saves_of_others(
-		&self,
-		saves: &[(KeyId, SaveId)],
-		rng: &mut impl CryptoRng,
-	) -> Result<(), NodeError> {
-		self.check_not_ai_agent("delete the saves of other devices")?;
-		let mut going: BTreeMap<DraftsOf, BTreeSet<u64>> = BTreeMap::new();
-		for &(device, id) in saves {
-			let save = self.save_of(device, id)?;
-			let of = DraftsOf {
-				space: save.space,
-				replica: device,
-			};
-			going.entry(of).or_default().insert(id.number());
-		}
-		for kept in self.records_of_drafts()? {
-			let Some(numbers) = going.get(&kept.of) else {
-				continue;
-			};
-			if let Some(told) = self.told(kept)? {
-				let mut left = told.drafts;
-				left.retain(|draft| !numbers.contains(&draft.number));
-				let issued = told.record.issued().saturating_add(1);
-				self.issue_drafts(told.record.of(), (issued, &left), Vec::new(), rng)?;
-			}
-		}
-		Ok(())
-	}
-
 	/// A reader of what a save of a file holds that another device told of; `None` if its part has
 	/// not come, or it is told of no more.
 	pub(super) fn open_draft(
@@ -849,6 +730,124 @@ impl Library {
 		};
 		let reader = BlobReader::new(&part.key, *content, bytes).map_err(StoreError::Io)?;
 		Ok(Some(reader))
+	}
+}
+
+impl KeptSaves<'_> {
+	/// What the user's other devices hold in their places of a folder that no commit recorded, as
+	/// far as each told this one: of each path the last save, the newest first. A device that
+	/// broke told it before; one that works tells it as it syncs, until it is committed there.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the folder is unknown, or the drafts cannot be read.
+	pub fn on_other_devices(
+		&self,
+		space: SpaceId,
+		folder: nibkeep_base::EntityId,
+	) -> Result<Vec<Save>, NodeError> {
+		let own = self.library.replica.signing.id();
+		let state = self.library.space(space)?.stored.log().state();
+		let folder = state.canonical(folder)?;
+		let mut saves = Vec::new();
+		for kept in self.library.records_of_drafts()? {
+			if kept.of.space != space || kept.of.replica == own {
+				continue;
+			}
+			let of = kept.of;
+			let drafts = self.library.told(kept)?.map_or_default(|told| told.drafts);
+			for draft in drafts {
+				if is_safe_path(&draft.path) && state.canonical(draft.folder)? == folder {
+					let folder = Save {
+						folder,
+						..as_save(of, &draft)
+					};
+					saves.push(folder);
+				}
+			}
+		}
+		saves.sort_by_key(|save| (std::cmp::Reverse(save.kept_at), save.device, save.id));
+		Ok(saves)
+	}
+
+	/// The devices that told this one of drafts of a space that this library has open, by the
+	/// keys of their replicas, but itself.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the drafts cannot be read.
+	pub fn devices(&self) -> Result<BTreeSet<KeyId>, NodeError> {
+		let own = self.library.replica.signing.id();
+		Ok((self.library.records_of_drafts()?.into_iter())
+			.filter(|kept| self.library.spaces.contains_key(&kept.of.space))
+			.map(|kept| kept.of.replica)
+			.filter(|replica| *replica != own)
+			.collect())
+	}
+
+	/// One of the saves that another of the user's devices told of, by the key of its replica.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSaveOf`] if it told of none such, or tells of it no more, or it is of
+	/// a space that this library does not have open, and an error if the drafts cannot be read.
+	pub fn of_device(&self, device: KeyId, id: SaveId) -> Result<Save, NodeError> {
+		for kept in self.library.records_of_drafts()? {
+			if kept.of.replica != device || !self.library.spaces.contains_key(&kept.of.space) {
+				continue;
+			}
+			let of = kept.of;
+			let drafts = self.library.told(kept)?.map_or_default(|told| told.drafts);
+			let found = (drafts.iter())
+				.find(|draft| draft.number == id.number() && is_safe_path(&draft.path));
+			if let Some(draft) = found {
+				let state = self.library.space(of.space)?.stored.log().state();
+				return Ok(Save {
+					folder: state.canonical(draft.folder)?,
+					..as_save(of, draft)
+				});
+			}
+		}
+		Err(NodeError::NoSaveOf(id))
+	}
+
+	/// Deletes saves that other devices told of, here and, as they sync, on the user's others. A
+	/// device that still has such a save tells of it again.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSaveOf`] if one of them is not kept, and deletes none then,
+	/// [`NodeError::AiAgentMayNot`] if this replica is an AI agent's, and an error if the drafts
+	/// cannot be read or written.
+	pub fn delete_on_other_devices(
+		&self,
+		saves: &[(KeyId, SaveId)],
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		self.library
+			.check_not_ai_agent("delete the saves of other devices")?;
+		let mut going: BTreeMap<DraftsOf, BTreeSet<u64>> = BTreeMap::new();
+		for &(device, id) in saves {
+			let save = self.of_device(device, id)?;
+			let of = DraftsOf {
+				space: save.space,
+				replica: device,
+			};
+			going.entry(of).or_default().insert(id.number());
+		}
+		for kept in self.library.records_of_drafts()? {
+			let Some(numbers) = going.get(&kept.of) else {
+				continue;
+			};
+			if let Some(told) = self.library.told(kept)? {
+				let mut left = told.drafts;
+				left.retain(|draft| !numbers.contains(&draft.number));
+				let issued = told.record.issued().saturating_add(1);
+				self.library
+					.issue_drafts(told.record.of(), (issued, &left), Vec::new(), rng)?;
+			}
+		}
+		Ok(())
 	}
 }
 

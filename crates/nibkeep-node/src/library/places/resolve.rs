@@ -153,13 +153,15 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::SecretsLocked`] if it is of a secret file and the secrets are
-	/// locked, and an error if the space or the index cannot be read.
+	/// locked, [`NodeError::AiAgentMayNot`] if the library acts as an AI client, as this copy's
+	/// stage may be in no commit, and an error if the space or the index cannot be read.
 	pub fn place_stages(
 		&self,
 		space: SpaceId,
 		folder: EntityId,
 		path: &str,
 	) -> Result<Option<PlaceStages>, NodeError> {
+		self.check_reads_saves()?;
 		let index = self.index()?;
 		let mut conflicts = index.conflicts(folder)?;
 		if conflicts.is_empty() {

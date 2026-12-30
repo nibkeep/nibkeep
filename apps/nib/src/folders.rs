@@ -1475,7 +1475,7 @@ fn restore_save(
 	json: bool,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
-	let written = library.restore_save(save)?;
+	let written = library.saves()?.restore(save)?;
 	let is_there = written.written.is_empty() && written.skipped.is_empty();
 	if is_there && !json {
 		let name = saves::Devices::of(library)?.name(save);

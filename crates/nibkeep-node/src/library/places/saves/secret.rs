@@ -13,6 +13,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::{EncryptionKey, SealedMessage, Zeroizing};
 use nibkeep_store::{Keeping, Kept, Save, Saved, StoreError, ToKeep};
 
+use super::KeptSaves;
 use crate::NodeError;
 use crate::library::Library;
 
@@ -56,19 +57,7 @@ impl Library {
 		Ok(roster.secrets_encryption_of(self.info.replica).cloned())
 	}
 
-	/// What a save of a secret file holds, with the secrets unlocked.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSave`] if it is of no secret file, or is not kept any more;
-	/// [`NodeError::SecretsLocked`] if the secrets are locked; [`NodeError::SealedBefore`] if
-	/// they were set up anew since it was kept; and an error if it cannot be read.
-	pub fn open_secret_save(&self, save: &Save) -> Result<Zeroizing<Vec<u8>>, NodeError> {
-		let _locked = self.lock_places()?;
-		self.secret_in(save)
-	}
-
-	/// What a save of a secret file holds, as [`Library::open_secret_save`] tells it to a caller
+	/// What a save of a secret file holds, as [`KeptSaves::open_secret`] tells it to a caller
 	/// that holds the lock of the places.
 	pub(super) fn secret_in(&self, save: &Save) -> Result<Zeroizing<Vec<u8>>, NodeError> {
 		let Saved::Secret { sealed } = &save.saved else {
@@ -102,5 +91,19 @@ impl Library {
 				})
 				.transpose()
 		})?)
+	}
+}
+
+impl KeptSaves<'_> {
+	/// What a save of a secret file holds, with the secrets unlocked.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if it is of no secret file, or is not kept any more;
+	/// [`NodeError::SecretsLocked`] if the secrets are locked; [`NodeError::SealedBefore`] if
+	/// they were set up anew since it was kept; and an error if it cannot be read.
+	pub fn open_secret(&self, save: &Save) -> Result<Zeroizing<Vec<u8>>, NodeError> {
+		let _locked = self.library.lock_places()?;
+		self.library.secret_in(save)
 	}
 }

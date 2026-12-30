@@ -1191,8 +1191,12 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns an error if the library has no secrets compartment, `key` does not open it, as
-	/// when another program protected it anew since, or the key file cannot be read.
+	/// when another program protected it anew since, or the key file cannot be read, and
+	/// [`NodeError::AiAgentMayNot`] if the library acts as an AI client.
 	pub fn unlock_secrets_with(&mut self, key: &CompartmentKey) -> Result<(), NodeError> {
+		if self.acting.is_some() {
+			return Err(NodeError::AiAgentMayNot("unlock secrets"));
+		}
 		// Another program may have given the library its secrets keys since it was opened.
 		let keys = self.key_file_on_disk()?.secrets(key)?;
 		self.open_secrets(&keys)?;

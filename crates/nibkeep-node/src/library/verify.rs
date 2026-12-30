@@ -32,16 +32,16 @@ pub struct Report {
 	pub saves: SavesReport,
 }
 
-/// What checking the kept saves found ([`Library::saves_in_folder`]).
+/// What checking the kept saves found ([`KeptSaves::in_folder`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavesReport {
 	/// How many were read in full, those of secret files as they are sealed.
 	pub checked: usize,
 	/// Those that do not come back as they were. No other device has them. They stay until they
-	/// are deleted ([`Library::delete_saves`]).
+	/// are deleted ([`KeptSaves::delete`]).
 	pub damaged: Vec<Save>,
 	/// How many contents were read of what the user's devices told each other that they have not
-	/// committed ([`Library::saves_on_other_devices`]).
+	/// committed ([`KeptSaves::on_other_devices`]).
 	pub of_drafts: usize,
 	/// How many of those were damaged. They went, and come again as this device syncs.
 	pub drafts_damaged: usize,

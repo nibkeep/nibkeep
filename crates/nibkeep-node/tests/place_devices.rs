@@ -302,8 +302,15 @@ fn a_restore_of_a_file_that_differed_where_the_folder_was_written_keeps_it() {
 		.restore_in_folder(personal, folder, "notes.md", FolderPoint::Now)
 		.expect("restores");
 	assert_eq!(read(&on_desk, "notes.md"), "notes\n");
-	let save = desk.save(restored.kept[0].1).expect("is kept");
-	desk.restore_save(&save).expect("restores");
+	let save = desk
+		.saves()
+		.expect("the person's")
+		.get(restored.kept[0].1)
+		.expect("is kept");
+	desk.saves()
+		.expect("the person's")
+		.restore(&save)
+		.expect("restores");
 	assert_eq!(read(&on_desk, "notes.md"), "my own notes\n");
 }
 

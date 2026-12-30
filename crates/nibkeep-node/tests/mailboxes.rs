@@ -229,9 +229,12 @@ fn drafts_go_to_no_mailbox() {
 	devices.status(LAPTOP);
 	let told = |devices: &Devices| {
 		let desk = &devices.libraries[DESK];
-		(desk.saves_on_other_devices(desk.personal_space(), devices.folder))
-			.expect("lists")
-			.len()
+		(desk
+			.saves()
+			.expect("the person's")
+			.on_other_devices(desk.personal_space(), devices.folder))
+		.expect("lists")
+		.len()
 	};
 	for (syncs, comes) in [(false, 0), (true, 1)] {
 		if syncs {
