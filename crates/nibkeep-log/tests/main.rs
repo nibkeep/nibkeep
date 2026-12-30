@@ -20,4 +20,5 @@ mod roles;
 mod scenarios;
 mod secrets;
 mod shared_groups;
+mod small_cases;
 mod storage;
