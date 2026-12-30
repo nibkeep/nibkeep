@@ -669,6 +669,59 @@ fn what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_adm
 }
 
 #[test]
+fn only_an_admins_own_device_accepts_what_was_set_aside() {
+	// The partner has two devices, and the fifth is the founder's AI agent.
+	let mut family = Family::new(
+		"forged acceptance",
+		&[FOUNDER, PARTNER, SISTER, PARTNER, FOUNDER],
+	);
+	family.invite(0, 1, ADMIN);
+	family.invite(0, 2, EDITOR);
+	family.allow_ai_agents(0, true);
+	let operations = family.ai_listing(4);
+	let ai_agent = family.commit(0, operations);
+	family.sync_all();
+	let second = family.list(1, 3);
+	family.sync_all();
+	assert!(family.counts(&ai_agent) && family.counts(&second));
+	// The founder makes the partner a viewer, while the partner captions, not knowing.
+	let demoting = family.give_role(0, PARTNER, VIEWER);
+	let (unknowing, _) = family.caption(1, "meanwhile");
+	family.sync_all();
+	assert!(family.counts(&demoting));
+	assert!(!family.counts(&unknowing));
+	// The sister, an editor, the founder's AI agent and the partner's other device sign that
+	// they accept it: as if they knew of nothing since, so that the partner's is still an
+	// admin's by what it builds on, and knowing everything. None of it counts.
+	let accepting = |family: &mut Family, by: usize| {
+		let record = family.record(by);
+		let accepted = Value::Text(unknowing.id().to_string());
+		vec![family.assert(record, fields::ACCEPTED, accepted)]
+	};
+	for by in [2, 4, 3] {
+		let operations = accepting(&mut family, by);
+		let unknowingly = forged(&mut family, by, unknowing.id(), operations);
+		let operations = accepting(&mut family, by);
+		let (wall, keys) = (family.tick(), family.keys.clone());
+		let governing = nibkeep_log::Kind::Governing;
+		let knowingly =
+			family.devices[by].forge_on_heads(&keys, governing, operations, wall, &mut family.rng);
+		family.sync_all();
+		for forgery in [&unknowingly, &knowingly] {
+			assert!(!family.counts(forgery), "device {by} accepts nothing");
+		}
+		assert!(!family.counts(&unknowing), "accepted by device {by}");
+	}
+	nibkeep_testkit::assert_empty!(family.captions());
+	// The founder's own device accepts it.
+	let operations = accepting(&mut family, 0);
+	let by_founder = family.commit(0, operations);
+	family.sync_all();
+	assert!(family.counts(&by_founder) && family.counts(&unknowing));
+	assert_eq!(family.captions(), ["meanwhile"]);
+}
+
+#[test]
 fn of_two_admins_who_demote_each_other_the_senior_stays() {
 	let mut family = family("two admins");
 	family.give_role(0, PARTNER, ADMIN);
