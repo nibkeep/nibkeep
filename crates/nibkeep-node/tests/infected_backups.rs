@@ -78,6 +78,10 @@ fn documents(name: &str) -> PathBuf {
 }
 
 #[test]
+#[cfg_attr(
+	target_os = "ios",
+	ignore = "iOS lists no mounts to look for a backup on: backups from a phone are on Android alone"
+)]
 fn a_backup_folder_that_another_device_names_is_looked_for_only_below_drives() {
 	let mut devices = Devices::new("infected backup path", false);
 	let laptop = devices.pair("laptop", None);
