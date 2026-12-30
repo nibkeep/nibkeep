@@ -142,6 +142,92 @@ fn secret_values_are_never_typed_on_the_command_line() {
 }
 
 #[test]
+fn a_secret_that_its_field_does_not_take_is_in_no_error_and_nothing_printed() {
+	let mut test = library("nib secret not taken");
+	test.nib(&[
+		"type",
+		"add",
+		"vault",
+		"title:text",
+		"count:integer:secret",
+		"flag:boolean:secret",
+		"day:date:secret",
+		"other:reference:secret",
+		"file:blob:secret",
+		"amount:decimal:secret",
+		"weight:quantity:secret",
+		"key:bytes:secret",
+		"note:text:secret",
+	])
+	.expect("adds the type");
+	test.nib(&["new", "vault", "title=Vault"]).expect("adds");
+	test.nib(&["new", "std.login", "name=Bank"]).expect("adds");
+	test.answer(&["tr0ub4dor", "tr0ub4dor", "s3ntinel-n0te", "s3ntinel-n0te"]);
+	test.nib(&["secret", "set", "Vault", "note"])
+		.expect("sets the first, and the secrets up");
+	let mut refused = |arguments: &[&str], typed: &[&'static str]| {
+		test.passphrases.clear();
+		test.answer(&["tr0ub4dor"]);
+		test.answer(typed);
+		let (printed, result) = test.nib_printing(arguments);
+		let Err(error) = result else {
+			panic!("{arguments:?} takes {typed:?}");
+		};
+		assert!(test.passphrases.is_empty(), "{error}: it was not typed");
+		let mut said = vec![printed, error.to_string(), format!("{error:?}")];
+		let mut source = std::error::Error::source(&error);
+		while let Some(error) = source {
+			said.extend([error.to_string(), format!("{error:?}")]);
+			source = error.source();
+		}
+		said.extend(test.notes.iter().chain(&test.questions).cloned());
+		for said in said {
+			for typed in typed {
+				assert!(!said.contains(typed), "{arguments:?}: {said}");
+			}
+		}
+	};
+	for (entity, field, typed) in [
+		("Vault", "count", "s3ntinel"),
+		("Vault", "count", "31415926535897932384626433832795"),
+		("Vault", "flag", "s3ntinel"),
+		("Vault", "day", "s3ntinel"),
+		("Vault", "day", "2026-13-3141"),
+		("Vault", "other", "s3ntinel"),
+		("Vault", "file", "s3ntinel"),
+		("Vault", "file", "blake3:31415926"),
+		("Vault", "amount", "s3ntinel"),
+		("Vault", "weight", "s3ntinel"),
+		("Vault", "weight", "31.4159265"),
+		("Vault", "key", "s3ntinel!"),
+		// Of a length that no bytes have in base64.
+		("Vault", "key", "s3ntinel1"),
+		("Bank", "std.one-time-code", "s3ntinel-0189"),
+	] {
+		refused(&["secret", "set", entity, field], &[typed, typed]);
+	}
+	let json = ["--json", "secret", "set", "Vault", "count"];
+	refused(&json, &["s3ntinel", "s3ntinel"]);
+	for (field, typed) in [("count", "s3ntinel"), ("key", "s3ntinel1")] {
+		refused(&["secret", "purge", "Vault", field], &[typed]);
+	}
+	refused(
+		&["secret", "set", "Vault", "note"],
+		&["s3ntinel-one", "s3ntinel-two"],
+	);
+	// What is set already, and is no key of one-time codes, as base32 has no 0.
+	test.answer(&["tr0ub4dor"]);
+	let error = test
+		.nib(&["secret", "code", "Vault", "note"])
+		.expect_err("makes no code");
+	assert!(!format!("{error} {error:?}").contains("s3ntinel"));
+	// Every one was refused, so the vault holds the first alone.
+	let shown = test.nib(&["show", "Vault"]).expect("shows");
+	let secrets = shown.lines().filter(|line| line.contains("secret")).count();
+	assert_eq!(secrets, 1, "{shown}");
+}
+
+#[test]
 fn secret_values_are_purged_after_their_passphrase_and_never_exported() {
 	let mut test = with_login("nib secret purged");
 	test.answer(&["tr0ub4dor", "tr0ub4dor", "hunter2", "hunter2"]);

@@ -140,6 +140,76 @@ fn secret_values_open_only_with_the_secrets_passphrase() {
 }
 
 #[test]
+fn no_error_shows_a_secret_value_that_is_refused() {
+	let mut rng = TestRng::new("secrets in errors");
+	let (_, mut library, login) = with_login("secrets in errors", &mut rng);
+	let personal = library.personal_space();
+	let password = field("local.password");
+	let secret = || text("s3ntinel");
+	let mut at = now() + 1_000;
+	let mut edit = |library: &mut Library, edit: Edit| {
+		at += 1_000;
+		let edited = library.edit_entity(personal, login, vec![edit], &today(), at, &mut rng);
+		if let Err(error) = &edited {
+			let said = format!("{error} {error:?} {:?}", std::error::Error::source(error));
+			assert!(!said.contains("s3ntinel"), "{said}");
+			// As its bytes are written out in a debug form.
+			assert!(!said.contains("115, 51, 110, 116"), "{said}");
+		}
+		edited
+	};
+	// While there are no secrets, and once they are locked.
+	assert!(edit(&mut library, Edit::Set(password.clone(), vec![secret()])).is_err());
+	library
+		.set_up_secrets(
+			&secrets_passphrase(),
+			now() + 500,
+			&mut TestRng::new("set up"),
+		)
+		.expect("sets up the secrets");
+	edit(
+		&mut library,
+		Edit::Set(password.clone(), vec![text("first")]),
+	)
+	.expect("sets");
+	library.lock_secrets();
+	assert!(edit(&mut library, Edit::Set(password.clone(), vec![secret()])).is_err());
+	library.unlock_secrets(&SECRETS).expect("unlocks");
+	// More values than the field takes, and a value that it does not have.
+	let two = Edit::Set(password.clone(), vec![secret(), text("s3ntinel, too")]);
+	assert!(edit(&mut library, two).is_err());
+	assert!(edit(&mut library, Edit::Remove(password.clone(), secret())).is_err());
+	assert!(edit(&mut library, Edit::RemoveForm(password.clone(), secret())).is_err());
+	// Values of kinds that are not the field's, whether they are refused or not.
+	let bytes = b"s3ntinel".to_vec();
+	let content = nibkeep_base::Hash::of(b"s3ntinel");
+	let hash = content.to_string();
+	for value in [
+		Value::Bytes(bytes),
+		Value::Name(nibkeep_model::Name::new("s3ntinel")),
+		Value::content(content),
+	] {
+		if let Err(error) = edit(&mut library, Edit::Set(password.clone(), vec![value])) {
+			assert!(!format!("{error} {error:?}").contains(&hash), "{error:?}");
+		}
+	}
+	// Text that is read as a value of another kind, or of another length than it has.
+	let told = [
+		format!("{:?}", "s3ntinel".parse::<nibkeep_time::Edtf>()),
+		format!("{:?}", "s3ntinel".parse::<nibkeep_model::Decimal>()),
+		format!("{:?}", "s3ntinel kg".parse::<nibkeep_model::Quantity>()),
+		format!("{:?}", "blake3:s3ntinel".parse::<nibkeep_base::Hash>()),
+		format!("{:?}", "s3ntinel".parse::<nibkeep_base::EntityId>()),
+	];
+	for told in told {
+		assert!(
+			told.starts_with("Err") && !told.contains("s3ntinel"),
+			"{told}"
+		);
+	}
+}
+
+#[test]
 fn a_new_secret_value_replaces_the_old_one_which_history_keeps() {
 	let mut rng = TestRng::new("secret replaced");
 	let (directory, mut library, login) = with_login("secret replaced", &mut rng);
