@@ -12,7 +12,8 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 GUARANTEES = ("Plan.md", "**Guarantees that tests keep,**")
 WINDOWS = ("Development.md", "\n## What Windows does otherwise\n")
 
-NAMED = re.compile(r"`(nibkeep-[a-z-]+) (\w+)::(\w+)`")
+NAMED = re.compile(r"`(nibkeep-[a-z-]+) (\w+(?:::\w+)*)::(\w+)`")
+NAMES = re.compile(r"`nibkeep-[^`]*::[^`]*`")
 PACKAGE = re.compile(r'^\[package\]\n(?:.*\n)*?name = "([^"]+)"', re.M)
 
 
@@ -36,7 +37,8 @@ def packages():
 def is_run(folder, module, name):
 	"""Whether the module, a file of tests or of code with its tests in it, has a test of this
 	name that is not ignored."""
-	for path in (*folder.glob(f"tests/**/{module}.rs"), *folder.glob(f"src/**/{module}.rs")):
+	file = module.replace("::", "/") + ".rs"
+	for path in (*folder.glob(f"tests/**/{file}"), *folder.glob(f"src/**/{file}")):
 		lines = path.read_text(encoding="utf-8").splitlines()
 		for at, line in enumerate(lines):
 			if not re.match(rf"\s*fn {name}\(", line):
@@ -65,6 +67,7 @@ class Guarantees(unittest.TestCase):
 		for line in listed:
 			named = NAMED.findall(line)
 			self.assertTrue(named, f"no test beside: {line}")
+			self.assertEqual(len(named), len(NAMES.findall(line)), f"no name of a test: {line}")
 			for package, module, name in named:
 				self.assertIn(package, folders, line)
 				self.assertTrue(

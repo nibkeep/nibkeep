@@ -18,7 +18,7 @@ What cargo starts in the workspace, such as `cargo run --bin nib` and the tests,
 
 Continuous integration runs the same checks on Linux, and the tests on Linux, Windows and macOS. It also checks the minimum Rust version from `Cargo.toml`, and that the crates meant for phones build for iOS and Android. To check those phone targets yourself, add them with `rustup target add aarch64-apple-ios aarch64-linux-android` and run `cargo check` with `--target` and the crates listed under `phones` in `.github/workflows/ci.yml`. Some dependencies compile C code for phones (BLAKE3, SQLite, ring), which needs Xcode for iOS and the Android NDK for Android. Without Xcode, `cargo check --locked --target aarch64-apple-ios -p netdev -p netwatch`, which CI runs too, checks the networking crates for iOS.
 
-macOS and iOS are checked only in the weekly run and when the workflow is started by hand. The long tests, which run the simulations with many seeds, every fuzz target and power cuts, and the end-to-end tests are run by hand, as the sections below describe.
+macOS and iOS are checked only in the weekly run and when the workflow is started by hand. The long tests, which run the simulations with many seeds, every small case, every fuzz target and power cuts, and the end-to-end tests are run by hand, as the sections below describe.
 
 ## End-to-end tests
 
@@ -128,6 +128,16 @@ NIBKEEP_LAZYFS=~/Work/lazyfs/lazyfs/build/lazyfs cargo test -p nibkeep-store --t
 ```
 
 `NIBKEEP_POWER_LOSS_ROUNDS` sets how many power cuts each makes, and how many crashes `place_crashes` makes; the long tests make 200. The encrypted database's test fails when LazyFS keeps its files on a btrfs disk, and passes with `CARGO_TARGET_DIR` on tmpfs; the library's passes on both.
+
+## Small cases
+
+Some tests try every small case of a rule: all that a few devices may write or do, up to a number of steps and in every order. The usual tests take a part of the cases, or fewer steps. The rest takes about half an hour and is run by hand after a change to which changes count, to purges, secrets or keys, or to a relay's mailboxes:
+
+```sh
+cargo test --release -p nibkeep-governance --test tests -- --ignored small_cases::
+cargo test --release -p nibkeep-log --test tests -- --ignored small_cases::
+cargo test --release -p nibkeep-relay --test tests -- --ignored life::
+```
 
 ## What Windows does otherwise
 
