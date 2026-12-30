@@ -194,7 +194,7 @@ Of what converges:
 
 - Replicas converge whatever the order of changes, payloads and keys: `nibkeep-log log::changes_payloads_and_keys_in_any_order_give_one_state`, `nibkeep-log governance::every_order_of_arrival_ends_the_same`. Honest ones do whatever an infected one sends: `nibkeep-node infected_simulation::honest_devices_keep_their_guarantees_whatever_an_infected_one_sends`.
 - Concurrent writes keep both values: `nibkeep-log log::concurrent_writes_keep_both_values`.
-- Concurrent moves in an ordered list neither lose nor duplicate items: `nibkeep-log list::concurrent_moves_neither_lose_nor_duplicate_items`.
+- Concurrent moves in an ordered list neither lose nor duplicate items, nor bring back what another device deletes: `nibkeep-log list::concurrent_moves_neither_lose_nor_duplicate_items`, `nibkeep-log list::a_move_neither_brings_back_what_another_device_deletes_nor_loses_what_it_inserts`.
 - A change with a bad signature is rejected: `nibkeep-log log::a_change_with_a_bad_signature_is_rejected`, `nibkeep-node verify::a_forged_signature_with_the_devices_own_tag_is_reported`.
 
 Of what is kept:
@@ -205,38 +205,46 @@ Of what is kept:
 
 Of what is purged:
 
-- A purged value never comes back when its payload or key is sent again, and a purge never changes which value is current: `nibkeep-log purge::a_purged_value_never_comes_back`, `nibkeep-log purge::changes_payloads_keys_and_purges_in_any_order_give_one_state`.
+- A purged value never comes back when its payload or key is sent again, in whatever order they arrive: `nibkeep-log purge::a_purged_value_never_comes_back`, `nibkeep-log purge::a_purged_value_stays_gone_in_whatever_order_its_purge_and_its_parts_arrive`, `nibkeep-log purge::the_key_of_a_purged_change_sent_alone_brings_nothing_back`.
+- A purge never changes which value is current, and takes nothing that was written beside what it names: `nibkeep-log purge::changes_payloads_keys_and_purges_in_any_order_give_one_state`, `nibkeep-log purge::a_purge_of_one_of_two_competing_values_leaves_the_other_current`, `nibkeep-log purge::what_two_changes_sealed_beside_a_value_stays_as_the_value_is_purged`.
 - After a purge, neither file holds what was purged: `nibkeep-store state::after_a_purge_neither_file_holds_what_was_purged`, `nibkeep-store crash::a_crash_while_purging_leaves_nothing_purged_in_either_file`.
 
 Of secrets:
 
 - What is written to a secret field never enters the search index or the state file unsealed: `nibkeep-store state::the_state_file_answers_as_the_log_whatever_happens_to_it`, `nibkeep-node secrets::a_secret_value_that_an_infected_device_writes_without_sealing_it_does_not_count`. A value that was there before its field became secret stays unsealed until it is written again or purged.
 - What a release prints of a value for whoever looks for a fault, as a panic may, does not tell what the value holds: `nibkeep-model value::a_release_never_prints_what_a_value_holds`.
+- No error shows a secret that was refused: `nibkeep-node secrets::no_error_shows_a_secret_value_that_is_refused`, `nibkeep-cli secrets::a_secret_that_its_field_does_not_take_is_in_no_error_and_nothing_printed`.
 - Copying a secret marks the clipboard as sensitive and clears it: `nibkeep-passwords clipboard::a_secret_is_copied_marked_as_sensitive_and_cleared`, `nibkeep-cli passwords::a_copied_secret_is_marked_sensitive_and_cleared_after_a_while`.
 
 Of new devices and members:
 
-- A pairing or invitation code allows three tries and expires: `nibkeep-node sync::a_code_takes_three_tries_and_the_last_that_fails_spends_it`, `nibkeep-node sync::a_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node invitations::an_invitation_takes_three_tries_and_expires`. A wrong one shows on both sides: `nibkeep-node sync::a_mistyped_code_is_typed_again_while_it_has_tries_left`.
+- A pairing or invitation code allows three tries and expires: `nibkeep-node sync::a_code_takes_three_tries_and_the_last_that_fails_spends_it`, `nibkeep-node sync::a_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node invitations::an_invitation_takes_three_tries_and_expires`, `nibkeep-node invitations::an_invitation_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node sync::the_right_code_typed_after_its_time_ran_out_pairs_nothing`, `nibkeep-node invitations::the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody`. A wrong one shows on both sides: `nibkeep-node sync::a_mistyped_code_is_typed_again_while_it_has_tries_left`.
 - A new device tries the devices that announce its code's first two digits, three at most: `nibkeep-node sync::a_new_replica_tries_each_device_that_announces_the_digits_of_its_code`.
 - Changes from a revoked device that the revoker had not received are set aside: `nibkeep-log governance::a_revoked_replicas_changes_that_the_revoker_lacked_are_set_aside`.
 
 Of AI agents:
 
 - An AI agent's replica gets no secrets key, and an AI client that works on the person's own library neither has its secrets nor reads the saves: `nibkeep-node secrets::an_ai_agent_is_never_given_the_secrets`, `nibkeep-node place_saves_secret::an_ai_client_never_has_the_secrets_of_the_library_that_it_works_on`, `nibkeep-node place_saves::an_ai_client_gets_no_save`.
-- No tool result holds anything secret: `nibkeep-cli mcp::nothing_secret_reaches_an_ai_agent`.
+- No tool result holds anything secret: `nibkeep-cli mcp::nothing_secret_reaches_an_ai_agent`, `nibkeep-cli mcp::no_tool_shows_a_secret_value_or_file_of_the_ai_agents_replica`, `nibkeep-cli mcp::no_tool_shows_a_secret_value_or_file_of_the_persons_library`.
 - Every replica refuses an AI agent's purges and its changes that govern a space: `nibkeep-log governance::an_ai_agents_purge_is_set_aside_and_never_accepted`, `nibkeep-node ai_agents::what_an_ai_agent_may_not_write_counts_nowhere_it_arrives`, `nibkeep-node ai_agent_keys::what_an_ai_clients_key_may_not_write_counts_nowhere`.
 
 Of places:
 
-- A path that leaves its place, names `.nib` or a `.git`, or goes through a link is never written or cloned into: `nibkeep-node place_history::what_a_change_says_is_never_written_outside_the_place_or_into_git_or_the_library`, `nibkeep-node place_devices::an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile`, `nibkeep-node place_git::a_clone_is_never_made_through_a_link_nor_into_git_s_folders`.
-- An edited copy never loses its edits: `nibkeep-node place_devices::an_edited_copy_never_loses_its_edits_whatever_its_size_and_time`, `nibkeep-node place_in_step::devices_that_save_at_random_end_alike_and_lose_no_text`.
+- A path that leaves its place, names `.nib` or a `.git`, or goes through a link is never written or cloned into: `nibkeep-node place_history::what_a_change_says_is_never_written_outside_the_place_or_into_git_or_the_library`, `nibkeep-node place_history::a_restore_writes_no_hostile_name_outside_the_place_or_into_git_or_the_library`, `nibkeep-node place_devices::an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile`, `nibkeep-node place_devices::no_command_changes_anything_behind_a_link_that_is_in_place_of_a_folder`, `nibkeep-node place_git::a_repository_recorded_below_the_library_s_folder_is_never_cloned`, `nibkeep-node place_git::a_clone_is_never_made_through_a_link_nor_into_git_s_folders`.
+- An edited copy never loses its edits: `nibkeep-node place_devices::an_edited_copy_never_loses_its_edits_whatever_its_size_and_time`, `nibkeep-node place_devices::an_edit_that_only_its_hash_tells_stays_when_the_folder_is_taken_away`, `nibkeep-node place_in_step::devices_that_save_at_random_end_alike_and_lose_no_text`.
 - `.nibignore` leaves out what `git check-ignore` would for the same rules: `nibkeep-node places::nibignore_leaves_out_what_git_would_and_nothing_else`.
 - No credential in a remote's address is recorded: `nibkeep-node place_git::a_commit_records_each_repository_by_its_remotes_with_no_credential`, `nibkeep-node git::no_credential_in_an_address_is_recorded`.
 
 Of roles:
 
-- Nobody acts on a role they did not know they had: `nibkeep-log roles::nobody_acts_on_a_role_they_did_not_know_they_had`.
-- Only admins accept set-aside changes, and accepting never lifts a role's limits: `nibkeep-log roles::what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it`, `nibkeep-log governance::a_replica_cannot_accept_what_it_keeps_back`, `nibkeep-node leaving::acceptance_never_lifts_what_a_role_did_not_allow`.
+- Nobody acts on a role they did not know they had: `nibkeep-log roles::nobody_acts_on_a_role_they_did_not_know_they_had`, `nibkeep-log roles::nobody_governs_by_a_role_they_did_not_know_they_had`, `nibkeep-log groups::nobody_acts_on_a_role_through_a_group_that_they_did_not_know_they_had`.
+- A role comes from an admin, and a space with members always has one ([Log](spec/log.md#13-what-always-holds)): `nibkeep-governance small_cases::one_added`, `nibkeep-governance small_cases::some_with_two_added`, `nibkeep-governance small_cases::some_rings_of_three_admins`.
+- Only admins accept set-aside changes, and accepting never lifts a role's limits: `nibkeep-log roles::what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it`, `nibkeep-log governance::a_replica_cannot_accept_what_it_keeps_back`, `nibkeep-node leaving::acceptance_never_lifts_what_a_role_did_not_allow`, `nibkeep-log roles::only_an_admins_own_device_accepts_what_was_set_aside`.
+
+Of mailboxes:
+
+- A device has a right at a mailbox only while the rules give it one, and a code that was revoked opens nothing: `nibkeep-relay life::every_life_of_four_steps_of_the_owners_holds_to_the_rules`, `nibkeep-relay life::every_life_of_three_steps_of_the_rights_holds_to_the_rules`.
+- A mailbox destroys what it holds only once the wait time has passed, and never what a device objected to: `nibkeep-relay life::every_life_of_two_steps_holds_to_the_rules`, `nibkeep-relay life::every_life_of_four_steps_of_the_plan_holds_to_the_rules`.
 - No change leaves a space without a direct admin: `nibkeep-log roles::no_change_leaves_the_space_without_a_direct_admin`.
 
 ### Benchmarks
