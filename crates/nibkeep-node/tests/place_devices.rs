@@ -1137,6 +1137,150 @@ fn an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile() {
 	assert_eq!(fs::read_dir(&outside).expect("lists").count(), 0);
 }
 
+/// Two devices, with a link on the laptop in place of the folder `sub`, to a folder outside that
+/// holds what `sub` did, which is returned; and what the desk then committed: an edit, a new
+/// file, a deletion and a move in `sub`, and an edit of `top.txt`.
+fn linked_outside(name: &str) -> (Two, PathBuf) {
+	let mut two = Two::new(
+		name,
+		&[
+			("sub/edited.txt", b"one\n"),
+			("sub/gone.txt", b"gone\n"),
+			("sub/moved.txt", b"moved\n"),
+			("top.txt", b"top\n"),
+		],
+	);
+	let outside = scratch(&format!("{name}, outside"));
+	let sub = two.on_laptop.join("sub");
+	for file in ["edited.txt", "gone.txt", "moved.txt"] {
+		fs::rename(sub.join(file), outside.join(file)).expect("moves");
+	}
+	common::link_in_place_of(&sub, &outside);
+	write(&two.on_desk, "sub/edited.txt", b"two\n");
+	write(&two.on_desk, "sub/new.txt", b"new\n");
+	fs::remove_file(two.on_desk.join("sub/gone.txt")).expect("deletes");
+	fs::rename(
+		two.on_desk.join("sub/moved.txt"),
+		two.on_desk.join("away.txt"),
+	)
+	.expect("moves");
+	write(&two.on_desk, "top.txt", b"top, again\n");
+	two.commit_on_desk("Desk");
+	two.sync();
+	(two, outside)
+}
+
+#[test]
+fn an_update_changes_nothing_behind_a_link_that_is_in_place_of_a_folder() {
+	let (two, outside) = linked_outside("place update linked outside");
+	let before = common::files(&outside);
+	assert_eq!(before.len(), 3);
+	let personal = two.laptop.personal_space();
+	(two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	assert_eq!(common::files(&outside), before);
+	assert_eq!(read(&two.on_laptop, "top.txt"), "top, again\n");
+}
+
+#[test]
+fn a_live_place_changes_nothing_behind_a_link_that_is_in_place_of_a_folder() {
+	let (mut two, outside) = linked_outside("place live linked outside");
+	let before = common::files(&outside);
+	let personal = two.laptop.personal_space();
+	let at = two.tick();
+	let live = nibkeep_node::PlaceMode::Live;
+	(two.laptop)
+		.set_place_mode(personal, two.folder, live, at, &mut two.rng)
+		.expect("sets it live");
+	for _ in 0..2 {
+		let (at, keeping) = (two.tick(), nibkeep_node::Keeping::new());
+		(two.laptop)
+			.keep_in_step(personal, two.folder, keeping, at, &mut two.rng)
+			.expect("keeps in step");
+	}
+	assert_eq!(common::files(&outside), before);
+	assert_eq!(read(&two.on_laptop, "top.txt"), "top, again\n");
+}
+
+#[test]
+fn no_command_changes_anything_behind_a_link_that_is_in_place_of_a_folder() {
+	let (mut two, outside) = linked_outside("place commands linked outside");
+	let before = common::files(&outside);
+	let personal = two.laptop.personal_space();
+	let first = (two.laptop)
+		.folder_log(personal, two.folder, None)
+		.expect("reads")
+		.last()
+		.and_then(|entry| entry.revision)
+		.expect("a revision");
+	// Each refuses the paths in `sub`, or skips them.
+	for path in ["sub", "sub/edited.txt", "sub/gone.txt", "sub/new.txt"] {
+		for point in [FolderPoint::Now, FolderPoint::Revision(first)] {
+			let _ = (two.laptop).restore_in_folder(personal, two.folder, path, point);
+			assert_eq!(common::files(&outside), before, "{path} at {point:?}");
+		}
+		for force in [false, true] {
+			let paths = [path.to_owned()];
+			let _ = (two.laptop).remove_in_folder(personal, two.folder, &paths, force);
+			assert_eq!(common::files(&outside), before, "{path}, forced: {force}");
+		}
+	}
+	let at = two.tick();
+	let _ = (two.laptop).take_away_place(personal, two.folder, at, &mut two.rng);
+	assert_eq!(common::files(&outside), before);
+}
+
+#[test]
+fn a_folder_is_written_through_no_link_that_is_there() {
+	let name = "place written linked outside";
+	let (_laptop, _, mut desk, folder, mut rng) = joined(
+		name,
+		&[
+			("sub/deep/new.txt", b"new\n"),
+			("sub/there.txt", b"the space's\n"),
+			("top.txt", b"top\n"),
+		],
+		&[],
+	);
+	let outside = scratch(&format!("{name}, outside"));
+	write(&outside, "there.txt", b"mine\n");
+	let on_desk = scratch(&format!("{name}, on desk"));
+	fs::create_dir(on_desk.join("sub")).expect("makes a folder");
+	common::link_in_place_of(&on_desk.join("sub"), &outside);
+	let before = common::files(&outside);
+	let personal = desk.personal_space();
+	desk.write_folder(
+		personal,
+		folder,
+		&on_desk,
+		FolderPoint::Now,
+		now() + 70_000,
+		&mut rng,
+	)
+	.expect("writes the rest");
+	assert_eq!(common::files(&outside), before);
+	assert!(!outside.join("deep").exists());
+	assert_eq!(read(&on_desk, "top.txt"), "top\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_update_writes_nothing_into_the_file_behind_a_link_that_is_in_place_of_a_copy() {
+	let mut two = Two::new("place update linked file", &[("a.txt", b"A\n")]);
+	let outside = scratch("place update linked file, outside").join("a.txt");
+	fs::rename(two.on_laptop.join("a.txt"), &outside).expect("moves");
+	std::os::unix::fs::symlink(&outside, two.on_laptop.join("a.txt")).expect("links");
+	write(&two.on_desk, "a.txt", b"A, again\n");
+	two.commit_on_desk("Desk");
+	two.sync();
+	let personal = two.laptop.personal_space();
+	(two.laptop)
+		.update_place(personal, two.folder)
+		.expect("updates");
+	assert_eq!(fs::read(&outside).expect("reads"), b"A\n");
+}
+
 #[test]
 fn a_swap_elsewhere_is_a_swap_here() {
 	let mut two = Two::new("place update swap", &[("a.txt", b"A\n"), ("b.txt", b"B\n")]);

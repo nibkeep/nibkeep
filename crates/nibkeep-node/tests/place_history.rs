@@ -914,6 +914,207 @@ fn what_a_change_says_is_never_written_outside_the_place_or_into_git_or_the_libr
 	assert!(!copy.join(".nib").exists());
 }
 
+/// Names that a hostile replica could give files: each leads out of the place, some only on
+/// Windows, or into Git's folder or the library's.
+const HOSTILE: [&str; 11] = [
+	"..",
+	"../escaped.txt",
+	"a/../../escaped.txt",
+	"a\\..\\..\\escaped.txt",
+	"C:escaped.txt",
+	".git",
+	".GIT",
+	"GIT~1",
+	".nib",
+	".nib/keys.cbor",
+	"tool/.git/config",
+];
+
+/// A place, alone in a folder, whose files a hostile replica gave [`HOSTILE`] names, or put into
+/// folders of such names, once each was committed and then edited. The place takes none of it in
+/// by itself. `good.txt` was moved to `better.txt` by the same means.
+struct Hostile {
+	library: Library,
+	folder: EntityId,
+	parent: PathBuf,
+	root: PathBuf,
+	/// The revision that edited every file.
+	edited: EntityId,
+	at: u64,
+	rng: TestRng,
+}
+
+impl Hostile {
+	fn new(name: &str) -> Self {
+		let mut rng = TestRng::new(name);
+		let (_, mut library) = library(name, &mut rng);
+		let parent = scratch(&format!("{name}, parent"));
+		let root = parent.join("copy");
+		write(&root, "tool/.git/HEAD", "ref: refs/heads/main\n");
+		write(&root, "tool/.git/config", "Git's\n");
+		let in_folders = [
+			("in-up", "escaped.txt"),
+			("in-git", "config"),
+			("in-nib", "x"),
+		];
+		let files: Vec<String> = (0..HOSTILE.len())
+			.map(|number| format!("{number}.txt"))
+			.chain(in_folders.map(|(file, _)| file.to_owned()))
+			.chain(["good.txt".to_owned()])
+			.collect();
+		for file in &files {
+			write(&root, file, "first\n");
+		}
+		let personal = library.personal_space();
+		let folder = library
+			.start_place(personal, &root, None, now() + 1_000, &mut rng)
+			.expect("starts")
+			.folder;
+		for file in &files {
+			write(&root, file, "first\nsecond\n");
+		}
+		let at = now() + 2_000;
+		let edited = commit(&mut library, folder, at, &mut rng);
+		let at = at + 1_000;
+		let mut folder_in =
+			|inside, name| common::make_folder(&mut library, (inside, name), at, &mut rng);
+		let tool = folder_in(folder, "tool");
+		let homes = [
+			folder_in(folder, ".."),
+			folder_in(tool, ".git"),
+			folder_in(folder, ".nib"),
+		];
+		let named = (files.iter().zip(HOSTILE)).map(|(file, name)| (file.as_str(), folder, name));
+		let placed = (in_folders.into_iter().zip(homes))
+			.map(|((file, name), home)| (file, home, name))
+			.chain([("good.txt", folder, "better.txt")]);
+		for (file, home, name) in named.chain(placed) {
+			let entity = at_path(&library, folder, file);
+			library
+				.edit_entity(
+					personal,
+					entity,
+					placing(home, name),
+					&today(),
+					at,
+					&mut rng,
+				)
+				.expect("records the path");
+		}
+		Self {
+			library,
+			folder,
+			parent,
+			root,
+			edited,
+			at,
+			rng,
+		}
+	}
+
+	fn update(&self) {
+		(self.library)
+			.update_place(self.library.personal_space(), self.folder)
+			.expect("updates");
+	}
+
+	/// Asserts that nothing is beside the place, nor in it where Git or the library would look,
+	/// nor where the name with a drive leads on Windows; and that `better.txt` came and holds
+	/// `text`, so that names were taken in.
+	fn assert_nothing_escaped(&self, text: &str) {
+		let names = |folder: &Path| -> Vec<String> {
+			let mut names: Vec<String> = (fs::read_dir(folder).expect("lists"))
+				.map(|entry| entry.expect("an entry").file_name())
+				.map(|name| name.to_string_lossy().into_owned())
+				.collect();
+			names.sort();
+			names
+		};
+		assert_eq!(names(&self.parent), ["copy"]);
+		let held = names(&self.root);
+		for name in &held {
+			let lower = name.to_ascii_lowercase();
+			assert!(
+				![".git", "git~1", ".nib"].contains(&lower.as_str()),
+				"{held:?}"
+			);
+		}
+		assert_eq!(names(&self.root.join("tool/.git")), ["HEAD", "config"]);
+		assert_eq!(read(&self.root, "tool/.git/config"), "Git's\n");
+		assert!(!Path::new("C:escaped.txt").exists());
+		assert_eq!(read(&self.root, "better.txt"), text);
+	}
+}
+
+#[test]
+fn an_update_writes_no_hostile_name_outside_the_place_or_into_git_or_the_library() {
+	let hostile = Hostile::new("place hostile names, update");
+	hostile.update();
+	hostile.assert_nothing_escaped("first\nsecond\n");
+}
+
+#[test]
+fn a_live_place_writes_no_hostile_name_outside_it_or_into_git_or_the_library() {
+	let mut hostile = Hostile::new("place hostile names, live");
+	let personal = hostile.library.personal_space();
+	let (folder, at) = (hostile.folder, hostile.at);
+	(hostile.library)
+		.set_place_mode(
+			personal,
+			folder,
+			nibkeep_node::PlaceMode::Live,
+			at + 1_000,
+			&mut hostile.rng,
+		)
+		.expect("sets it live");
+	for pass in 2..4 {
+		(hostile.library)
+			.keep_in_step(
+				personal,
+				folder,
+				nibkeep_node::Keeping::new(),
+				at + pass * 1_000,
+				&mut hostile.rng,
+			)
+			.expect("keeps in step");
+	}
+	hostile.assert_nothing_escaped("first\nsecond\n");
+}
+
+#[test]
+fn a_restore_writes_no_hostile_name_outside_the_place_or_into_git_or_the_library() {
+	let hostile = Hostile::new("place hostile names, restore");
+	let personal = hostile.library.personal_space();
+	hostile.update();
+	fs::remove_file(hostile.root.join("better.txt")).expect("deletes");
+	let listed: Vec<String> = (hostile.library)
+		.folder_entries(personal, hostile.folder)
+		.expect("lists")
+		.into_iter()
+		.map(|entry| entry.path)
+		.collect();
+	// A folder may hold it, but for one on Windows, so that nothing but the writing refuses it.
+	assert!(listed.iter().any(|path| path == "C:escaped.txt"));
+	for path in (listed.iter().map(String::as_str)).chain(HOSTILE) {
+		for point in [FolderPoint::Now, FolderPoint::AsOf(hostile.at)] {
+			// Refused or skipped, as the name is.
+			let _ = (hostile.library).restore_in_folder(personal, hostile.folder, path, point);
+		}
+	}
+	hostile.assert_nothing_escaped("first\nsecond\n");
+}
+
+#[test]
+fn a_revert_writes_no_hostile_name_outside_the_place_or_into_git_or_the_library() {
+	let hostile = Hostile::new("place hostile names, revert");
+	let personal = hostile.library.personal_space();
+	hostile.update();
+	(hostile.library)
+		.revert_in_folder(personal, hostile.folder, hostile.edited)
+		.expect("reverts");
+	hostile.assert_nothing_escaped("first\n");
+}
+
 /// A folder with one commit of `files` and the library, as bytes; the first revision is
 /// returned.
 fn with_bytes(

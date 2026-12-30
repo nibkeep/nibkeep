@@ -501,6 +501,62 @@ fn a_code_that_a_person_typed_is_guessed_three_times_at_most() {
 }
 
 #[test]
+fn the_right_code_typed_after_its_time_ran_out_pairs_nothing() {
+	let mut rng = TestRng::new("typed too late");
+	let (_, mut laptop, _) = with_books("typed too late laptop", &mut rng);
+	let sponsor_network = laptop.network(NetworkOptions::LOCAL).expect("starts");
+	let code: PairingCode = "52-104-993".parse().expect("a code");
+	let mistyped: PairingCode = "52-104-939".parse().expect("a code");
+	let desk_directory = new_folder("typed too late desk");
+	let timeout = Duration::from_secs(2);
+	let (over, done) = (AtomicBool::new(false), AtomicBool::new(false));
+	// The first try ends only once the time is over, which a wrong code does not renew.
+	let wrong_try = |_: &NodeError, _| {
+		std::thread::sleep(timeout);
+		over.store(true, Ordering::Relaxed);
+	};
+	let (paired, joined) = std::thread::scope(|scope| {
+		let paired = scope.spawn(|| {
+			let paired = pair(
+				&mut laptop,
+				&sponsor_network,
+				&code,
+				Showing {
+					timeout,
+					wrong_try: &wrong_try,
+				},
+				&|| now() + 60_000,
+				&mut TestRng::new("typed too late sponsor"),
+			);
+			over.store(true, Ordering::Relaxed);
+			while !done.load(Ordering::Relaxed) {
+				if let Ok(Some(late)) = sponsor_network.accept(Some(Duration::from_millis(50))) {
+					late.end_with(&nibkeep_sync::end_message(nibkeep_node::Reason::Busy));
+				}
+			}
+			paired
+		});
+		let desk = joiner("desk", &[(&sponsor_network, &code)], &mut rng);
+		let first = join_as(&desk_directory, desk, &mistyped, &mut rng);
+		assert!(first.is_err());
+		while !over.load(Ordering::Relaxed) {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let desk = joiner("desk", &[(&sponsor_network, &code)], &mut rng);
+		let joined = join_as(&desk_directory, desk, &code, &mut rng);
+		done.store(true, Ordering::Relaxed);
+		(paired.join().expect("the sponsor ran"), joined)
+	});
+	assert!(
+		matches!(paired, Err(NodeError::PairingExpired)),
+		"{paired:?}"
+	);
+	assert!(joined.is_err());
+	assert!(!Library::exists(&desk_directory));
+	assert_eq!(laptop.replicas().expect("lists").len(), 1);
+}
+
+#[test]
 fn devices_that_announce_a_code_and_never_answer_do_not_hold_up_the_joiner() {
 	let mut rng = TestRng::new("silent sponsors");
 	let typed: PairingCode = "37-482-177".parse().expect("a code");
