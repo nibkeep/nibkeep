@@ -399,8 +399,8 @@ fn a_purge_of_one_of_two_competing_values_leaves_the_other_current() {
 	space
 		.phone
 		.commit(&space.keys, vec![name], start(), &mut space.rng);
-	(space.laptop).receive_from(&space.phone, &space.keys, start() + 10_000);
-	// Each device replaces the name without knowing of the other, the phone beside a note.
+	// The phone replaces the name, beside a note, and the laptop, which knows of no name yet,
+	// writes one too.
 	let on_phone = set(&mut space.rng, &space.phone.log, ada, NAME, text("Ada L."));
 	let note = add(&mut space.rng, ada, NOTE, text("met at the library"));
 	let on_laptop = set(
