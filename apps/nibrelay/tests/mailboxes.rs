@@ -607,7 +607,7 @@ fn mailbox_settings_that_do_not_hold_end_it_with_status_2() {
 		assert!(stderr.contains(says), "{arguments:?}: {stderr}");
 	}
 	// A link needs the relay's name.
-	std::fs::write(folder.join("empty").join("endpoint.key"), [7; 32]).expect("a key");
+	let key = nibkeep_relay::mailbox::endpoint_secret(&folder.join("empty")).expect("a key");
 	let output = run(
 		&[
 			"mailbox",
@@ -642,7 +642,7 @@ fn mailbox_settings_that_do_not_hold_end_it_with_status_2() {
 	assert_eq!(link.at, "relay.example.org:443");
 	assert_eq!(
 		link.relay,
-		*Ed25519SigningKey::from_bytes(&[7; 32])
+		*Ed25519SigningKey::from_bytes(&key)
 			.verifying_key()
 			.as_bytes()
 	);

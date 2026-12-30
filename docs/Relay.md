@@ -109,7 +109,7 @@ It keeps mailboxes in /var/lib/nibrelay/mailboxes, with a wait time of 30 days; 
 Taking mailboxes' connections for the endpoint 86m8kcpyd3z3ozun78mcasx81tt9boffc86pfnibqmww7b1swgpo at UDP port 53340.
 ```
 
-At its first start, the relay makes the key of its mailboxes' endpoint, which the endpoint ID names, in `endpoint.key` in the folder, which only the user `nibrelay` may read. The links name it, and devices check it each time they connect.
+At its first start, the relay makes the key of its mailboxes' endpoint, which the endpoint ID names, in `endpoint.key` in the folder, which only the user `nibrelay` may read: it does not start with one that others may read, or on a drive that keeps no rights of files. The links name it, and devices check it each time they connect.
 
 **Make a link for a person,** with the room that their mailbox may take:
 

@@ -595,8 +595,9 @@ pub fn endpoint_secret(folder: &Path) -> io::Result<[u8; 32]> {
 	match nibkeep_drives::make_private_file(&path) {
 		Ok(mut file) => {
 			let mut secret = [0; 32];
-			let written = getrandom::fill(&mut secret)
-				.map_err(io::Error::other)
+			// A drive that keeps no rights lets others read it, which the next start would refuse.
+			let written = only_ours(&file, &path)
+				.and_then(|()| getrandom::fill(&mut secret).map_err(io::Error::other))
 				.and_then(|()| file.write_all(&secret))
 				.and_then(|()| file.sync_all());
 			if let Err(error) = written {
@@ -610,16 +611,7 @@ pub fn endpoint_secret(folder: &Path) -> io::Result<[u8; 32]> {
 		Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
 			let mut bytes = Vec::new();
 			let mut file = fs::File::open(&path)?;
-			if nibkeep_drives::others_may_open(&file)? {
-				return Err(io::Error::new(
-					io::ErrorKind::PermissionDenied,
-					format!(
-						"others can read {}; {}",
-						path.display(),
-						nibkeep_drives::how_to_make_private(&path)
-					),
-				));
-			}
+			only_ours(&file, &path)?;
 			file.read_to_end(&mut bytes)?;
 			bytes.try_into().map_err(|_| {
 				io::Error::new(
@@ -630,6 +622,21 @@ pub fn endpoint_secret(folder: &Path) -> io::Result<[u8; 32]> {
 		}
 		Err(error) => Err(error),
 	}
+}
+
+/// Refuses an open file that others may read, saying what to do about it.
+fn only_ours(file: &fs::File, path: &Path) -> io::Result<()> {
+	if !nibkeep_drives::others_may_open(file)? {
+		return Ok(());
+	}
+	Err(io::Error::new(
+		io::ErrorKind::PermissionDenied,
+		format!(
+			"others can read {}; {}",
+			path.display(),
+			nibkeep_drives::how_to_make_private(path)
+		),
+	))
 }
 
 /// Makes a folder, with those above it that are missing, each readable by its owner alone
