@@ -42,8 +42,8 @@ A secret file's content is in `std.secret-content`, a secret field ([Data model]
 
 - An entity that any statement, current or past, gave the type `std.secret-file` is a secret file for good, whatever its types are now.
 - A new file is secret, unless the person names it as ordinary, if:
-  - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`;
-  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
+  - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`. The names count in any case, as `SERVER.KEY` does, but those that are not secret only as they are spelled here;
+  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding, and in any case of the path's letters, in every language, except by a line that begins with `!`. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
   - or a secret file has or had its path.
 
 ### Git repositories
@@ -306,7 +306,7 @@ A place counts only on the replica that recorded it, which keeps a list of its o
   - The link is no link of the space, and is never recorded. It stands for the folder: where a person moves or renames it, the folder's home or name changes, and where those change, the link moves.
   - A link that is gone, alone or with the folder it was in, deletes nothing. The replica makes it again. The person deletes the folder in its own place, or in the space.
   - A place that held a copy of the folder before it got a place of its own goes on recording what was saved in the copy. Once nothing in the copy is left to record, the link takes its place.
-- A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax.
+- A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax, in any case of its letters on Windows and macOS, as Git reads them there.
 - **A live place leaves out what programs write for a while,** as nobody there says what to record: a file that is not recorded yet and whose name, in any case,
   - starts with `~$`, `.~lock.` or `.#`, as the lock files of office programs and editors do;
   - ends in `.tmp`, `.part`, `.partial` or `.crdownload`, as temporary files and unfinished downloads do;

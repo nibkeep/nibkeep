@@ -995,6 +995,67 @@ fn commits_leave_out_the_library_git_repositories_and_what_nibignore_names() {
 	);
 }
 
+/// Rules of ignored files, each with its folder.
+const RULES: [(&str, &str); 4] = [
+	(
+		"",
+		"*.log\n!keep.log\nbuild/\n/root-only.txt\ndocs/**/*.tmp\n**/cache\na?c.txt\n[ab]*.bak\n\\#hash.txt\nspaced\\ \n",
+	),
+	("sub/", "*.md\n!README.md\n/local.txt\n"),
+	// With what Windows' editors write, and what is easily misread.
+	(
+		"odd/",
+		"\u{feff}first.txt\r\n*.CASE\r\nout/\n!out/kept.txt\n[!a]z.txt\nÅ*.txt\n",
+	),
+	("only/", "**\n!*/\n!*.txt\n"),
+];
+
+/// The files that they speak of.
+const FILES: [&str; 42] = [
+	"keep.log",
+	"other.log",
+	"build/out.o",
+	"src/build/out.o",
+	"root-only.txt",
+	"src/root-only.txt",
+	"docs/a/b/c.tmp",
+	"docs/c.tmp",
+	"other/c.tmp",
+	"x/cache/file",
+	"cache/file",
+	"abc.txt",
+	"axc.txt",
+	"abbc.txt",
+	"a1.bak",
+	"b2.bak",
+	"c3.bak",
+	"#hash.txt",
+	"spaced ",
+	"spaced",
+	"sub/notes.md",
+	"sub/README.md",
+	"sub/local.txt",
+	"sub/deeper/local.txt",
+	"sub/deeper/other.md",
+	".hidden/file",
+	"plain.txt",
+	"Other.LOG",
+	"KEEP.log",
+	"Build/x.txt",
+	"odd/first.txt",
+	"odd/a.case",
+	"odd/B.CASE",
+	"odd/out/kept.txt",
+	"odd/az.txt",
+	"odd/bz.txt",
+	"odd/Åland.txt",
+	"odd/deep/er/c.Case",
+	"odd/deep/er/c.bin",
+	"only/a.txt",
+	"only/deep/er/b.txt",
+	"only/deep/er/b.bin",
+];
+
 #[test]
 fn nibignore_leaves_out_what_git_would_and_nothing_else() {
 	let Ok(version) = std::process::Command::new("git").arg("--version").output() else {
@@ -1040,11 +1101,11 @@ fn nibignore_leaves_out_what_git_would_and_nothing_else() {
 	];
 	let tree_root = scratch("nibignore like git, place");
 	let git_root = scratch("nibignore like git, git");
-	for (folder, rule) in rules {
+	for (folder, rule) in RULES {
 		write(&tree_root, &format!("{folder}.nibignore"), rule);
 		write(&git_root, &format!("{folder}.gitignore"), rule);
 	}
-	for path in files {
+	for path in FILES {
 		write(&tree_root, path, "x");
 		write(&git_root, path, "x");
 	}

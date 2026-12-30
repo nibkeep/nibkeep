@@ -177,7 +177,9 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 		.git_global(false)
 		.git_exclude(false)
 		.require_git(false)
-		.follow_links(false);
+		.follow_links(false)
+		// As Git compares names where it makes a repository on these systems.
+		.ignore_case_insensitive(cfg!(any(windows, target_os = "macos")));
 	if nibignore {
 		walker.add_custom_ignore_filename(NIBIGNORE);
 	}

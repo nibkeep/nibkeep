@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
+use std::path::Path;
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -54,8 +55,58 @@ const EVERYTHING: &str = "*";
 /// copy, by the folder each is in, the deepest first.
 #[derive(Clone, Debug)]
 pub(crate) struct Rules {
-	built_in: Gitignore,
-	files: Vec<(String, Gitignore)>,
+	built_in: Names,
+	files: Vec<(String, Names)>,
+}
+
+/// The lines that name files, of one `.nibsecret` file or the built-in ones: those that say
+/// what is secret, and those that say what is not, `!name`, in turns, in their order, as the
+/// last line that speaks of a file decides, and the two compare names differently ([`matcher`]).
+#[derive(Clone, Debug)]
+struct Names {
+	turns: Vec<Turn>,
+}
+
+/// Lines one after another that say the same.
+#[derive(Clone, Debug)]
+struct Turn {
+	is_exception: bool,
+	names: Gitignore,
+}
+
+impl Names {
+	/// Whether these lines say that a path is secret, by its own name or by that of a folder
+	/// above it, the nearest first; `None` if none speaks of it.
+	fn say(&self, path: &str) -> Option<bool> {
+		let folded = fold(path);
+		// Folding keeps every `/` where it was among the names, so both have as many folders.
+		let mut nearest = (Path::new(path), Path::new(folded.as_str()));
+		let mut is_folder = false;
+		loop {
+			for turn in self.turns.iter().rev() {
+				let at = if turn.is_exception {
+					nearest.0
+				} else {
+					nearest.1
+				};
+				match turn.names.matched(at, is_folder) {
+					Match::Ignore(_) => return Some(true),
+					Match::Whitelist(_) => return Some(false),
+					Match::None => {}
+				}
+			}
+			nearest = (nearest.0.parent()?, nearest.1.parent()?);
+			is_folder = true;
+		}
+	}
+}
+
+/// A name in the one case that names are compared in, in any language's letters.
+fn fold(name: &str) -> String {
+	// Upper case first, as some letters have two in lower case, such as Greek's sigma.
+	(name.chars().flat_map(char::to_uppercase))
+		.flat_map(char::to_lowercase)
+		.collect()
 }
 
 impl Default for Rules {
@@ -128,9 +179,7 @@ impl Rules {
 
 	/// Whether a built-in name matches a path of the folder.
 	pub(crate) fn is_built_in(&self, path: &str) -> bool {
-		self.built_in
-			.matched_path_or_any_parents(path, false)
-			.is_ignore()
+		self.built_in.say(path) == Some(true)
 	}
 
 	/// Whether a path of the folder is secret: a built-in name matches it, or else the
@@ -149,10 +198,8 @@ impl Rules {
 			} else {
 				continue;
 			};
-			match rules.matched_path_or_any_parents(relative, false) {
-				Match::Ignore(_) => return true,
-				Match::Whitelist(_) => return false,
-				Match::None => {}
+			if let Some(is_secret) = rules.say(relative) {
+				return is_secret;
 			}
 		}
 		false
@@ -189,17 +236,47 @@ fn patterns(text: &str) -> impl Iterator<Item = &str> {
 
 /// A matcher of the lines given, relative to the folder they are for. Lines that make no
 /// matcher together, as they are too many or too long for one, match everything.
-fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Gitignore {
-	let mut builder = GitignoreBuilder::new("");
+fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Names {
+	let mut turns: Vec<(bool, GitignoreBuilder)> = Vec::new();
 	for line in lines {
+		// Of `SERVER.KEY` as of `server.key`, on every system, as the devices of a space
+		// compare names each by its own rule. But a line that says what is not secret says it
+		// only of the names it spells, so that the case of a name never makes a file ordinary.
+		let is_exception = line.starts_with('!');
+		if turns.last().is_none_or(|(last, _)| *last != is_exception) {
+			turns.push((is_exception, GitignoreBuilder::new("")));
+		}
+		let Some((_, builder)) = turns.last_mut() else {
+			continue;
+		};
 		// A line that is no pattern says nothing, as Git skips it.
-		let _ = builder.add_line(None, line);
+		let _ = if is_exception {
+			builder.add_line(None, line)
+		} else {
+			builder.add_line(None, &fold(line))
+		};
 	}
-	builder.build().unwrap_or_else(|_| {
-		let mut everything = GitignoreBuilder::new("");
-		let _ = everything.add_line(None, EVERYTHING);
-		everything.build().unwrap_or_else(|_| unreachable!())
-	})
+	let turns: Result<_, _> = (turns.into_iter())
+		.map(|(is_exception, builder)| {
+			(builder.build()).map(|names| Turn {
+				is_exception,
+				names,
+			})
+		})
+		.collect();
+	Names {
+		turns: turns.unwrap_or_else(|_: ignore::Error| vec![everything()]),
+	}
+}
+
+/// What matches every path.
+fn everything() -> Turn {
+	let mut builder = GitignoreBuilder::new("");
+	let _ = builder.add_line(None, EVERYTHING);
+	Turn {
+		is_exception: false,
+		names: builder.build().unwrap_or_else(|_| unreachable!()),
+	}
 }
 
 /// How many folders deep a folder of the place is.
@@ -224,7 +301,7 @@ fn read_text(at: &Found) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-	use super::{Rules, could_expose, is_nibsecret};
+	use super::{Rules, could_expose, is_nibsecret, matcher};
 
 	#[test]
 	fn only_more_names_that_are_secret_expose_nothing() {
@@ -256,6 +333,55 @@ mod tests {
 	}
 
 	#[test]
+	fn the_case_of_a_name_never_makes_a_file_ordinary() {
+		let rules = Rules {
+			files: vec![(
+				String::new(),
+				matcher(
+					"*.seed\n!public.seed\n!Plain.Seed\nПароли.txt\nSchlüssel/\n!Schlüssel/a.md\n"
+						.lines(),
+				),
+			)],
+			..Rules::built_in()
+		};
+		for secret in [
+			"a.seed",
+			"A.SEED",
+			"in/b.Seed",
+			"PUBLIC.seed",
+			"plain.seed",
+			"пароли.txt",
+			"in/ПАРОЛИ.TXT",
+			"SCHLÜSSEL/b.md",
+			"schlüssel/in/b.md",
+			"SCHLÜSSEL/a.md",
+		] {
+			assert!(rules.is_secret(secret), "{secret}");
+		}
+		for ordinary in [
+			"public.seed",
+			"in/Plain.Seed",
+			"seed",
+			"Schlüssel/a.md",
+			"пароли.md",
+		] {
+			assert!(!rules.is_secret(ordinary), "{ordinary}");
+		}
+	}
+
+	#[test]
+	fn the_last_line_that_speaks_of_a_name_decides_and_the_name_before_its_folder() {
+		let says = |lines: &str, path: &str| matcher(lines.lines()).say(path);
+		assert_eq!(says("*.a\n!b.a\n*.a\n", "b.a"), Some(true));
+		assert_eq!(says("*.a\n!b.a\n*.c\n", "b.a"), Some(false));
+		assert_eq!(says("in/\n!b.a\n", "in/b.a"), Some(false));
+		assert_eq!(says("!in/\nb.a\n", "in/b.a"), Some(true));
+		assert_eq!(says("!in/\nb.a\n", "in/deep/c"), Some(false));
+		assert_eq!(says("# b.a\n\n", "b.a"), None);
+		assert_eq!(says("*", "in/b.a"), Some(true));
+	}
+
+	#[test]
 	fn the_built_in_names_are_secret_wherever_they_are_but_examples_of_them() {
 		let rules = Rules::built_in();
 		for secret in [
@@ -267,6 +393,12 @@ mod tests {
 			"tls.key",
 			"store.p12",
 			".netrc",
+			// In any case, as other systems and programs write them.
+			"SERVER.KEY",
+			"certs/Cert.PFX",
+			"ID_RSA",
+			".ENV",
+			"app/.Env.local",
 		] {
 			assert!(rules.is_secret(secret), "{secret}");
 		}
