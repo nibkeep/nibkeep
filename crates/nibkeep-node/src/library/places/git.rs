@@ -10,14 +10,28 @@
 /// The address of a remote as it is recorded: from an address with a scheme, the user
 /// information taken out, the whole of it from any scheme but SSH's, and from SSH's the
 /// password, which leaves the user name, no secret; and the query and fragment, which may
-/// hold a token. Git's short form for SSH, `user@host:path`, holds no password, and other
-/// addresses, such as a folder's, no credential: they stay as they are.
+/// hold a token. Git's short form for SSH, `user@host:path`, holds no password, and a
+/// folder's address, with the scheme `file` or none, no credential: they stay as they are.
+///
+/// A user name or password that holds a `/`, `?` or `#`, which it may not, goes too where it
+/// shows: a port that is no number, or a colon in the path before the last `@`. Where what
+/// comes before the `/` reads as a host and its port, it is one, as Git reads it.
 #[must_use]
 pub(super) fn recordable_address(address: &str) -> String {
 	let Some((scheme, rest)) = address.split_once("://") else {
 		return address.to_owned();
 	};
+	if scheme.eq_ignore_ascii_case("file") {
+		return address.to_owned();
+	}
 	let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+	let end = match rest.rfind('@') {
+		Some(at) if at > end && (!has_port(&rest[..end]) || has_colon(&rest[end..at])) => {
+			let host = &rest[at + 1..];
+			at + 1 + host.find(['/', '?', '#']).unwrap_or(host.len())
+		}
+		_ => end,
+	};
 	let (authority, path) = rest.split_at(end);
 	let host = match authority.rsplit_once('@') {
 		Some((user, host)) if is_ssh(scheme) => match user.split_once(':') {
@@ -29,6 +43,21 @@ pub(super) fn recordable_address(address: &str) -> String {
 	};
 	let path = path.split(['?', '#']).next().unwrap_or_default();
 	format!("{scheme}://{host}{path}")
+}
+
+/// Whether what follows the colon of an address's authority, if it has one, is a port.
+fn has_port(authority: &str) -> bool {
+	let host = authority
+		.rsplit_once('@')
+		.map_or(authority, |(_, host)| host);
+	let after = host.rsplit_once(']').map_or(host, |(_, after)| after);
+	(after.split_once(':'))
+		.is_none_or(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+}
+
+/// Whether the path that an address goes on with, before its query or fragment, has a colon.
+fn has_colon(rest: &str) -> bool {
+	(rest.split(['?', '#']).next()).is_some_and(|path| path.contains(':'))
 }
 
 /// Whether a scheme is SSH's, in any case.
@@ -165,6 +194,37 @@ mod tests {
 			),
 			("git@example.com:me/a.git", "git@example.com:me/a.git"),
 			("/home/me/a.git", "/home/me/a.git"),
+			// Passwords that would have to be escaped, and are not.
+			(
+				"https://ada:pa/ss@example.com/a.git",
+				"https://example.com/a.git",
+			),
+			("https://ada:to#ken@example.com/a", "https://example.com/a"),
+			("https://ada:a?b@c/d@example.com", "https://example.com"),
+			(
+				"ssh://git:pa/ss@example.com:22/a.git",
+				"ssh://git@example.com:22/a.git",
+			),
+			("https://ada:/secret@example.com/a", "https://example.com/a"),
+			(
+				"https://corp/ada:secret@git.example.com/a.git",
+				"https://git.example.com/a.git",
+			),
+			// An `@` in the path is no credential's.
+			(
+				"https://example.com/a.git?for=ada:x@home",
+				"https://example.com/a.git",
+			),
+			(
+				"file://C:\\Users\\ada/repos/me@work/x#1.git",
+				"file://C:\\Users\\ada/repos/me@work/x#1.git",
+			),
+			(
+				"https://example.com:8080/@ada/a.git",
+				"https://example.com:8080/@ada/a.git",
+			),
+			("https://u:p@[::1]:8080/@ada/a", "https://[::1]:8080/@ada/a"),
+			("https://[::1]/ada@home/a", "https://[::1]/ada@home/a"),
 		] {
 			assert_eq!(recordable_address(given), recorded, "{given}");
 		}
