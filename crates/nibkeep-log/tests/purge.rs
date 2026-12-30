@@ -304,6 +304,94 @@ fn the_key_of_a_purged_change_sent_alone_brings_nothing_back() {
 }
 
 #[test]
+fn a_purged_value_stays_gone_in_whatever_order_its_purge_and_its_parts_arrive() {
+	let mut space = space("every order of a purge");
+	let ada = space.ada;
+	let name = add(&mut space.rng, ada, NAME, text("Ada"));
+	let before = space
+		.phone
+		.commit(&space.keys, vec![name], start() - 60_000, &mut space.rng);
+	let edited = edited(&mut space);
+	let second = (space.phone.log.parcels().infallible().into_iter())
+		.find(|parcel| parcel.change.parents().contains(&edited.first.id()))
+		.expect("the change that replaces the address");
+	let purge = space
+		.phone
+		.log
+		.purge(
+			&space.phone.key,
+			&space.keys,
+			[edited.old_address],
+			start() + 120_000,
+			&mut space.rng,
+		)
+		.expect("purges");
+	let purged = edited.first.id();
+	let payload = edited.first.payload.clone().expect("a payload");
+	let key = edited.first.keys[0].clone();
+	let mut header = edited.first.clone();
+	(header.payload, header.keys) = (None, Vec::new());
+	let whole = |parcel: &Parcel| Part::Header(Box::new(parcel.clone()));
+	let parts = [
+		whole(&before),
+		whole(&header),
+		Part::Payload(purged, payload.clone()),
+		Part::Key(purged, key.clone()),
+		whole(&second),
+		whole(&purge),
+	];
+	let mut waited_with_both = 0;
+	for order in 0..720 {
+		// The parts in one of their orders, which the number tells.
+		let (mut left, mut order) = (parts.to_vec(), order);
+		let mut arriving = Vec::new();
+		while !left.is_empty() {
+			arriving.push(left.remove(order % left.len()));
+			order /= left.len() + 1;
+		}
+		let mut log = Device::new(&mut space.rng, space.phone.log.space()).log;
+		log.set_secret_fields([field(PASSWORD)]);
+		let wall = start() + 180_000;
+		let mut arrive = |part: Part| match part {
+			Part::Header(parcel) => log.receive(*parcel, &space.keys, wall).map(|_| ()),
+			Part::Payload(id, payload) => log.receive_payload(id, payload, &space.keys).map(|_| ()),
+			Part::Key(id, key) => log.receive_change_key(id, key, &space.keys).map(|_| ()),
+		};
+		let mut early = Vec::new();
+		for part in arriving {
+			match arrive(part.clone()) {
+				Ok(()) => {}
+				// A payload or a key of a change that is not there yet is sent again.
+				Err(LogError::UnknownChange) => early.push(part),
+				Err(error) => panic!("{error}"),
+			}
+		}
+		waited_with_both += usize::from(early.is_empty());
+		// Then everything is sent once more, the payload and the key before the rest.
+		for part in early.into_iter().chain(parts.iter().rev().cloned()) {
+			arrive(part).expect("takes it, or has it");
+		}
+		assert_eq!(
+			log.receive_payload(purged, payload.clone(), &space.keys),
+			Ok(false)
+		);
+		assert_eq!(
+			log.receive_change_key(purged, key.clone(), &space.keys),
+			Ok(false)
+		);
+		assert_eq!(log.payload(purged, &space.keys), Ok(None));
+		nibkeep_testkit::assert_empty!(log.change_keys_of(purged).infallible());
+		assert_eq!(log.state().statement(edited.old_address).infallible(), None);
+		assert_eq!(texts(&log, ada, NOTE), ["met at the library"]);
+		assert_eq!(log.state(), space.phone.log.state());
+	}
+	assert_eq!(
+		waited_with_both, 240,
+		"the orders in which nothing came too early"
+	);
+}
+
+#[test]
 fn a_purge_of_one_of_two_competing_values_leaves_the_other_current() {
 	let mut space = space("competing values");
 	let ada = space.ada;
