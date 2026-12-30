@@ -21,7 +21,7 @@ use nibkeep_std::{FILE, PHOTO, TAKEN};
 use nibkeep_testkit::assert_empty;
 use nibkeep_testkit::media::Photo;
 
-use crate::common::copies::{DESK, Devices, LAPTOP, new_folder, write_at};
+use crate::common::copies::{DESK, Devices, LAPTOP, edit_unseen, new_folder, write_at};
 use crate::common::this_day;
 
 /// Folders registered for files on demand, as an app does, until the test ends.
@@ -446,6 +446,37 @@ fn a_file_saved_there_is_recorded_and_can_give_its_space_back() {
 	test.bring();
 	test.assert_stands_for("notes.md", b"four\n");
 	test.assert_in_step();
+}
+
+#[test]
+fn an_edit_that_only_its_hash_tells_never_gives_its_space_back() {
+	use std::os::windows::fs::OpenOptionsExt as _;
+	let mut test = OnDemand::new("saved, edited unseen", &[("notes.md", b"one\n")]);
+	test.show();
+	let new = test.at("new.txt");
+	write_at(&test.devices.roots[DESK], "new.txt", b"aaaa\n");
+	age(&new);
+	// While a program keeps it from being replaced, it is recorded and gets no name.
+	let held = (fs::File::options().read(true).share_mode(1).open(&new)).expect("opens");
+	let kept = test.pass(DESK);
+	assert_eq!(kept.recorded, [change("new.txt", Change::New)]);
+	assert!(placeholder_at(&new).expect("reads").is_none());
+	drop(held);
+	edit_unseen(&new, b"AAAA\n");
+	// Nor does it get that of the version it does not hold, with which Windows may drop it.
+	assert_empty!(test.pass(DESK).recorded);
+	assert!(placeholder_at(&new).expect("reads").is_none());
+	assert_eq!(fs::read(&new).expect("reads"), b"AAAA\n");
+	// One that holds the version is named, whatever else changed of it.
+	fs::write(&new, "aaaa, and more\n").expect("saves");
+	age(&new);
+	assert_eq!(
+		test.pass(DESK).recorded,
+		[change("new.txt", Change::Edited)]
+	);
+	let (name, in_step) = name_of(&new);
+	assert_eq!(name.content, Some(Hash::of(b"aaaa, and more\n")));
+	assert!(in_step);
 }
 
 #[test]

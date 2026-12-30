@@ -1,6 +1,6 @@
-//! The number by which a file system knows a file or a folder, and the volume it is on, by
-//! `GetFileInformationByHandleEx` with `FileIdInfo`: Rust's standard library gives it only
-//! in its unstable parts.
+//! What a file system knows of a file or a folder, by `GetFileInformationByHandleEx`, and
+//! Rust's standard library gives only in its unstable parts: its number and the volume it is
+//! on, and when it last changed.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -8,10 +8,12 @@ use std::mem::size_of;
 use std::os::windows::fs::OpenOptionsExt as _;
 use std::os::windows::io::AsRawHandle as _;
 use std::path::Path;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows_sys::Win32::Storage::FileSystem::{
-	FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_SHARE_DELETE,
-	FILE_SHARE_READ, FILE_SHARE_WRITE, FileIdInfo, GetFileInformationByHandleEx,
+	FILE_BASIC_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
+	FILE_INFO_BY_HANDLE_CLASS, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FileBasicInfo,
+	FileIdInfo, GetFileInformationByHandleEx,
 };
 
 /// The number of the file, link or folder at `path` on its volume, which it keeps when it is
@@ -24,12 +26,37 @@ use windows_sys::Win32::Storage::FileSystem::{
 /// What Windows says if nothing is there, or if the volume gives its files no lasting number,
 /// as FAT and exFAT do not.
 pub fn file_number(path: &Path) -> io::Result<u128> {
-	let file = OpenOptions::new()
+	Ok(file_identity(&open(path)?)?.1)
+}
+
+/// When the file, link or folder at `path` last changed in anything, its content, its name or
+/// its attributes, as NTFS notes by itself. A program that gives a file it wrote its old
+/// modification time back does not set this back. It needs no right to read the file, waits
+/// for no program that holds it, and fetches nothing from a cloud.
+///
+/// # Errors
+///
+/// What Windows says if nothing is there, and an error if the volume does not say it, as FAT
+/// does not.
+pub fn changed_at(path: &Path) -> io::Result<SystemTime> {
+	/// From 1601, where Windows counts from, to 1970, in units of 100 nanoseconds.
+	const TO_1970: i64 = 116_444_736_000_000_000;
+	let info = FILE_BASIC_INFO::default();
+	let told = ask(&open(path)?, FileBasicInfo, info)?.ChangeTime;
+	(told.checked_sub(TO_1970))
+		.and_then(|units| u64::try_from(units).ok())
+		.and_then(|units| units.checked_mul(100))
+		.and_then(|nanos| UNIX_EPOCH.checked_add(Duration::from_nanos(nanos)))
+		.ok_or_else(|| io::Error::other("the volume does not say when the file changed"))
+}
+
+/// Opens what is at `path` itself, only to ask of it.
+fn open(path: &Path) -> io::Result<File> {
+	OpenOptions::new()
 		.access_mode(0)
 		.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
 		.custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
-		.open(path)?;
-	Ok(file_identity(&file)?.1)
+		.open(path)
 }
 
 /// Which file, link or folder is open: the serial number of its volume, and its number there,
@@ -39,24 +66,32 @@ pub fn file_number(path: &Path) -> io::Result<u128> {
 ///
 /// What Windows says if the volume gives its files no lasting number, as FAT and exFAT do not.
 pub fn file_identity(file: &File) -> io::Result<(u64, u128)> {
-	let mut info = FILE_ID_INFO::default();
-	let length = u32::try_from(size_of::<FILE_ID_INFO>()).map_err(io::Error::other)?;
-	// SAFETY: the handle is `file`'s, open while it lives; `info` is a `FILE_ID_INFO`, which is
-	// what the class asked for writes, and holds `length` bytes; the call keeps no pointer.
+	let info = ask(file, FileIdInfo, FILE_ID_INFO::default())?;
+	let number = u128::from_le_bytes(info.FileId.Identifier);
+	Ok((info.VolumeSerialNumber, number))
+}
+
+/// What Windows answers of an open file, written over `info`.
+fn ask<T: Asked>(file: &File, class: FILE_INFO_BY_HANDLE_CLASS, mut info: T) -> io::Result<T> {
+	let length = u32::try_from(size_of::<T>()).map_err(io::Error::other)?;
+	// SAFETY: the handle is `file`'s, open while it lives; `info` holds `length` bytes, of which
+	// the call writes no more, and is of numbers alone, so whatever it writes is one; the call
+	// keeps no pointer.
 	let done = unsafe {
-		GetFileInformationByHandleEx(
-			file.as_raw_handle(),
-			FileIdInfo,
-			(&raw mut info).cast(),
-			length,
-		)
+		GetFileInformationByHandleEx(file.as_raw_handle(), class, (&raw mut info).cast(), length)
 	};
 	if done == 0 {
 		return Err(io::Error::last_os_error());
 	}
-	let number = u128::from_le_bytes(info.FileId.Identifier);
-	Ok((info.VolumeSerialNumber, number))
+	Ok(info)
 }
+
+/// What [`ask`] may have written over: structures of numbers alone.
+trait Asked {}
+
+impl Asked for FILE_BASIC_INFO {}
+
+impl Asked for FILE_ID_INFO {}
 
 #[cfg(test)]
 mod tests {
@@ -85,6 +120,30 @@ mod tests {
 		assert_ne!(identity(&open(&one)), of_one);
 		assert_eq!(identity(&open(&one)).0, of_one.0);
 		drop(was);
+		let _ = fs::remove_dir_all(&folder);
+	}
+
+	#[test]
+	fn an_edit_that_keeps_a_file_s_time_shows_in_when_it_changed() {
+		let folder =
+			std::env::temp_dir().join(format!("nibkeep-drives-changed-{}", std::process::id()));
+		let _ = fs::remove_dir_all(&folder);
+		fs::create_dir_all(&folder).expect("makes a folder");
+		let path = folder.join("one.txt");
+		let before = SystemTime::now() - Duration::from_secs(2);
+		fs::write(&path, "one").expect("writes");
+		let written = changed_at(&path).expect("says when");
+		assert!(written > before && written < before + Duration::from_secs(600));
+		let modified = |path: &Path| fs::metadata(path).and_then(|file| file.modified());
+		let was = modified(&path).expect("a time");
+		std::thread::sleep(Duration::from_millis(50));
+		fs::write(&path, "two").expect("writes");
+		(File::options().write(true).open(&path))
+			.and_then(|file| file.set_modified(was))
+			.expect("sets its time back");
+		assert_eq!(modified(&path).expect("a time"), was);
+		assert!(changed_at(&path).expect("says when") > written);
+		assert!(changed_at(&folder.join("none.txt")).is_err());
 		let _ = fs::remove_dir_all(&folder);
 	}
 

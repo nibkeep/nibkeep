@@ -54,7 +54,7 @@ pub use cloud::{
 #[cfg(windows)]
 pub use junction::link_to_folder;
 #[cfg(windows)]
-pub use number::{file_identity, file_number};
+pub use number::{changed_at, file_identity, file_number};
 #[cfg(windows)]
 pub use power::on_battery;
 pub use private::{how_to_make_private, make_private_file, make_private_folder, others_may_open};

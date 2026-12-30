@@ -27,8 +27,10 @@ use super::locate::{Listings, Located, located_in};
 use super::pace::Pacing;
 use super::secrecy::is_nibsecret;
 use super::state::{FolderState, split};
+#[cfg(windows)]
+use super::walk::nanos;
 use super::walk::{Found, FoundKind, NIBIGNORE, glance, look};
-use super::write::{Content, Place, not_placed};
+use super::write::{Content, Place, copy_version, not_placed, same_version};
 use crate::NodeError;
 use crate::library::Library;
 use crate::rename::arrive;
@@ -212,6 +214,22 @@ fn name_file(found: &Found, name: &PlaceholderName, stays: bool) -> io::Result<(
 	{
 		let _ = (found, name, stays);
 		Err(io::ErrorKind::Unsupported.into())
+	}
+}
+
+/// Whether anything of a file changed since `read_at`, in nanoseconds since 1970, as the system
+/// says by itself, or it does not say.
+fn may_have_changed_since(found: &Found, read_at: i64) -> bool {
+	#[cfg(windows)]
+	{
+		(nibkeep_drives::changed_at(&found.on_disk).ok())
+			.and_then(nanos)
+			.is_none_or(|changed| changed >= read_at)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (found, read_at);
+		true
 	}
 }
 
@@ -573,6 +591,14 @@ fn name_as_held(path: &str, (entry, is_secret): (&Entry, bool), found: &Found) -
 		return true;
 	};
 	if found.kind != FoundKind::File || !entry.untouched(found.size, found.modified) {
+		return false;
+	}
+	// The system may drop what the file holds once it has the name, so an edit that kept its
+	// size and time is looked for, where the system says that something changed.
+	if !found.away
+		&& may_have_changed_since(found, entry.read_at)
+		&& !copy_version(found).is_some_and(|holds| same_version(found, &holds, &entry.version))
+	{
 		return false;
 	}
 	// A merge of branches is on the disk alone, until a version records it.
