@@ -433,6 +433,14 @@ mod tests {
 		(root, own)
 	}
 
+	/// Gives a file a second name, or a copy where there are no hard links, as Android lets
+	/// no app make one.
+	fn also_at(file: &Path, at: &Path) {
+		if fs::hard_link(file, at).is_err() {
+			fs::copy(file, at).expect("copies");
+		}
+	}
+
 	/// Checks that the place holds a `.nib` file that names `/library`, and nothing else.
 	fn assert_names(root: &Path) {
 		let file = root.join(LIBRARY_DATA);
@@ -452,7 +460,7 @@ mod tests {
 		assert_names(&root);
 		// By another name of the same file, too, nothing else changes.
 		fs::remove_file(root.join(LIBRARY_DATA)).expect("deletes");
-		fs::hard_link(&own, root.join(LIBRARY_DATA)).expect("links");
+		also_at(&own, &root.join(LIBRARY_DATA));
 		write(&root, library).expect("writes over it");
 		assert_names(&root);
 		assert_eq!(fs::read_to_string(&own).expect("reads"), "own\n");
@@ -461,7 +469,7 @@ mod tests {
 	#[test]
 	fn what_a_write_cut_short_left_is_no_obstacle() {
 		let (root, own) = place("cut short");
-		fs::hard_link(&own, being_written(&root)).expect("links");
+		also_at(&own, &being_written(&root));
 		write(&root, Path::new("/library")).expect("writes");
 		assert_names(&root);
 		assert_eq!(fs::read_to_string(&own).expect("reads"), "own\n");
