@@ -150,10 +150,18 @@ Everything that NibKeep reads from a disk or another device has a fuzz target in
 ```sh
 cp Cargo.lock fuzz/
 cd fuzz
-cargo +nightly fuzz run log corpus/log seeds/log -- -max_total_time=300
+cargo test write_large_inputs -- --ignored
+for target in $(cargo +nightly fuzz list); do
+  for length in 8192 1048576; do
+    cargo +nightly fuzz run "$target" "corpus/$target" "seeds/$target" -- -max_len=$length \
+      -malloc_limit_mb=32 -rss_limit_mb=1024 -timeout=60 -max_total_time=300
+  done
+done
 ```
 
-New inputs go to `corpus/`, which is not kept. An input that fails goes to `artifacts/`; once the bug is fixed, copy it into `seeds/<target>/`, so that every push replays it with `cargo test --manifest-path fuzz/Cargo.toml`.
+Each target runs for 10 minutes: first with short inputs, of which it tries many, then with inputs of up to 1 MiB, which are long enough to pass the limits on how many items and pieces are read. No reader takes 32 MiB at once or 60 seconds for one, so an input that does has found a fault.
+
+New inputs go to `corpus/`, which is not kept. An input that fails goes to `artifacts/`; once the bug is fixed, copy it into `seeds/<target>/`, so that every push replays it with `cargo test --manifest-path fuzz/Cargo.toml`. The replay also makes large inputs, up to the 16 MiB of the longest message (`fuzz/tests/large/`), and on Linux it limits the time and the memory that each input takes.
 
 ## Coverage
 
