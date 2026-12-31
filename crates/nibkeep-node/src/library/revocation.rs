@@ -485,6 +485,13 @@ impl Library {
 		settled
 	}
 
+	/// Whether this replica writes in a space with a key that nobody who was ended there holds,
+	/// as [`Library::choose_writing_key_with`] says.
+	pub(crate) fn writes_with_a_safe_key(&mut self, space: SpaceId) -> Result<bool, NodeError> {
+		let roster = self.roster(space)?;
+		self.choose_writing_key_with(space, &roster)
+	}
+
 	/// Settles one space's keys after a sync, as [`Library::settle_keys`] says.
 	fn settle_space(
 		&mut self,

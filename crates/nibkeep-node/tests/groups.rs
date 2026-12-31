@@ -20,7 +20,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::{KeyId, PassphraseParams};
 use nibkeep_governance::{GroupRef, add_group, replica_record};
 use nibkeep_model::{FieldName, Name, TypeName, Value};
-use nibkeep_node::{Library, MemberRole, NewProtection, NodeError, Syncing, Unlocker};
+use nibkeep_node::{Library, MemberRole, NewProtection, NodeError, Replica, Syncing, Unlocker};
 use nibkeep_sync::Holder as _;
 use nibkeep_testkit::TestRng;
 
@@ -914,14 +914,18 @@ enum Ended {
 	Removed,
 }
 
-/// Once a group left a space, or somebody left the group, the devices that were in it through
-/// the group say that they are out and write nothing more there, whatever changes in the group.
+/// Once a group left a space, or somebody left the group, the space has a new key at once, and
+/// the devices that were in it through the group say that they are out and write nothing more
+/// there, whatever changes in the group.
 fn ends_once(how: Ended) {
 	let mut rng = TestRng::new(&format!("in no more: {how:?}"));
 	let mut families = household_in_family(&mut rng);
 	let (household, family) = (families.household, families.family);
 	let at = families.at;
 	let mona = &mut families.mona;
+	let (known, _) = families.sam.space_key_numbers(family).expect("reads");
+	let (_, before) = mona.space_key_numbers(family).expect("reads");
+	assert!(known.contains(&before));
 	match how {
 		Ended::Withdrawn => mona.withdraw_group(household, family, at, &mut rng),
 		Ended::TakenOut => {
@@ -934,6 +938,9 @@ fn ends_once(how: Ended) {
 		}
 	}
 	.expect("ends it");
+	// What Mona writes next, before any sync, is under a key that Sam never had.
+	let (_, after) = mona.space_key_numbers(family).expect("reads");
+	assert!(!known.contains(&after));
 	note(mona, family, "Christmas list", at + 100, &mut rng).expect("adds");
 	families.at += 1_000;
 	families.sync_all(2);
@@ -999,6 +1006,38 @@ fn an_admin_who_withdraws_their_own_way_into_a_space_writes_nothing_there() {
 	let (known, _) = families.sam.space_key_numbers(family).expect("reads");
 	let (_, after) = families.gran.space_key_numbers(family).expect("reads");
 	assert!(!known.contains(&after));
+}
+
+/// A device that its person revokes loses, at once, the spaces that it is in through a group:
+/// what the person writes next there is under a new key, and no replica syncs them with it.
+#[test]
+fn a_device_revoked_in_a_group_is_out_of_its_spaces_at_once() {
+	let mut rng = TestRng::new("a phone in a space through a group");
+	let mut families = household_in_family(&mut rng);
+	let family = families.family;
+	let mut lost = pair_device(&mut families.sam, "a lost phone", "lost", &mut rng);
+	for _ in 0..4 {
+		families.at = sync_rounds(&mut families.sam, &mut lost, families.at, 1);
+		families.sync_all(1);
+	}
+	let (known, _) = lost.space_key_numbers(family).expect("reads");
+	let (_, before) = families.sam.space_key_numbers(family).expect("reads");
+	assert!(known.contains(&before));
+	let key = own_key(&lost);
+	let replicas = families.sam.replicas().expect("lists");
+	let its = |replica: &&Replica| replica.signing.as_ref() == Some(&key);
+	let record = replicas.iter().find(its).expect("listed").id;
+	let at = families.at;
+	(families.sam.revoke(&[record], at, &mut rng)).expect("revokes");
+	let (_, after) = families.sam.space_key_numbers(family).expect("reads");
+	assert!(!known.contains(&after));
+	families.at += 1_000;
+	families.sync_all(2);
+	let wall = || at;
+	for library in [&mut families.sam, &mut families.mona, &mut families.gran] {
+		let shared = Syncing::new(library, &wall).spaces_with(&key.short());
+		assert!(!shared.expect("tells").contains(&family));
+	}
 }
 
 /// A device that its person revoked stays out of a space that the person leaves later: only the

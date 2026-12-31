@@ -541,7 +541,8 @@ impl Library {
 	}
 
 	/// After a change to a group that this replica made: follows it in each space it holds
-	/// that the group is in, at any level, and anchors the change there.
+	/// that the group is in, at any level, anchors the change there, and gives the space a new
+	/// key at once where the change ended somebody who holds the one it writes with.
 	pub(crate) fn after_group_change(
 		&mut self,
 		group: SpaceId,
@@ -556,6 +557,9 @@ impl Library {
 			if self.inner_groups(space)?.contains(&group) {
 				self.follow_groups(space)?;
 				self.anchor_groups(space, wall_millis, rng)?;
+				if self.check_not_revoked(space).is_ok() && !self.writes_with_a_safe_key(space)? {
+					self.after_departure(space, wall_millis, rng);
+				}
 			}
 		}
 		Ok(())
