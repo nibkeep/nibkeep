@@ -408,9 +408,9 @@ impl Run {
 		}
 	}
 
-	/// Rules 9 and 10: a device goes on reading each content that it could read, unless a purge
-	/// that came to it took a version with that content, or one that counts took a sealed blob,
-	/// and never reads another for it.
+	/// Rules 9 and 10: a device goes on reading each content that it could read while a change
+	/// that counts states it, unless a purge that came to it took a version with that content,
+	/// or one that counts took a sealed blob, and never reads another for it.
 	fn check_contents(&mut self, device: usize, seen: &Seen) {
 		let name = NAMES[device];
 		let trip = self.facts.trip;
@@ -434,6 +434,10 @@ impl Run {
 			.filter(|fact| took.contains(&fact.id))
 			.flat_map(contents_of)
 			.collect();
+		let stated: BTreeSet<Hash> = (self.trip.facts.iter().enumerate())
+			.filter(|(place, _)| judge.counts(*place))
+			.flat_map(|(_, fact)| contents_of(fact))
+			.collect();
 		let mut read = Vec::new();
 		for content in self.contents.keys().copied().collect::<Vec<_>>() {
 			let content = &content;
@@ -443,6 +447,7 @@ impl Run {
 				});
 			let Some(bytes) = bytes else {
 				let lost = !some_blob_went
+					&& stated.contains(content)
 					&& !taken.contains(content)
 					&& self.could_read.contains(&(device, *content));
 				if !lost {
