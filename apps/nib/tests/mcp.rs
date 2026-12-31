@@ -791,7 +791,7 @@ const SENTINEL: &str = "s3ntinel";
 /// The password.
 const PASSWORD: &str = "s3ntinel-bank";
 
-/// What the calls of [`asked_of`] name.
+/// What the calls of [`questions`] and [`no_tool_shows_a_secret`] name.
 struct Named {
 	/// The login, whose password is secret.
 	login: String,
@@ -873,16 +873,17 @@ fn with_secrets(name: &str) -> (Setup, Named) {
 	(setup, named.expect("prepared"))
 }
 
-/// What to ask of a tool that could make it show a secret, the most telling first: every tool
-/// that the server lists has to be here.
-fn asked_of(tool: &str, named: &Named) -> Vec<Value> {
+/// What to ask of a tool that could make it show a secret, and what names a secret field, which
+/// it has to refuse. Every tool that the server lists has to be here; those that only change
+/// something have no questions.
+fn questions(tool: &str, named: &Named) -> (Vec<Value>, Vec<Value>) {
 	let Named {
 		login,
 		file,
 		revisions: [first, second],
 	} = named;
 	let paths = [".env", "page.md", "plain.txt"];
-	match tool {
+	let asked = match tool {
 		"blame" => paths
 			.map(|path| json!({ "folder": "notes", "path": path }))
 			.to_vec(),
@@ -892,30 +893,13 @@ fn asked_of(tool: &str, named: &Named) -> Vec<Value> {
 			json!({ "folder": "notes", "from": second }),
 			json!({ "folder": "notes", "from": second, "to": first }),
 		],
-		"edit" => vec![
-			// Under a name that no secret file has.
-			json!({ "entity": file, "changes": ["org.nibkeep.name=plain.txt"] }),
-			json!({ "entity": file, "changes": ["std.secret-content="] }),
-			json!({ "entity": login, "changes": ["std.password=mine"] }),
-			json!({ "entity": login, "changes": ["std.password+=mine"] }),
-			json!({ "entity": login, "changes": ["std.password="] }),
-			json!({ "entity": login, "changes": ["std.username=ada"] }),
-			json!({ "entity": login, "delete": true }),
-			json!({ "entity": login, "restore": true }),
-		],
 		"find" => [SENTINEL, "s3ntinel-two", PASSWORD, "TOKEN", "Bank"]
 			.map(|words| json!({ "words": words, "all": true }))
 			.to_vec(),
-		"history" => vec![
-			json!({ "entity": file }),
-			json!({ "entity": login }),
-			json!({ "entity": login, "field": "std.password" }),
-			json!({ "entity": file, "field": "std.secret-content" }),
-		],
+		"history" => vec![json!({ "entity": file }), json!({ "entity": login })],
 		"list" => vec![
 			json!({ "type": "std.login" }),
 			json!({ "type": "std.secret-file" }),
-			json!({ "type": "std.login", "sort": "std.password" }),
 		],
 		"log" => {
 			let at = |path: &str| json!({ "folder": "notes", "path": path });
@@ -923,16 +907,6 @@ fn asked_of(tool: &str, named: &Named) -> Vec<Value> {
 			asked.extend(paths.map(at));
 			asked
 		}
-		"merge" => vec![
-			json!({ "entity": login, "into": "Shop" }),
-			json!({ "entity": file, "into": "page.md" }),
-			json!({ "entity": login, "undo": true }),
-			json!({ "entity": file, "undo": true }),
-		],
-		"new" => vec![
-			json!({ "type": "std.login", "values": ["name=Post", "std.password=mine"] }),
-			json!({ "type": "std.login", "values": ["name=Post"] }),
-		],
 		"show" => vec![
 			json!({ "entity": login }),
 			json!({ "entity": file }),
@@ -941,30 +915,47 @@ fn asked_of(tool: &str, named: &Named) -> Vec<Value> {
 		],
 		"status" | "sync" => vec![json!({})],
 		"types" => vec![json!({}), json!({ "type": "std.login" })],
+		"edit" | "merge" | "new" => vec![],
 		other => panic!("no call of {other} tries to have it show a secret"),
-	}
+	};
+	let refused = match tool {
+		"history" => vec![
+			json!({ "entity": login, "field": "std.password" }),
+			json!({ "entity": file, "field": "std.secret-content" }),
+		],
+		"list" => vec![json!({ "type": "std.login", "sort": "std.password" })],
+		_ => vec![],
+	};
+	(asked, refused)
 }
 
-/// Calls every tool that the server lists, with the first `most` of [`asked_of`], in `rounds`, of
-/// which a later one finds what the calls before it changed; each answers something at least once.
-fn no_tool_shows_a_secret(
-	server: &mut McpServer,
-	test: &mut Test,
-	named: &Named,
-	(rounds, most): (usize, usize),
-) {
-	let listed = json!({
-		"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "_meta": meta() },
-	});
-	let listed = request(server, test, &listed);
-	let tools: Vec<&str> = (listed["result"]["tools"].as_array().expect("tools").iter())
-		.map(|tool| tool["name"].as_str().expect("a name"))
-		.collect();
-	let mut answered = std::collections::BTreeSet::new();
-	let mut ask = |tool: &str, arguments: &Value| {
+/// What tools did to the login and the secret file before they are asked.
+#[derive(Clone, Copy, Debug)]
+enum Secrets {
+	AsTheyWere,
+	Edited,
+	/// Merged into another login, and into the page beside the file, until this is undone.
+	Merged,
+	/// Deleted, until they are restored.
+	Deleted,
+}
+
+/// A server whose every answer is searched for the secrets of [`with_secrets`].
+struct Searched<'a> {
+	server: &'a mut McpServer,
+	test: &'a mut Test,
+	/// The hashes of what the secret file held, which tell a right guess of it too.
+	hashes: [String; 3],
+	/// The tools that answered something.
+	answered: std::collections::BTreeSet<String>,
+}
+
+impl Searched<'_> {
+	/// Calls a tool: whether it answered, and all that it said.
+	fn ask(&mut self, tool: &str, arguments: &Value) -> (bool, String) {
 		let response = request(
-			server,
-			test,
+			self.server,
+			self.test,
 			&json!({
 				"jsonrpc": "2.0",
 				"id": 7,
@@ -972,73 +963,216 @@ fn no_tool_shows_a_secret(
 				"params": { "name": tool, "arguments": arguments, "_meta": meta() },
 			}),
 		);
-		if response["result"]["isError"] == false {
-			answered.insert(tool.to_owned());
+		let answered = response["result"]["isError"] == false;
+		if answered {
+			self.answered.insert(tool.to_owned());
 		}
-		response.to_string()
-	};
-	// What a file held tells a guess of it right by its hash too.
-	let hashes = ["one", "two", "three"].map(|text| {
-		let hash = nibkeep_base::Hash::of(format!("TOKEN={SENTINEL}-{text}\n").as_bytes());
-		hash.to_string().replace("blake3:", "")
-	});
-	for _ in 0..rounds {
-		for tool in &tools {
-			for arguments in asked_of(tool, named).into_iter().take(most) {
-				let said = ask(tool, &arguments);
-				let shows = |secret: &str| said.contains(secret);
-				assert!(!shows(SENTINEL), "{tool} {arguments}: {said}");
-				assert!(
-					!hashes.iter().any(|hash| shows(hash)),
-					"{tool} {arguments}: {said}"
-				);
-			}
-		}
-		// Nor is a right guess of a secret told from a wrong one.
-		let mut guess = |tool: &str, arguments: &dyn Fn(&str) -> Value| {
-			let mut said = |guess: &str| ask(tool, &arguments(guess)).replace(guess, "…");
-			assert_eq!(said(PASSWORD), said("s3ntinel-bonk"), "{tool}");
-		};
-		guess("find", &|guess| json!({ "words": guess }));
-		guess(
-			"list",
-			&|guess| json!({ "type": "std.login", "where": [format!("std.password={guess}")] }),
+		(answered, response.to_string())
+	}
+
+	/// Calls a tool, which must not show a secret: whether it answered, and what it said.
+	fn search(&mut self, tool: &str, arguments: &Value) -> (bool, String) {
+		let (answered, said) = self.ask(tool, arguments);
+		let shows = |secret: &str| said.contains(secret);
+		assert!(!shows(SENTINEL), "{tool} {arguments}: {said}");
+		assert!(
+			!self.hashes.iter().any(|hash| shows(hash)),
+			"{tool} {arguments}: {said}"
 		);
-		guess(
-			"edit",
-			&|guess| json!({ "entity": named.login, "changes": [format!("std.password-={guess}")] }),
+		(answered, said)
+	}
+
+	/// Calls a tool, which does what it is asked.
+	fn does(&mut self, tool: &str, arguments: &Value) {
+		let (answered, said) = self.search(tool, arguments);
+		assert!(answered, "{tool} {arguments}: {said}");
+	}
+
+	/// Calls a tool with a secret field, which it refuses as such.
+	fn refuses(&mut self, tool: &str, arguments: &Value) {
+		let (answered, said) = self.search(tool, arguments);
+		assert!(
+			!answered && said.contains("is secret"),
+			"{tool} {arguments}: {said}"
 		);
 	}
-	assert!(answered.iter().eq(&tools), "{answered:?}");
+
+	/// Asks every tool that the server lists all of [`questions`], and guesses the password.
+	fn ask_all(&mut self, named: &Named) {
+		for tool in listed(self.server, self.test) {
+			let (asked, refused) = questions(&tool, named);
+			for arguments in &asked {
+				// The folder may hold nothing at a path, or a secret file.
+				if arguments.get("path").is_some() {
+					self.search(&tool, arguments);
+				} else {
+					self.does(&tool, arguments);
+				}
+			}
+			for arguments in &refused {
+				self.refuses(&tool, arguments);
+			}
+		}
+		let found = self.guess("find", &|guess| json!({ "words": guess }));
+		assert!(found.contains(r#""entities":[]"#), "{found}");
+		let field = |sign: &str, guess: &str| [format!("std.password{sign}{guess}")];
+		for said in [
+			self.guess(
+				"list",
+				&|guess| json!({ "type": "std.login", "where": field("=", guess) }),
+			),
+			self.guess(
+				"edit",
+				&|guess| json!({ "entity": named.login, "changes": field("-=", guess) }),
+			),
+		] {
+			assert!(said.contains("is secret"), "{said}");
+		}
+	}
+
+	/// Asks all while the secrets are so.
+	fn ask_while(&mut self, secrets: Secrets, named: &Named) {
+		let Named { login, file, .. } = named;
+		match secrets {
+			Secrets::AsTheyWere => self.ask_all(named),
+			Secrets::Edited => {
+				self.edit(named);
+				self.ask_all(named);
+			}
+			Secrets::Merged => {
+				self.does("merge", &json!({ "entity": login, "into": "Shop" }));
+				self.does("merge", &json!({ "entity": file, "into": "page.md" }));
+				self.ask_all(named);
+				for entity in [login, file] {
+					self.does("merge", &json!({ "entity": entity, "undo": true }));
+				}
+			}
+			Secrets::Deleted => {
+				for entity in [login, file] {
+					self.does("edit", &json!({ "entity": entity, "delete": true }));
+				}
+				self.ask_all(named);
+				for entity in [login, file] {
+					self.does("edit", &json!({ "entity": entity, "restore": true }));
+				}
+			}
+		}
+	}
+
+	/// Edits what holds the secrets, but for these, which no tool changes.
+	fn edit(&mut self, Named { login, file, .. }: &Named) {
+		let mut edits = ["std.password=mine", "std.password+=mine", "std.password="]
+			.map(|change| json!({ "entity": login, "changes": [change] }))
+			.to_vec();
+		edits.push(json!({ "entity": file, "changes": ["std.secret-content="] }));
+		for arguments in &edits {
+			self.refuses("edit", arguments);
+		}
+		let post = |values: &[&str]| json!({ "type": "std.login", "values": values });
+		self.refuses("new", &post(&["name=Post", "std.password=mine"]));
+		self.does("new", &post(&["name=Post"]));
+		let username = json!({ "entity": login, "changes": ["std.username=ada"] });
+		self.does("edit", &username);
+		// Under a name that no secret file has.
+		let renamed = json!({ "entity": file, "changes": ["org.nibkeep.name=plain.txt"] });
+		self.does("edit", &renamed);
+	}
+
+	/// What a tool says to a guess of the password, but for the guess: the same to a right one
+	/// as to a wrong one.
+	fn guess(&mut self, tool: &str, arguments: &dyn Fn(&str) -> Value) -> String {
+		let mut said = |guess: &str| self.ask(tool, &arguments(guess)).1.replace(guess, "…");
+		let right = said(PASSWORD);
+		assert_eq!(right, said("s3ntinel-bonk"), "{tool}");
+		right
+	}
+}
+
+/// The names of the tools that a server lists.
+fn listed(server: &mut McpServer, test: &mut Test) -> Vec<String> {
+	let list = json!({
+		"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": { "_meta": meta() },
+	});
+	let listed = request(server, test, &list);
+	(listed["result"]["tools"].as_array().expect("tools").iter())
+		.map(|tool| tool["name"].as_str().expect("a name").to_owned())
+		.collect()
+}
+
+/// Asks a server all while the secrets are as each of `states` says, one after the other: the
+/// tools that did something.
+fn no_tool_shows_a_secret(
+	server: &mut McpServer,
+	test: &mut Test,
+	named: &Named,
+	states: &[Secrets],
+) -> std::collections::BTreeSet<String> {
+	let mut searched = Searched {
+		server,
+		test,
+		hashes: ["one", "two", "three"].map(|text| {
+			let hash = nibkeep_base::Hash::of(format!("TOKEN={SENTINEL}-{text}\n").as_bytes());
+			hash.to_string().replace("blake3:", "")
+		}),
+		answered: std::collections::BTreeSet::new(),
+	};
+	for secrets in states {
+		searched.ask_while(*secrets, named);
+	}
+	searched.answered
 }
 
 #[test]
 fn no_tool_shows_a_secret_value_or_file_of_the_ai_agents_replica() {
 	let (mut setup, named) = with_secrets("mcp every tool and secrets");
 	let mut server = setup.server();
-	no_tool_shows_a_secret(&mut server, &mut setup.test, &named, (2, usize::MAX));
+	let states = [
+		Secrets::AsTheyWere,
+		Secrets::Edited,
+		Secrets::Merged,
+		Secrets::Deleted,
+	];
+	let test = &mut setup.test;
+	let answered = no_tool_shows_a_secret(&mut server, test, &named, &states);
+	assert!(
+		answered.iter().eq(&listed(&mut server, test)),
+		"{answered:?}"
+	);
 }
 
 #[test]
 fn no_tool_shows_a_secret_value_or_file_of_the_persons_library() {
-	let (mut setup, named) = with_secrets("mcp every tool and the person's secrets");
-	let mut server = serves_the_person(&mut setup);
-	// Fewer calls, as each opens the library anew.
-	no_tool_shows_a_secret(&mut server, &mut setup.test, &named, (1, 2));
-	// The secrets were there to show.
-	drop(server);
-	let user = path(&setup.user).to_owned();
-	setup.test.answer(&["correct horse", "the secrets"]);
-	let shown = setup.test.nib(&[
-		"--library",
-		&user,
-		"secret",
-		"show",
-		&named.login,
-		"std.password",
-	]);
-	let shown = shown.expect("shows");
-	assert!(shown.lines().any(|line| line == PASSWORD), "{shown}");
+	// Each call opens the library anew, which takes most of the time: two of them share the
+	// calls.
+	let ask = |states: [Secrets; 2]| {
+		let (mut setup, named) = with_secrets(&format!("mcp the person's secrets {states:?}"));
+		let mut server = serves_the_person(&mut setup);
+		let test = &mut setup.test;
+		let answered = no_tool_shows_a_secret(&mut server, test, &named, &states);
+		let listed = listed(&mut server, test);
+		// The secrets were there to show.
+		drop(server);
+		let user = path(&setup.user).to_owned();
+		test.answer(&["correct horse", "the secrets"]);
+		let shown = test.nib(&[
+			"--library",
+			&user,
+			"secret",
+			"show",
+			&named.login,
+			"std.password",
+		]);
+		let shown = shown.expect("shows");
+		assert!(shown.lines().any(|line| line == PASSWORD), "{shown}");
+		(answered, listed)
+	};
+	let (answered, listed) = std::thread::scope(|scope| {
+		let edited = scope.spawn(|| ask([Secrets::Edited, Secrets::Merged]).0);
+		let (mut answered, listed) = ask([Secrets::AsTheyWere, Secrets::Deleted]);
+		answered.extend(edited.join().expect("asks"));
+		(answered, listed)
+	});
+	assert!(answered.iter().eq(&listed), "{answered:?}");
 }
 
 /// The AI agent's replica syncs once with the user's, which answers.
