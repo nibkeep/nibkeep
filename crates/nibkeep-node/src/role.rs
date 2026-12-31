@@ -14,7 +14,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
@@ -26,7 +26,7 @@ use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
-use answers::Answers;
+use answers::{Answers, FilesTaken};
 pub(crate) use releases::{Judged, PackThere};
 
 use crate::library::accounts::DiskMarks;
@@ -80,54 +80,6 @@ const RELAY_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
-
-/// How many files the syncs that the holders in the process answer hold open, by estimate.
-static ANSWER_FILES: Mutex<usize> = Mutex::new(0);
-
-/// How many files a library opened to answer a sync holds open, about, with `spaces` spaces:
-/// each space's log and state databases, their journals, its lock and its gate; and the
-/// library's own.
-const fn answer_files(spaces: usize) -> usize {
-	6 * spaces + 8
-}
-
-/// How many files the syncs answered in the process may hold open at once: half of what
-/// the process may open, as the system says, which leaves the rest to the holder's own
-/// work and the program's; no limit where the system says none.
-fn files_for_answers() -> Option<usize> {
-	#[cfg(unix)]
-	return rustix::process::getrlimit(rustix::process::Resource::Nofile)
-		.current
-		.and_then(|most| usize::try_from(most).ok())
-		.map(|most| most / 2);
-	#[cfg(not(unix))]
-	return None;
-}
-
-/// The files that a sync answered holds open, by estimate, counted until it ends.
-struct FilesTaken(usize);
-
-impl FilesTaken {
-	/// Takes `files` for a sync to answer, if the process has as many to spare, or if no
-	/// other sync answered holds any: so one sync is always answered.
-	fn take(files: usize) -> Option<Self> {
-		let Some(most) = files_for_answers() else {
-			return Some(Self(0));
-		};
-		let mut taken = ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
-		if *taken > 0 && *taken + files > most {
-			return None;
-		}
-		*taken += files;
-		Some(Self(files))
-	}
-}
-
-impl Drop for FilesTaken {
-	fn drop(&mut self) {
-		*ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
-	}
-}
 
 /// The sync role of a replica, held: the lock on its `sync.lock`, which the system lets go
 /// of when the program ends, even by a crash.
@@ -3241,7 +3193,7 @@ impl State {
 	fn refresh_callers(&mut self) {
 		self.callers = self.watch.callers();
 		if let Some(network) = &self.network {
-			network.know(self.callers.endpoints().clone());
+			network.know(self.callers.endpoints());
 		}
 	}
 
@@ -3259,19 +3211,21 @@ impl State {
 		if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
 		}
-		let caller = if let Some(caller) = self.callers.at_endpoint(&connection.peer()) {
-			caller
-		} else {
+		let mut callers = self.callers.at_endpoint(&connection.peer()).to_vec();
+		if callers.is_empty() {
 			let refused = |error| (Reason::Refused, NodeError::Sync(error));
 			let first = connection.first_message();
 			let first = first.ok_or_else(|| refused(SyncError::NotAReplica))?;
 			let (key, listings) = nibkeep_sync::hello_of(first, connection).map_err(refused)?;
-			(self.callers.admits(&key, &listings)).ok_or_else(|| refused(SyncError::NotAReplica))?
+			let caller = self.callers.admits(&key, &listings);
+			callers.push(caller.ok_or_else(|| refused(SyncError::NotAReplica))?);
+		}
+		let busy = (Reason::Busy, NodeError::TooManySyncs);
+		let has_place = |caller: &Caller| self.answers.has_place(caller);
+		let Some(caller) = callers.into_iter().find(has_place) else {
+			return Err(busy);
 		};
-		let files = (self.answers.has_place(&caller))
-			.then(|| FilesTaken::take(answer_files(self.callers.spaces())))
-			.flatten()
-			.ok_or((Reason::Busy, NodeError::TooManySyncs))?;
+		let files = FilesTaken::take(self.callers.spaces(), caller.is_own).ok_or(busy)?;
 		self.answers.begin(caller);
 		Ok((caller, files))
 	}

@@ -10,9 +10,10 @@ use std::time::{Duration, Instant};
 use crate::common::holders::{
 	PATIENCE, Paired, Stops, Told, call, caller, clock, free_port, hold, paired, told, wait_until,
 };
-use crate::common::library;
+use crate::common::{library, today};
+use nibkeep_model::{Value, fields};
 use nibkeep_net::Protocol;
-use nibkeep_node::Syncing;
+use nibkeep_node::{Edit, Library, Syncing};
 use nibkeep_sync::{Reason, SyncError, Transport, TransportError};
 use nibkeep_testkit::TestRng;
 
@@ -182,7 +183,7 @@ impl Transport for Stalling<'_> {
 fn a_device_syncs_at_most_twice_at_once() {
 	let devices = paired("callers twice");
 	let (_, network) = caller(&devices.laptop);
-	syncs_at_most_twice_at_once(&devices, [&network; 3]);
+	syncs_at_most_twice_at_once(&devices, [&network; 3], None);
 }
 
 /// A device that turned against its user calls from an endpoint of its own each time, and gets
@@ -193,12 +194,51 @@ fn a_device_syncs_at_most_twice_at_once_from_other_endpoints() {
 	let networks = [1, 2, 3].map(|secret| {
 		nibkeep_net::Network::start(&[secret; 32], nibkeep_net::Options::LOCAL).expect("starts")
 	});
-	syncs_at_most_twice_at_once(&devices, networks.each_ref());
+	syncs_at_most_twice_at_once(&devices, networks.each_ref(), None);
+}
+
+/// Nor does it get more by stating another endpoint in its record.
+#[test]
+fn a_device_syncs_at_most_twice_at_once_from_an_endpoint_that_it_states_anew() {
+	let devices = paired("callers restated");
+	let (_, first) = caller(&devices.laptop);
+	let [stated, other] = [1, 2].map(|secret| {
+		nibkeep_net::Network::start(&[secret; 32], nibkeep_net::Options::LOCAL).expect("starts")
+	});
+	syncs_at_most_twice_at_once(&devices, [&first, &first, &stated], Some(&other));
+}
+
+/// Has the laptop state in its record that its endpoint is that of `network`, and tell the desk
+/// by `other`.
+fn state_endpoint(
+	laptop: &mut Library,
+	network: &nibkeep_net::Network,
+	(other, desk): (&nibkeep_net::Network, ([u8; 32], u16)),
+) {
+	let personal = laptop.personal_space();
+	let replicas = laptop.replicas().expect("lists");
+	let replica = replicas
+		.iter()
+		.find(|replica| replica.this)
+		.expect("is listed")
+		.id;
+	let endpoint = nibkeep_governance::endpoint_text(&network.endpoint());
+	let edit = Edit::Set(fields::ENDPOINT, vec![Value::Text(endpoint)]);
+	let rng = &mut TestRng::new("callers restated endpoint");
+	laptop
+		.edit_entity(personal, replica, vec![edit], &today(), clock(), rng)
+		.expect("states it");
+	call(laptop, other, desk).expect("syncs");
 }
 
 /// The laptop calls the desk by each of `networks` at once: the first two syncs are answered,
-/// and the third once they end.
-fn syncs_at_most_twice_at_once(devices: &Paired, networks: [&nibkeep_net::Network; 3]) {
+/// and the third once they end. If `restates` by another network, its record says by then that
+/// it calls from the third.
+fn syncs_at_most_twice_at_once(
+	devices: &Paired,
+	networks: [&nibkeep_net::Network; 3],
+	restates: Option<&nibkeep_net::Network>,
+) {
 	let mut laptop = devices.laptop.open().expect("opens");
 	let desk_endpoint = devices.desk.open().expect("opens").endpoint();
 	let port = free_port();
@@ -238,6 +278,17 @@ fn syncs_at_most_twice_at_once(devices: &Paired, networks: [&nibkeep_net::Networ
 		wait_until("both syncs are under way", || {
 			stalled.load(Ordering::SeqCst) == 2
 		});
+		let answered = || {
+			let told = told_here.lock().expect("locks");
+			told.iter().filter(|line| *line == "answered").count()
+		};
+		if let Some(other) = restates {
+			state_endpoint(&mut laptop, networks[2], (other, (desk_endpoint, port)));
+			// Until the desk has read it, the laptop is known by its key there.
+			wait_until("the desk counts it with the other two", || {
+				call(&mut laptop, networks[2], (desk_endpoint, port)).is_err()
+			});
+		}
 		let started = Instant::now();
 		let third = call(&mut laptop, networks[2], (desk_endpoint, port));
 		assert!(
@@ -249,20 +300,13 @@ fn syncs_at_most_twice_at_once(devices: &Paired, networks: [&nibkeep_net::Networ
 			"{:?}",
 			started.elapsed()
 		);
+		let before = answered();
 		release.store(true, Ordering::SeqCst);
 		for sync in syncs {
 			sync.join().expect("ran").expect("syncs");
 		}
 		// Once the holder has seen both end.
-		wait_until("both syncs end", || {
-			told_here
-				.lock()
-				.expect("locks")
-				.iter()
-				.filter(|line| *line == "answered")
-				.count()
-				== 2
-		});
+		wait_until("both syncs end", || answered() == before + 2);
 		call(&mut laptop, networks[2], (desk_endpoint, port)).expect("syncs");
 		stop.store(true, Ordering::SeqCst);
 	});

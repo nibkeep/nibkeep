@@ -3,6 +3,7 @@
 //! and a member lists as many replicas of theirs as they like, so neither gets it more places.
 
 use std::collections::BTreeMap;
+use std::sync::{Mutex, PoisonError};
 
 use crate::library::callers::Caller;
 
@@ -51,17 +52,102 @@ impl Answers {
 	}
 }
 
+/// How many files the syncs answered hold open, by estimate.
+#[derive(Debug)]
+struct Files {
+	/// Those of the person's own replicas.
+	own: usize,
+	/// Those of other callers.
+	of_others: usize,
+}
+
+/// The files of the syncs that the holders in the process answer.
+static FILES: Mutex<Files> = Mutex::new(Files {
+	own: 0,
+	of_others: 0,
+});
+
+impl Files {
+	/// Whether a sync that takes `files` more may be answered, where all of them hold `most`:
+	/// others than the person's own replicas hold half of them, as they do of the places. But
+	/// one sync is always answered, and one of the person's own whatever others hold.
+	const fn has_room(&self, files: usize, is_own: bool, most: usize) -> bool {
+		let all = self.own + self.of_others;
+		if is_own {
+			self.own == 0 || all + files <= most
+		} else {
+			all == 0 || (self.of_others + files <= most / 2 && all + files <= most)
+		}
+	}
+
+	/// Those that a sync of the person's own counts among, or one of another's.
+	const fn of(&mut self, is_own: bool) -> &mut usize {
+		if is_own {
+			&mut self.own
+		} else {
+			&mut self.of_others
+		}
+	}
+}
+
+/// How many files a library opened to answer a sync holds open, about, with `spaces` spaces:
+/// each space's log and state databases, their journals, its lock and its gate; and the
+/// library's own.
+const fn answer_files(spaces: usize) -> usize {
+	6 * spaces + 8
+}
+
+/// How many files the syncs answered in the process may hold open at once: half of what
+/// the process may open, as the system says, which leaves the rest to the holder's own
+/// work and the program's; no limit where the system says none.
+fn files_for_answers() -> Option<usize> {
+	#[cfg(unix)]
+	return rustix::process::getrlimit(rustix::process::Resource::Nofile)
+		.current
+		.and_then(|most| usize::try_from(most).ok())
+		.map(|most| most / 2);
+	#[cfg(not(unix))]
+	return None;
+}
+
+/// The files that a sync answered holds open, by estimate, counted until it ends.
+pub(super) struct FilesTaken {
+	files: usize,
+	is_own: bool,
+}
+
+impl FilesTaken {
+	/// Takes the files of a library with `spaces` spaces for a sync to answer, of one of the
+	/// person's own replicas or not, if the process has as many to spare ([`Files::has_room`]).
+	pub(super) fn take(spaces: usize, is_own: bool) -> Option<Self> {
+		let files = answer_files(spaces);
+		let mut taken = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+		if files_for_answers().is_some_and(|most| !taken.has_room(files, is_own, most)) {
+			return None;
+		}
+		*taken.of(is_own) += files;
+		Some(Self { files, is_own })
+	}
+}
+
+impl Drop for FilesTaken {
+	fn drop(&mut self) {
+		let mut taken = FILES.lock().unwrap_or_else(PoisonError::into_inner);
+		*taken.of(self.is_own) -= self.files;
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use nibkeep_base::EntityId;
 	use nibkeep_crypto::KeyId;
 
-	use super::{Answers, MOST, MOST_EACH, MOST_OF_OTHERS};
+	use super::{Answers, Files, MOST, MOST_EACH, MOST_OF_OTHERS};
 	use crate::library::callers::{Caller, Known};
 
-	const fn device(number: u8, is_own: bool) -> Caller {
+	fn device(number: u8, is_own: bool) -> Caller {
 		Caller {
-			known: Known::Endpoint([number; 32]),
+			known: Known::Record(EntityId::from_bytes([number; 16])),
 			is_own,
 		}
 	}
@@ -111,5 +197,37 @@ mod tests {
 		answers.end(&caller);
 		answers.end(&caller);
 		assert_eq!(fill(&mut answers, device(100, true)), MOST_EACH);
+	}
+
+	/// Takes 10 files at a time for syncs, of the person's own or not, while there is room for
+	/// them among `most`.
+	fn take_files(files: &mut Files, is_own: bool, most: usize) -> usize {
+		let mut syncs = 0;
+		while files.has_room(10, is_own, most) {
+			*files.of(is_own) += 10;
+			syncs += 1;
+		}
+		syncs
+	}
+
+	#[test]
+	fn others_leave_half_of_the_files_to_the_persons_own_replicas() {
+		// How many the process has to spare, and how many syncs others get first, then the
+		// person's own.
+		for (most, others, own) in [(100, 5, 5), (45, 2, 2), (15, 1, 1), (5, 1, 1)] {
+			let mut files = Files {
+				own: 0,
+				of_others: 0,
+			};
+			assert_eq!(take_files(&mut files, false, most), others, "{most}");
+			assert_eq!(take_files(&mut files, true, most), own, "{most}");
+			assert!(!files.has_room(10, false, most), "{most}");
+		}
+		let mut files = Files {
+			own: 0,
+			of_others: 0,
+		};
+		assert_eq!(take_files(&mut files, true, 100), 10);
+		assert!(!files.has_room(10, false, 100));
 	}
 }
