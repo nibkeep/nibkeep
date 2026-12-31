@@ -5,6 +5,7 @@
 //! through `sync.sqlite`, an encrypted database beside it, where it records what it does.
 //! A program that pairs borrows the network, by locking `sync.lent`.
 
+mod answers;
 mod releases;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,11 +26,12 @@ use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
+use answers::Answers;
 pub(crate) use releases::{Judged, PackThere};
 
 use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
-use crate::library::callers::Callers;
+use crate::library::callers::{Caller, Callers};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
@@ -78,14 +80,6 @@ const RELAY_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
-
-/// How many syncs that other replicas start the holder answers at once, at most: each opens
-/// a library of its own, which holds files open and takes memory.
-const MOST_ANSWERS: usize = 16;
-
-/// How many of those one endpoint starts at once, at most: a sync, and the next, which it
-/// may start before this side sees the first end.
-const MOST_ANSWERS_EACH: usize = 2;
 
 /// How many files the syncs that the holders in the process answer hold open, by estimate.
 static ANSWER_FILES: Mutex<usize> = Mutex::new(0);
@@ -2058,9 +2052,9 @@ type PassSynced = (Vec<SyncedWith>, Result<Vec<MailboxSyncedWith>, NodeError>);
 
 enum Finished {
 	/// What was answered, or `None` if answering panicked; how many changes the replica kept
-	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
-	/// endpoint that called.
-	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
+	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and who
+	/// called.
+	Answered(Option<Box<Answered>>, Option<usize>, Caller),
 	/// The syncs with the replicas it connected to, then with the mailboxes, or why none
 	/// could start, and the asks they answer.
 	Synced(Result<PassSynced, NodeError>, usize, Vec<i64>),
@@ -2334,7 +2328,7 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 	};
 	let endpoint = connection.peer();
 	match state.admit(&connection) {
-		Ok(files) => {
+		Ok((caller, files)) => {
 			state.running += 1;
 			let finished = finished.clone();
 			// The blobs that a sync left apart move after it, while changes may come here: the
@@ -2347,7 +2341,7 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 				.ok()
 				.map(Box::new);
 				drop(files);
-				let _ = finished.send(Finished::Answered(answered, kept, endpoint));
+				let _ = finished.send(Finished::Answered(answered, kept, caller));
 			});
 		}
 		Err((reason, error)) => {
@@ -2652,9 +2646,8 @@ struct State {
 	repair_waits: BTreeSet<Option<SpaceId>>,
 	/// Who may call the endpoint to sync, as the library last said.
 	callers: Callers,
-	/// How many syncs that other replicas started it answers, in all and by endpoint.
-	answers: usize,
-	answers_by: BTreeMap<[u8; 32], usize>,
+	/// The syncs that other replicas started which it answers.
+	answers: Answers,
 	/// How its endpoint stands with the relay that the replica states.
 	relay: RelayWatch,
 	/// When it took the role.
@@ -2932,8 +2925,7 @@ impl Holding<'_> {
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
 			repair_waits: BTreeSet::new(),
-			answers: 0,
-			answers_by: BTreeMap::new(),
+			answers: Answers::default(),
 			relay: RelayWatch::default(),
 			began: Instant::now(),
 			tried: BTreeSet::new(),
@@ -3256,49 +3248,39 @@ impl State {
 	/// Whether to answer a connection that another endpoint opened, before the library is
 	/// opened for it: one to sync from a replica that a space held here lists, as its
 	/// endpoint or the key that its hello proves says, or from a new device that a recovery
-	/// code introduces; while fewer than [`MOST_ANSWERS`] syncs that others started run,
-	/// fewer than [`MOST_ANSWERS_EACH`] from its endpoint, and the process has files to
-	/// spare. If it does, the files that the sync takes, until it ends; if not, what to tell
-	/// the other side, and why.
-	fn admit(&mut self, connection: &Connection) -> Result<FilesTaken, (Reason, NodeError)> {
+	/// code introduces; while there is a place for it among the [`Answers`], and the process
+	/// has files to spare. If it does, whom it counts the sync for and the files that the sync
+	/// takes, until it ends; if not, what to tell the other side, and why.
+	fn admit(
+		&mut self,
+		connection: &Connection,
+	) -> Result<(Caller, FilesTaken), (Reason, NodeError)> {
 		// A sync, or the blobs that a sync left apart, which counts as one.
 		if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
 		}
-		let endpoint = connection.peer();
-		if !self.callers.knows_endpoint(&endpoint) {
-			let hello = connection
-				.first_message()
-				.map(|first| nibkeep_sync::hello_of(first, connection));
-			match hello {
-				Some(Ok((key, listings))) if self.callers.admits(&key, &listings) => {}
-				Some(Err(error)) => return Err((Reason::Refused, NodeError::Sync(error))),
-				_ => return Err((Reason::Refused, NodeError::Sync(SyncError::NotAReplica))),
-			}
-		}
-		let each = self.answers_by.get(&endpoint).copied().unwrap_or(0);
-		let files = (self.answers < MOST_ANSWERS && each < MOST_ANSWERS_EACH)
+		let caller = if let Some(caller) = self.callers.at_endpoint(&connection.peer()) {
+			caller
+		} else {
+			let refused = |error| (Reason::Refused, NodeError::Sync(error));
+			let first = connection.first_message();
+			let first = first.ok_or_else(|| refused(SyncError::NotAReplica))?;
+			let (key, listings) = nibkeep_sync::hello_of(first, connection).map_err(refused)?;
+			(self.callers.admits(&key, &listings)).ok_or_else(|| refused(SyncError::NotAReplica))?
+		};
+		let files = (self.answers.has_place(&caller))
 			.then(|| FilesTaken::take(answer_files(self.callers.spaces())))
 			.flatten()
 			.ok_or((Reason::Busy, NodeError::TooManySyncs))?;
-		self.answers += 1;
-		*self.answers_by.entry(endpoint).or_default() += 1;
-		Ok(files)
+		self.answers.begin(caller);
+		Ok((caller, files))
 	}
 
 	/// Notes what a sync that ended no longer holds, before what may fail: an answer's
 	/// place, or the connecting and the asks it answers.
 	fn no_longer_waits(&mut self, ended: &Finished) {
 		match ended {
-			Finished::Answered(_, _, endpoint) => {
-				self.answers -= 1;
-				if let Some(each) = self.answers_by.get_mut(endpoint) {
-					*each -= 1;
-					if *each == 0 {
-						self.answers_by.remove(endpoint);
-					}
-				}
-			}
+			Finished::Answered(_, _, caller) => self.answers.end(caller),
 			Finished::Synced(_, _, asked) => {
 				self.connecting = false;
 				for ask in asked {

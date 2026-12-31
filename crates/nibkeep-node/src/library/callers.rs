@@ -10,6 +10,29 @@ use nibkeep_governance::RecoveryListing;
 
 use super::Library;
 
+/// A caller that may sync, as the holder counts its syncs: a replica that has many endpoints,
+/// or a code that introduces many devices, is one all the same, but for the endpoint in a
+/// replica's record, which counts apart.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct Caller {
+	/// How it is known.
+	pub(crate) known: Known,
+	/// Whether it is a replica of the person's own, not revoked: in no doubt.
+	pub(crate) is_own: bool,
+}
+
+/// How a caller is known.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Known {
+	/// By an endpoint in the record of a replica that this one syncs with, which the connection
+	/// proves.
+	Endpoint([u8; 32]),
+	/// By a key that its hello proves, from another endpoint.
+	Key(KeyId),
+	/// By the record of the recovery code that introduces it.
+	Code(EntityId),
+}
+
 /// Who may call the replica's endpoint to sync: more than a sync answers, never fewer.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Callers {
@@ -22,6 +45,9 @@ pub(crate) struct Callers {
 	/// The keys that the spaces held here list, revoked ones too, as a replica revoked
 	/// may be heard.
 	keys: BTreeSet<KeyId>,
+	/// The endpoints and the keys of the person's own replicas among those, but the revoked.
+	own_endpoints: BTreeSet<[u8; 32]>,
+	own_keys: BTreeSet<KeyId>,
 	/// The records of the recovery codes that stand in each space, by which a new device of
 	/// a member's introduces itself.
 	codes: BTreeMap<SpaceId, BTreeSet<EntityId>>,
@@ -39,6 +65,11 @@ impl Library {
 		let own = self.replica.signing.id();
 		match self.peers() {
 			Ok(peers) => {
+				let own = peers.iter().filter(|peer| peer.shared.is_none());
+				callers.own_endpoints = own.clone().filter_map(|peer| peer.endpoint).collect();
+				callers.own_keys = own
+					.filter_map(|peer| peer.signing.as_ref().map(VerifyingKey::id))
+					.collect();
 				callers.endpoints = peers.iter().filter_map(|peer| peer.endpoint).collect();
 			}
 			Err(_) => callers.anyone = true,
@@ -81,28 +112,44 @@ impl Callers {
 		&self.endpoints
 	}
 
-	/// Whether the endpoint is one of a replica that the replica syncs with: a connection
-	/// proves it, so it costs no more to tell.
-	pub(crate) fn knows_endpoint(&self, endpoint: &[u8; 32]) -> bool {
-		self.anyone || self.endpoints.contains(endpoint)
+	/// The caller at the endpoint of a replica that the replica syncs with: a connection
+	/// proves it, so it costs no more to tell. `None` for another endpoint.
+	pub(crate) fn at_endpoint(&self, endpoint: &[u8; 32]) -> Option<Caller> {
+		self.endpoints.contains(endpoint).then(|| Caller {
+			known: Known::Endpoint(*endpoint),
+			is_own: self.own_endpoints.contains(endpoint),
+		})
 	}
 
-	/// Whether a caller whose hello proves `key`, with `listings` by a recovery code, may
+	/// The caller whose hello proves `key`, with `listings` by a recovery code, if it may
 	/// sync: a space lists its key, or a listing of its key by a code that stands in a space
 	/// verifies, as a sync takes it. At most one signature is checked for each space.
-	pub(crate) fn admits(&self, key: &ShortKey, listings: &[RecoveryListing]) -> bool {
-		if self.anyone || self.keys.contains(&key.id()) {
-			return true;
+	pub(crate) fn admits(&self, key: &ShortKey, listings: &[RecoveryListing]) -> Option<Caller> {
+		let key = key.id();
+		if self.keys.contains(&key) {
+			return Some(Caller {
+				known: Known::Key(key),
+				is_own: self.own_keys.contains(&key),
+			});
 		}
 		let mut tried = BTreeSet::new();
-		listings.iter().any(|listing| {
-			listing.key == key.id()
+		let introduces = |listing: &&RecoveryListing| {
+			listing.key == key
 				&& self
 					.codes
 					.get(&listing.space)
 					.is_some_and(|codes| codes.contains(&listing.code_record()))
 				&& tried.insert(listing.space)
 				&& listing.verifies()
+		};
+		let known = match listings.iter().find(introduces) {
+			Some(listing) => Known::Code(listing.code_record()),
+			None if self.anyone => Known::Key(key),
+			None => return None,
+		};
+		Some(Caller {
+			known,
+			is_own: false,
 		})
 	}
 }

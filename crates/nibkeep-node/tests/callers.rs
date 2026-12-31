@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::common::holders::{
-	PATIENCE, Stops, Told, call, caller, clock, free_port, hold, paired, told, wait_until,
+	PATIENCE, Paired, Stops, Told, call, caller, clock, free_port, hold, paired, told, wait_until,
 };
 use crate::common::library;
 use nibkeep_net::Protocol;
@@ -181,7 +181,25 @@ impl Transport for Stalling<'_> {
 #[test]
 fn a_device_syncs_at_most_twice_at_once() {
 	let devices = paired("callers twice");
-	let (mut laptop, laptop_network) = caller(&devices.laptop);
+	let (_, network) = caller(&devices.laptop);
+	syncs_at_most_twice_at_once(&devices, [&network; 3]);
+}
+
+/// A device that turned against its user calls from an endpoint of its own each time, and gets
+/// no more places by that.
+#[test]
+fn a_device_syncs_at_most_twice_at_once_from_other_endpoints() {
+	let devices = paired("callers many");
+	let networks = [1, 2, 3].map(|secret| {
+		nibkeep_net::Network::start(&[secret; 32], nibkeep_net::Options::LOCAL).expect("starts")
+	});
+	syncs_at_most_twice_at_once(&devices, networks.each_ref());
+}
+
+/// The laptop calls the desk by each of `networks` at once: the first two syncs are answered,
+/// and the third once they end.
+fn syncs_at_most_twice_at_once(devices: &Paired, networks: [&nibkeep_net::Network; 3]) {
+	let mut laptop = devices.laptop.open().expect("opens");
 	let desk_endpoint = devices.desk.open().expect("opens").endpoint();
 	let port = free_port();
 	let stop = AtomicBool::new(false);
@@ -192,9 +210,10 @@ fn a_device_syncs_at_most_twice_at_once() {
 		scope.spawn(|| hold(&devices.desk, port, &stop, &told_here));
 		let _stops = Stops(&stop);
 		wait_until("the holder starts", || told(&told_here, "started", ""));
-		let syncs: Vec<_> = (0..2)
-			.map(|_| {
-				let (network, stalled, release) = (&laptop_network, &stalled, &release);
+		let syncs: Vec<_> = networks[..2]
+			.iter()
+			.map(|network| {
+				let (stalled, release) = (&stalled, &release);
 				let closed = &devices.laptop;
 				scope.spawn(move || {
 					let mut library = closed.open().expect("opens");
@@ -220,7 +239,7 @@ fn a_device_syncs_at_most_twice_at_once() {
 			stalled.load(Ordering::SeqCst) == 2
 		});
 		let started = Instant::now();
-		let third = call(&mut laptop, &laptop_network, (desk_endpoint, port));
+		let third = call(&mut laptop, networks[2], (desk_endpoint, port));
 		assert!(
 			matches!(third, Err(SyncError::Ended(Reason::Busy))),
 			"{third:?}"
@@ -244,7 +263,7 @@ fn a_device_syncs_at_most_twice_at_once() {
 				.count()
 				== 2
 		});
-		call(&mut laptop, &laptop_network, (desk_endpoint, port)).expect("syncs");
+		call(&mut laptop, networks[2], (desk_endpoint, port)).expect("syncs");
 		stop.store(true, Ordering::SeqCst);
 	});
 }
