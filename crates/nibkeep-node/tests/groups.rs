@@ -1154,8 +1154,8 @@ fn what_following_a_group_writes_has_the_time_of_the_change() {
 }
 
 /// A device that went on writing in a group while its person was kept out of a space has many
-/// anchors there that do not count, of which only the last few are judged by what they name.
-/// Once its person is let back in, its next sync anchors all of the group's changes again, once.
+/// anchors there that do not count. Once its person is let back in, its next sync anchors all
+/// of the group's changes again, once.
 #[test]
 fn a_device_let_back_in_anchors_what_its_older_anchors_named() {
 	let mut rng = TestRng::new("many anchors, let back in");
