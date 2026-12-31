@@ -10616,12 +10616,16 @@ fn make_key_file<E: Environment>(path: &Path, environment: &mut E) -> Result<(),
 		},
 	};
 	let file = nibkeep_drives::make_private_file(path).map_err(not_made)?;
-	let written = write_key_file(file, path, &text).map_err(|error| match error {
-		// A drive that keeps no rights, such as one with exFAT, lets everybody read it.
-		CliError::UnlockingFileOpen { path, .. } => CliError::KeyFileOnOpenDrive(path),
-		CliError::UnlockingFile { error, .. } => not_made(error),
-		other => other,
-	});
+	// A drive that keeps no rights, such as one with exFAT, lets everybody read a file, so
+	// none of the key is written to one.
+	let written = match nibkeep_drives::others_may_open(&file) {
+		Ok(false) => write_key_file(file, path, &text).map_err(|error| match error {
+			CliError::UnlockingFile { error, .. } => not_made(error),
+			other => other,
+		}),
+		Ok(true) => Err(CliError::KeyFileOnOpenDrive(path.to_owned())),
+		Err(error) => Err(not_made(error)),
+	};
 	if written.is_err() {
 		let _ = std::fs::remove_file(path);
 	}
