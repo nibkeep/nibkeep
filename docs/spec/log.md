@@ -340,7 +340,7 @@ In a space without members, the personal space too, choices count for nothing.
 - A change that restores, set aside, restores nothing: what it restored is purged again, and destroyed again where it came back.
 - A change that counted and is set aside is taken out of the state, which is built again without it.
 - A replica deletes from its storage only what counting purges destroyed. A set-aside purge deletes nothing, and one that comes to count deletes then.
-- A purge of a set-aside change leaves it set aside.
+- A purge of a set-aside change has it decided by its header alone, as a replica that never read its payload decides it. One set aside for what its header says stays so.
 - What a set-aside change's header purged is no longer purged, unless a counting change purges it too. A change whose key and payload it destroyed is pending again, and takes them from another replica that has them. A statement or a blob whose key it destroyed takes its wrapped key from another replica. A sealed statement is opened again from the first change that counts (section 5).
 - A set-aside change that comes to count is taken in as if it had just been accepted.
 

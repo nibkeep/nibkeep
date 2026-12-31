@@ -19,10 +19,11 @@ use nibkeep_governance::{
 	RecoveryEntry, RecoveryStatement, device_record, recovery_record, replica_record,
 	revoke_recovery_code, state_recovery_code, state_recovery_entry,
 };
-use nibkeep_log::{ChangeId, LogError, Parcel, SpaceKeys};
+use nibkeep_log::{Change, ChangeId, Draft, LogError, Parcel, Payload, SpaceKeys};
 use nibkeep_model::storage::{Infallibly, Statements as _};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
+use nibkeep_time::Timestamp;
 
 const CAPTION: &str = "org.example.caption";
 
@@ -1436,6 +1437,41 @@ fn only_an_admin_takes_the_secrets_from_itself_which_sets_them_up() {
 	assert!(!family.counts(&editors_setup));
 	assert!(family.counts(&asking));
 	assert!(family.counts(&admins_setup));
+}
+
+/// A purge that was set aside for what its payload says is decided by its header once another
+/// purge destroyed that, so replicas that read it decide as those that never did.
+#[test]
+fn a_purge_that_a_later_one_purges_is_decided_alike_whether_it_was_read_or_not() {
+	let mut family = family("a purge purged");
+	let (captioned, _) = family.caption(1, "the partner's");
+	let founder = family.members[FOUNDER];
+	let naming = add(&mut family.rng, founder, "org.nibkeep.name", text("Nobody"));
+	let mut purging = |of: &Parcel, operations: Vec<Operation>| {
+		let at = Timestamp::new(family.tick(), 0);
+		let mut draft = Draft::new([of.id()], at, Payload::from(operations));
+		draft.purges.changes = [of.id()].into();
+		let key = &family.devices[1].key;
+		Change::create(family.id, &family.keys, key, &draft, &mut family.rng)
+	};
+	let own = purging(&captioned, vec![naming]);
+	let later = purging(&own, Vec::new());
+	let mut unread = own.clone();
+	unread.payload = None;
+	let wall = family.tick();
+	for (device, purge) in [(0, own), (2, unread)] {
+		let log = &mut family.devices[device].log;
+		for change in [captioned.clone(), purge, later.clone()] {
+			log.receive(change, &family.keys, wall).expect("accepts");
+		}
+		assert!(
+			log.is_change_purged(captioned.id()).infallible(),
+			"{device}"
+		);
+		let captions = texts(&family.devices[device].log, family.photo, CAPTION);
+		assert_eq!(captions, Vec::<String>::new(), "{device}");
+	}
+	assert_ne!(family.names(founder), ["Nobody"]);
 }
 
 /// A change that device `by` makes as if it knew of no more than `parent`.

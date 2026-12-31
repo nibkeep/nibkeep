@@ -1771,8 +1771,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// or one that restores came to count or stopped: what a counting change purges stays
 	/// purged unless a counting change that builds on it restores it, and what none of them
 	/// purges so is no longer purged. What comes to be purged again, as after a
-	/// change that restored it was set aside, is destroyed again. Returns the changes that
-	/// are no longer purged, which may count or not.
+	/// change that restored it was set aside, is destroyed again. Returns the changes to be
+	/// decided again: those that are no longer purged, and those purged that are set aside,
+	/// maybe for what a replica that never read them does not know.
 	fn recount_purges(&mut self) -> Result<Vec<ChangeId>, LogError> {
 		let mut purging: Vec<(ChangeId, Purges)> = Vec::new();
 		let mut all_restoring = BTreeSet::new();
@@ -1843,7 +1844,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				self.destroyed.restored.blobs.remove(&sealed);
 			}
 		}
-		Ok(unpurged)
+		let mut again = unpurged;
+		for &change in changes.keys() {
+			if self.read(self.history.status(change))? == Some(Status::SetAside) {
+				again.push(change);
+			}
+		}
+		Ok(again)
 	}
 
 	/// What the counting changes that purge, `purging`, keep purged, each item by the first

@@ -2785,7 +2785,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Acts on what an accepted change's header says, once it counts: purges what it purges.
 	/// A change that comes to count later, as when it was set aside, not `fresh`, leaves what a
 	/// counting change that builds on it restored as it is. Returns whether what purges
-	/// destroyed is to be counted again: after a change that restores.
+	/// destroyed is to be counted again: after a change that restores, or that purges one that
+	/// was set aside, which is decided by its header from then on.
 	pub(super) fn take_in_header(
 		&mut self,
 		change: &Change,
@@ -2805,9 +2806,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		} else {
 			self.counting_restorers()?
 		};
+		let mut recount = false;
 		for purged in purges.changes {
 			if !self.restored_after(by, &restorers, &|named| named.changes.contains(&purged))? {
 				self.destroy_change(purged, by)?;
+				recount |= self.read(self.history.status(purged))? == Some(Status::SetAside);
 			}
 		}
 		for statement in purges.statements {
@@ -2822,7 +2825,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				self.destroy_blob_key(sealed, by)?;
 			}
 		}
-		Ok(false)
+		Ok(recount)
 	}
 
 	/// Whether one of `restorers`, which count, builds on `purge` and restores what `named`
