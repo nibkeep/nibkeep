@@ -403,6 +403,57 @@ fn a_change_that_nobody_can_read_stops_no_purge() {
 	}
 }
 
+/// A change that came with another change's key before its space key did is one that nobody can
+/// read once the space key is there: it stops nothing either.
+#[test]
+fn a_change_with_a_false_key_stops_no_purge() {
+	let mut phone = Device::new("purges false key");
+	let mut stored = phone.open();
+	let (file, versions, statements) = edited(&mut phone, &mut stored, 5);
+	let made = changes(&stored, &statements);
+	let later = SpaceKeys::new(7, Key::generate(&mut phone.rng));
+	let mut change = |on: ChangeId, at: u64, purged: Option<ChangeId>| {
+		let value = Value::content_of(Hash::of(b"x"), 1);
+		let id = phone.rng.statement_id();
+		let statement = Statement::new(id, file.entity, CONTENT, value);
+		let mut payload = Payload::default();
+		if purged.is_none() {
+			payload.operations.push(Operation::assert(statement));
+		}
+		let mut draft = Draft::new([on], Timestamp::new(start() + at, 0), payload);
+		draft.recipe = purged.is_none().then(|| vec![0x80]);
+		draft.purges.changes.extend(purged);
+		Change::create(phone.space, &later, &phone.author, &draft, &mut phone.rng)
+	};
+	let mut unreadable = change(made[4], 1_000, None);
+	let mut purge = change(unreadable.id(), 2_000, Some(made[0]));
+	let other = change(made[4], 3_000, None);
+	unreadable.keys.clone_from(&other.keys);
+	purge.keys.clone_from(&other.keys);
+	for parcel in [&unreadable, &purge] {
+		(stored.receive(parcel, &phone.keys, start() + 9_000)).expect("takes it");
+	}
+	let (epoch, key) = later.newest();
+	phone.keys.insert(epoch, key.clone());
+	let judge = |stored: &mut StoredLog| {
+		for parcel in [&unreadable, &purge] {
+			if let Some(going) = stored.going_with(parcel, &phone.keys).expect("reads") {
+				stored.left_by(&going, &phone.keys).expect("reads");
+			}
+			let packs = stored.packs_before(parcel.id(), &phone.keys);
+			assert_eq!(packs.expect("reads"), BTreeSet::new());
+			let_go(&phone, stored, [parcel.id()]);
+			assert_eq!(stored.stale_packs().expect("reads"), []);
+		}
+	};
+	judge(&mut stored);
+	stored.open_changes(&phone.keys).expect("opens them");
+	judge(&mut stored);
+	for stored in phone.now_and_later(stored) {
+		assert!(read(&phone, &stored, &versions).contains(&4));
+	}
+}
+
 #[test]
 fn a_pack_made_without_knowing_of_a_purge_is_found() {
 	let mut phone = Device::new("purges apart, one");

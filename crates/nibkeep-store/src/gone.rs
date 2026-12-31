@@ -35,15 +35,21 @@ struct Again {
 }
 
 /// What a change says: nothing where the replica lacks its payload or cannot read it, as no
-/// key here opens it, or what opens has not the form of a payload. Whoever wrote the change can
-/// make it so, or it came before its key, and that is to stop nothing.
+/// key here opens it, what came as its key is none of it, or what opens has not the form of a
+/// payload. Whoever wrote or passed on the change can make it so, or it came before its key, and
+/// that is to stop nothing.
 pub(crate) fn said_by(
 	log: &Log<StateFile, LogFile>,
 	change: ChangeId,
 	keys: &SpaceKeys,
 ) -> Result<Option<Payload>, StoreError> {
 	match log.payload(change, keys) {
-		Err(LogError::UnknownEpoch(_) | LogError::Decryption | LogError::Operations(_)) => Ok(None),
+		Err(
+			LogError::UnknownEpoch(_)
+			| LogError::OtherKey
+			| LogError::Decryption
+			| LogError::Operations(_),
+		) => Ok(None),
 		said => Ok(said?),
 	}
 }
