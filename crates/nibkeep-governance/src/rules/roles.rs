@@ -646,11 +646,17 @@ impl<'a> Members<'a> {
 	/// The roles of a person's paths at fact `at`, by the facts it builds on: of each of
 	/// their records in the space, and through each group in the space from which a route
 	/// reaches one of their members, the lower of the group's role in the space and the best
-	/// that those routes give, never an admin's. `None` while one is undecided.
-	fn path_roles(&self, person: &Person, at: usize, labels: &[Label]) -> Option<Vec<Role>> {
+	/// that those routes give, never an admin's. Fact `at` needs `need`, as
+	/// [`Members::record_role`] says. `None` while one is undecided.
+	fn path_roles(
+		&self,
+		person: &Person,
+		(at, need): (usize, Role),
+		labels: &[Label],
+	) -> Option<Vec<Role>> {
 		let mut roles = Vec::new();
 		for &record in &person.direct {
-			roles.push(self.record_role(record, at, labels)?);
+			roles.push(self.record_role(record, (at, need), labels)?);
 		}
 		if person.members.is_empty() {
 			return Some(roles);
@@ -676,51 +682,70 @@ impl<'a> Members<'a> {
 	/// A direct record's role at fact `at`: what the counting facts it builds on give it, or
 	/// an admin's by a claim that gives it the role there, while the new admin can only undo
 	/// only for what undoes. `None` while one is undecided.
-	fn record_role(&self, record: EntityId, at: usize, labels: &[Label]) -> Option<Role> {
+	///
+	/// Claims are asked only where `at` needs `need`, more than what the record was given, and
+	/// one that surely gives it is enough: so no change waits for a claim that it does not need,
+	/// as two that withdraw a claim each would for each other.
+	fn record_role(
+		&self,
+		record: EntityId,
+		(at, need): (usize, Role),
+		labels: &[Label],
+	) -> Option<Role> {
 		let role = self.role(record, at, labels)?;
 		// A claim gives nothing to a member lowered below an editor, or removed, since.
 		let Some(claims) = self.claims.get(&record) else {
 			return Some(role);
 		};
-		if role == Role::Admin || role < Role::Editor {
+		if role >= need || role < Role::Editor {
 			return Some(role);
 		}
-		let mut deciding = self.deciding_claims(labels);
-		let order = self.facts[at].order.0;
-		for &claim in claims {
-			// What withdraws the claim, or rejects it, has nothing by it, and waits for no more.
-			if !self.ancestors[at].contains(&claim)
-				|| deciding.withdraws(at, claim)
-				|| deciding.rejects(at, claim)
-				|| !(deciding.counts)(claim)?
-			{
-				continue;
-			}
-			let Some(claimant) = (deciding.person_of)(claim)? else {
-				continue;
-			};
-			// The earliest change that `at` builds on and that shows another member saw it.
-			let known = self.ancestors[at].iter().copied();
-			let Some(&seer) = deciding.seers(claim, &claimant, known, 1)?.first() else {
-				continue;
-			};
-			let Some(undoing_only) = given_at(self.facts[seer].order.0, order) else {
-				continue;
-			};
-			// A withdrawal, or a rejection in time, voids it, by when it was first seen of all.
-			let all = (claim + 1)..self.facts.len();
-			let first = deciding
-				.seers(claim, &claimant, all, 1)?
-				.first()
-				.map(|&first| self.facts[first].order.0);
-			if deciding.void(claim, first)? {
-				continue;
-			}
-			if !undoing_only || !self.undoes_not(at, labels)? {
-				return Some(Role::Admin);
+		let mut undecided = false;
+		for &claim in claims
+			.iter()
+			.filter(|claim| self.ancestors[at].contains(claim))
+		{
+			match self.gives_at(claim, at, labels) {
+				Some(true) => return Some(Role::Admin),
+				Some(false) => {}
+				None => undecided = true,
 			}
 		}
-		Some(role)
+		(!undecided).then_some(role)
+	}
+
+	/// Whether a claim that fact `at` builds on gives its author's record the admin role there,
+	/// for what `at` does. `None` while something that it depends on is undecided.
+	fn gives_at(&self, claim: usize, at: usize, labels: &[Label]) -> Option<bool> {
+		let mut deciding = self.deciding_claims(labels);
+		// What withdraws the claim, or rejects it, has nothing by it, and waits for no more.
+		if deciding.withdraws(at, claim)
+			|| deciding.rejects(at, claim)
+			|| !(deciding.counts)(claim)?
+		{
+			return Some(false);
+		}
+		let Some(claimant) = (deciding.person_of)(claim)? else {
+			return Some(false);
+		};
+		// The earliest change that `at` builds on and that shows another member saw it.
+		let known = self.ancestors[at].iter().copied();
+		let Some(&seer) = deciding.seers(claim, &claimant, known, 1)?.first() else {
+			return Some(false);
+		};
+		let Some(undoing_only) = given_at(self.facts[seer].order.0, self.facts[at].order.0) else {
+			return Some(false);
+		};
+		// A withdrawal, or a rejection in time, voids it, by when it was first seen of all.
+		let all = (claim + 1)..self.facts.len();
+		let first = deciding
+			.seers(claim, &claimant, all, 1)?
+			.first()
+			.map(|&first| self.facts[first].order.0);
+		if deciding.void(claim, first)? {
+			return Some(false);
+		}
+		Some(!undoing_only || !self.undoes_not(at, labels)?)
 	}
 
 	/// How to decide claims, by what is decided of the facts.
@@ -1154,7 +1179,7 @@ impl<'a> Members<'a> {
 			Need::Never => return Verdict::Refused,
 			Need::At(need) => need,
 		};
-		match self.path_roles(&person, at, labels) {
+		match self.path_roles(&person, (at, need), labels) {
 			None => Verdict::Undecided,
 			Some(roles) if roles.iter().any(|role| need <= *role) => Verdict::Allowed {
 				member: person.member,
@@ -1193,7 +1218,7 @@ impl<'a> Members<'a> {
 		let mut paths: Vec<Kept> = Vec::new();
 		for &record in &person.direct {
 			if self
-				.record_role(record, at, labels)
+				.record_role(record, (at, need), labels)
 				.is_some_and(|role| need <= role)
 			{
 				paths.push(tri(&self.lowering_of(at, record, need, labels, true)));
@@ -1224,7 +1249,6 @@ impl<'a> Members<'a> {
 			.iter()
 			.filter(|lowering| !kept_by_first_anchors(lowering))
 			.collect();
-		let keeping_out = self.keeping_out(&person, at);
 		// A person kept out by what the fact builds on has no path through a group.
 		let through = match self.kept_out(&person, at, labels) {
 			Some(false) => through.filter(|_| !person.members.is_empty()),
@@ -1254,9 +1278,7 @@ impl<'a> Members<'a> {
 				paths.push(if lowered.is_none_or(|lowered| lowered < need) {
 					Kept::No
 				} else {
-					let mut lowering = self.lowering_of(at, top.record, need, labels, false);
-					lowering.extend(&keeping_out);
-					tri(&lowering)
+					tri(&self.lowering_through(at, (&person, top.record), need, labels))
 				});
 			}
 		}
@@ -1306,6 +1328,21 @@ impl<'a> Members<'a> {
 			}
 			lowering.push(other);
 		}
+		lowering
+	}
+
+	/// The facts that would set fact `at` aside by ending its author's path through a group in
+	/// the space with the record `group`: those that lower the record's role, and those that
+	/// keep the person out.
+	fn lowering_through(
+		&self,
+		at: usize,
+		(person, group): (&Person, EntityId),
+		need: Role,
+		labels: &[Label],
+	) -> Vec<usize> {
+		let mut lowering = self.lowering_of(at, group, need, labels, false);
+		lowering.extend(self.keeping_out(person, at));
 		lowering
 	}
 

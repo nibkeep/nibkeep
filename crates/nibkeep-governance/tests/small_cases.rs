@@ -794,6 +794,7 @@ fn every_kind(added: usize, one_in: u64) {
 		("a claim seen at 16 days", claims(16, (1, true), added)),
 		("claims at 31 days", claims(31, (1, false), added)),
 		("claims at 61 days", claims(61, (1, false), added)),
+		("two claims at 31 days", claims(31, (2, true), added)),
 		("agents", agents(false)),
 		("an agent that is listed", agents(true)),
 		("choices", choices()),
