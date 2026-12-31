@@ -328,6 +328,17 @@ impl Packed {
 	}
 }
 
+/// Versions whose pack is longer than a block of it sealed, so that its last bytes, which show
+/// whether it is the one its key says, are not read with its first.
+fn long_versions() -> Vec<String> {
+	let version = |n| {
+		let bytes = noise(&format!("version {n}"), 500_000);
+		let letters = bytes.iter().map(|byte| char::from(b'a' + byte % 26));
+		letters.collect()
+	};
+	(0..4).map(version).collect()
+}
+
 /// What a key falsely calls a pack is read whole once at most: not at all where its length is
 /// not the pack's, or where it takes more room than what is read for now.
 #[test]
@@ -354,19 +365,27 @@ fn what_a_key_falsely_calls_a_pack_is_read_once_at_most() {
 	packed.comes();
 }
 
+/// The only copy of a pack is read once, as long as every version comes back from it: they tell
+/// that it is the pack.
+#[test]
+fn a_pack_that_comes_alone_is_read_once() {
+	let mut packed = Packed::new("false copies none", long_versions());
+	hand_over(
+		&packed.stored,
+		(&packed.phone, &mut packed.received),
+		|_| true,
+	);
+	// Each of the four versions takes two parts of 256 KiB, and its end.
+	let parts = packed.parts_read(u64::MAX);
+	assert!(parts <= 4 * 3, "{parts} parts");
+	packed.comes();
+}
+
 /// What a key falsely calls a pack may be one, as long as the pack is, that gives one of its
 /// versions: the pack is read back all the same once it comes.
 #[test]
 fn a_false_pack_that_gives_one_version_keeps_no_pack_from_being_read_back() {
-	// Longer than a block of the sealed pack, whose bytes are checked as the last one is read.
-	let versions = (0..4).map(|n| {
-		let bytes = noise(&format!("version {n}"), 500_000);
-		bytes
-			.iter()
-			.map(|byte| char::from(b'a' + byte % 26))
-			.collect()
-	});
-	let mut packed = Packed::new("false copies with a version", versions.collect());
+	let mut packed = Packed::new("false copies with a version", long_versions());
 	let version = packed.versions[0].as_bytes().to_vec();
 	let of = |padding: usize| {
 		let mut packing = Packing::default();
