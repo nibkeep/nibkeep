@@ -229,6 +229,16 @@ pub(super) enum Kept {
 	No,
 }
 
+impl Kept {
+	/// For each path that may still allow the change, the undecided facts that would lower it.
+	pub(super) fn lowering(self) -> Vec<Vec<usize>> {
+		match self {
+			Self::Undecided(paths) => paths,
+			Self::Yes | Self::No => Vec::new(),
+		}
+	}
+}
+
 /// What a governing change needs of its author's member's role.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Need {
