@@ -10,9 +10,9 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::{Changes as _, PackOf, Start, packs_of, start_of};
 use nibkeep_log::{History as _, KeyOf, Parcel, Payload, SaidOfBlob, SpaceKeys};
 use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{FieldName, Operation, Statement};
+use nibkeep_model::{FieldName, Operation};
 use nibkeep_std::{CONTENT, PACK};
-use nibkeep_versions::Pack;
+use nibkeep_versions::{Pack, Recipe};
 
 use super::StoredLog;
 use super::packs::{By, Which, proves};
@@ -50,6 +50,11 @@ impl Going {
 	/// Whether it takes a sealed blob.
 	pub(super) fn takes(&self, sealed: &Hash) -> bool {
 		self.sealed.contains(sealed)
+	}
+
+	/// Whether it takes a statement.
+	pub(super) fn takes_statement(&self, statement: StatementId) -> bool {
+		self.statements.contains(&statement)
 	}
 }
 
@@ -269,6 +274,25 @@ impl StoredLog {
 		Ok(left)
 	}
 
+	/// Whether the recipe of a change that states a content names only versions of the same file
+	/// once a purge took what it takes ([`StoredLog::names_only_versions`]).
+	fn names_only_versions_after(
+		&self,
+		(change, content): (Hash, &Hash),
+		recipe: &Recipe,
+		going: &Going,
+	) -> Result<bool, StoreError> {
+		for stated in self.postings().holding(content)? {
+			let file = (stated.statement.entity, &stated.statement.field);
+			if stated.change == Some(change)
+				&& self.names_only_versions(recipe, file, Some(going))?
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
 	/// The files, each with the field that holds its content, some of whose versions, new
 	/// texts or packs a purge takes.
 	fn files_touched_by(
@@ -281,30 +305,33 @@ impl StoredLog {
 			contents.extend(key.and_then(|key| key.version()));
 		}
 		let mut files = BTreeSet::new();
-		let mut touch = |statement: &Statement| -> Result<(), StoreError> {
-			if !nibkeep_std::names_content_only(&statement.field)
-				&& !self.is_of_a_copy(statement.entity)?
-			{
+		let mut touch = |entity: EntityId, field: &FieldName| -> Result<(), StoreError> {
+			if !nibkeep_std::names_content_only(field) && !self.is_of_a_copy(entity)? {
 				// A pack holds what the file states in another field.
-				let field = if statement.field == PACK {
+				let field = if *field == PACK {
 					CONTENT
 				} else {
-					statement.field.clone()
+					field.clone()
 				};
-				files.insert((statement.entity, field));
+				files.insert((entity, field));
 			}
 			Ok(())
 		};
+		let aside = self.stated_aside()?;
 		for content in &contents {
 			for stated in self.postings().holding(content)? {
-				touch(&stated.statement)?;
+				touch(stated.statement.entity, &stated.statement.field)?;
+			}
+			for (entity, field) in aside.get(content).into_iter().flatten() {
+				touch(*entity, field)?;
 			}
 		}
+		// Those too that lose a version whose content stays, as something else states it.
 		for statement in &going.statements {
 			if let Some(stated) = self.postings().get(*statement)?
-				&& stated.statement.field == PACK
+				&& stated.statement.value.as_content().is_some()
 			{
-				touch(&stated.statement)?;
+				touch(stated.statement.entity, &stated.statement.field)?;
 			}
 		}
 		Ok(files)
@@ -367,7 +394,9 @@ impl StoredLog {
 		for (change, recipe) in recipes {
 			// What it names must stay, and be here for this replica to read it.
 			let mut source = Source::Here;
-			if going.changes.contains(&ChangeId::from_hash(change)) {
+			if going.changes.contains(&ChangeId::from_hash(change))
+				|| !self.names_only_versions_after((change, content), &recipe, going)?
+			{
 				source = Source::None;
 			}
 			for named in recipe.contents() {

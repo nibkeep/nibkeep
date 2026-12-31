@@ -1,7 +1,7 @@
 //! The log file of a space: an SQLite database.
 
 use std::borrow::Cow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::Path;
 use std::sync::Arc;
@@ -16,6 +16,7 @@ use nibkeep_log::{
 	Says, SealedPayload, SealedRecipe, SpaceKeys, Status, Summary, WrappedBlobKey,
 	WrappedChangeKey, WrappedKey,
 };
+use nibkeep_model::FieldName;
 use nibkeep_time::Timestamp;
 use parking_lot::ReentrantMutexGuard;
 use rusqlite::config::DbConfig;
@@ -526,7 +527,13 @@ pub struct LogFile {
 	gathering: bool,
 	/// How many wrapped keys of blobs were read since the file was opened.
 	blob_keys_read: Cell<usize>,
+	/// What [`LogFile::stated_aside`] gives, until something may have changed of it.
+	aside: RefCell<Option<Arc<StatedAside>>>,
 }
+
+/// The contents that the changes which are set aside state, each with the entities that they
+/// state it of, and the fields.
+pub(crate) type StatedAside = BTreeMap<Hash, Vec<(EntityId, FieldName)>>;
 
 impl std::fmt::Debug for LogFile {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -562,6 +569,7 @@ impl LogFile {
 			gathered: BlobKeys::default(),
 			gathering: false,
 			blob_keys_read: Cell::new(0),
+			aside: RefCell::new(None),
 		})
 	}
 
@@ -611,7 +619,9 @@ impl LogFile {
 	/// Takes the space keys that a call gave, by which the state file reads the contents of
 	/// replaced statements.
 	pub(crate) fn learn(&self, keys: &SpaceKeys) {
-		self.rows.learn(keys);
+		if self.rows.learn(keys) {
+			self.aside.take();
+		}
 	}
 
 	/// The keys that [`LogFile::learn`] took, without any key of secrets.
@@ -623,6 +633,19 @@ impl LogFile {
 	/// purged since.
 	pub(crate) fn forget_read(&self) {
 		self.rows.forget();
+		self.aside.take();
+	}
+
+	/// The contents that the changes which are set aside state, if they were gathered
+	/// ([`LogFile::keep_stated_aside`]) since a change was last set aside, came to count, or
+	/// lost or got its payload.
+	pub(crate) fn stated_aside(&self) -> Option<Arc<StatedAside>> {
+		self.aside.borrow().clone()
+	}
+
+	/// Keeps them in memory.
+	pub(crate) fn keep_stated_aside(&self, aside: &Arc<StatedAside>) {
+		*self.aside.borrow_mut() = Some(Arc::clone(aside));
 	}
 
 	/// Its rows, for the state file beside it.
@@ -723,7 +746,7 @@ impl LogFile {
 
 	/// Leaves out what was written since the transaction began, and ends it.
 	pub(crate) fn rollback(&mut self) -> Result<(), StoreError> {
-		self.rows.forget();
+		self.forget_read();
 		self.run("ROLLBACK")
 	}
 
@@ -741,7 +764,7 @@ impl LogFile {
 
 	/// Leaves out what was written since the savepoint, and keeps the transaction.
 	pub(crate) fn rollback_to_savepoint(&mut self) -> Result<(), StoreError> {
-		self.rows.forget();
+		self.forget_read();
 		self.run("ROLLBACK TO change")?;
 		self.run("RELEASE change")
 	}
@@ -2675,6 +2698,9 @@ impl History for LogFile {
 		if let Some(recipe) = &accepted.recipe {
 			self.write_recipe(n, recipe)?;
 		}
+		if accepted.status == Status::SetAside {
+			self.aside.take();
+		}
 		if self.first_new.get().is_none_or(|first| n < first) {
 			self.first_new.set(Some(n));
 		}
@@ -2702,6 +2728,7 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
+		self.aside.take();
 		let payload_hash = match payload {
 			Some(_) => None,
 			None => Some(self.payload_hash_of(n)?),
@@ -2742,7 +2769,7 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
-		self.rows.forget();
+		self.forget_read();
 		self.write(
 			"UPDATE changes SET payload = NULL, payload_hash = ?2, recipe_hash = ?3, key = NULL,
 				status = CASE status WHEN 3 THEN 3 ELSE 2 END WHERE n = ?1",

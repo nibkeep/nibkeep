@@ -409,7 +409,8 @@ impl Run {
 	}
 
 	/// Rules 9 and 10: a device goes on reading each content that it could read, unless a purge
-	/// that came to it took a version of the same file, and never reads another for it.
+	/// that came to it took a version with that content, or one that counts took a sealed blob,
+	/// and never reads another for it.
 	fn check_contents(&mut self, device: usize, seen: &Seen) {
 		let name = NAMES[device];
 		let trip = self.facts.trip;
@@ -419,26 +420,19 @@ impl Run {
 			(fact.payload.iter())
 				.flat_map(|payload| asserted(payload.all_operations()))
 				.filter_map(|said| match said.value {
-					nibkeep_model::Value::Blob { hash, .. } => Some((said.entity, hash)),
+					nibkeep_model::Value::Blob { hash, .. } => Some(hash),
 					_ => None,
 				})
 				.collect::<Vec<_>>()
 		};
-		// The files of which a purge that came here took a version, whether it counts now or not.
-		// Whether their other versions are still read is not checked here.
+		// What a purge that came here took, whether it counts now or not.
 		let took: BTreeSet<ChangeId> = (self.trip.facts.iter().enumerate())
 			.filter(|(place, _)| seen.held.contains(*place))
 			.flat_map(|(_, fact)| fact.purges.changes.iter().copied())
 			.collect();
-		let cut: BTreeSet<EntityId> = (self.trip.facts.iter())
+		let taken: BTreeSet<Hash> = (self.trip.facts.iter())
 			.filter(|fact| took.contains(&fact.id))
 			.flat_map(contents_of)
-			.map(|(file, _)| file)
-			.collect();
-		let taken: BTreeSet<Hash> = (self.trip.facts.iter())
-			.flat_map(contents_of)
-			.filter(|(file, _)| cut.contains(file))
-			.map(|(_, content)| content)
 			.collect();
 		let mut read = Vec::new();
 		for content in self.contents.keys().copied().collect::<Vec<_>>() {

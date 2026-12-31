@@ -866,7 +866,7 @@ impl StoredLog {
 			return Ok(None);
 		};
 		let could = (version.length).is_none_or(|length| length == recipe.length())
-			&& self.names_only_versions(&recipe, (version.file, &CONTENT))?;
+			&& self.names_only_versions(&recipe, (version.file, &CONTENT), None)?;
 		Ok(could.then_some(recipe))
 	}
 

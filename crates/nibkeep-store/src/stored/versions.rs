@@ -8,11 +8,12 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
-use nibkeep_log::{BlobKey, ChangeId, KeyOf, SpaceKeys};
+use nibkeep_log::{BlobKey, ChangeId, History as _, KeyOf, Payload, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
@@ -21,6 +22,7 @@ use super::packs::{proves, reads_whole};
 use super::{Going, StoredLog, opens};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
+use crate::file::StatedAside;
 use crate::gone::said_by;
 use crate::small::SmallBlob;
 
@@ -532,7 +534,7 @@ impl StoredLog {
 			let Some(change) = stated.change else {
 				continue;
 			};
-			if of.is_some_and(|of| stated.statement.entity != of) || !changes.insert(change) {
+			if of.is_some_and(|of| stated.statement.entity != of) || changes.contains(&change) {
 				continue;
 			}
 			let Some(recipe) = self.recipe_with(change, keys)? else {
@@ -541,8 +543,9 @@ impl StoredLog {
 			let length = stated_length(&stated.statement.value);
 			let file = (stated.statement.entity, &stated.statement.field);
 			if length.is_none_or(|length| length == recipe.length())
-				&& self.names_only_versions(&recipe, file)?
+				&& self.names_only_versions(&recipe, file, None)?
 			{
+				changes.insert(change);
 				recipes.push((change, recipe));
 			}
 		}
@@ -551,27 +554,66 @@ impl StoredLog {
 
 	/// Whether a recipe names only contents of a file's versions, and new text that was sealed
 	/// for one of them, as far as the replica knows what the contents are of: a blob is kept
-	/// for the versions of its own file alone.
+	/// for the versions of its own file alone. Of a content that `going` takes from the file, if
+	/// that is given, the recipe names something else's once it went.
+	///
+	/// A version that a change which is set aside made is one of the file's here too: whoever
+	/// made the later one on it may not have known that yet, as where a phone's owner revoked it
+	/// on another device than the one that has its last versions.
 	pub(super) fn names_only_versions(
 		&self,
 		recipe: &Recipe,
 		(entity, field): (EntityId, &FieldName),
+		going: Option<&Going>,
 	) -> Result<bool, StoreError> {
 		for named in recipe.contents() {
-			let mut stated = self.postings().holding(named)?;
-			for (_, text) in self.text_keys(named)? {
-				if let Some(version) = text.version() {
-					stated.extend(self.postings().holding(&version)?);
-				}
+			let mut contents = vec![*named];
+			contents.extend((self.text_keys(named)?.iter()).filter_map(|(_, text)| text.version()));
+			let mut stated = Vec::new();
+			for content in &contents {
+				stated.extend(self.postings().holding(content)?);
 			}
 			let is_of_file = |stated: &Recorded<'_>| {
-				stated.statement.entity == entity && stated.statement.field == *field
+				stated.statement.entity == entity
+					&& stated.statement.field == *field
+					&& !going.is_some_and(|going| going.takes_statement(stated.statement.id))
 			};
-			if !stated.is_empty() && !stated.iter().any(is_of_file) {
+			if stated.is_empty() || stated.iter().any(is_of_file) {
+				continue;
+			}
+			let aside = self.stated_aside()?;
+			let mut files = contents
+				.iter()
+				.filter_map(|content| aside.get(content))
+				.flatten();
+			if !files.any(|(of, by)| *of == entity && by == field) {
 				return Ok(false);
 			}
 		}
 		Ok(true)
+	}
+
+	/// The contents that the changes which are set aside state, each with the entities that they
+	/// state it of, and the fields.
+	pub(super) fn stated_aside(&self) -> Result<Arc<StatedAside>, StoreError> {
+		if let Some(aside) = self.file().stated_aside() {
+			return Ok(aside);
+		}
+		let (mut aside, keys) = (StatedAside::new(), self.known_keys()?);
+		for change in self.log.history().set_aside()? {
+			let payload = said_by(&self.log, change, &keys)?;
+			for operation in payload.iter().flat_map(Payload::all_operations) {
+				if let Operation::Assert { statement, .. } = operation
+					&& let Some(content) = statement.value.as_content()
+				{
+					let of = (statement.entity, statement.field.clone());
+					aside.entry(content).or_default().push(of);
+				}
+			}
+		}
+		let aside = Arc::new(aside);
+		self.file().keep_stated_aside(&aside);
+		Ok(aside)
 	}
 
 	/// Whether the replica holds every content that a recipe names.

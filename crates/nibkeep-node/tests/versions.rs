@@ -235,6 +235,46 @@ fn an_everyday_device_keeps_what_the_current_version_is_read_from() {
 }
 
 #[test]
+fn a_version_made_on_one_of_a_device_that_was_revoked_stays_readable() {
+	let mut devices = Devices::new("versions on a revoked one's", true);
+	let laptop = devices.pair("laptop", None);
+	let phone = devices.pair("phone", None);
+	let file = File::new(&mut devices, laptop, "revoked one's.bin", bytes(1, 100_000));
+	devices.sync(0, laptop);
+	devices.sync(laptop, phone);
+	let mut on_phone = file.elsewhere(&mut devices, phone);
+	on_phone.edit(&mut devices, bytes(2, 90_000));
+	devices.sync(laptop, phone);
+	let mut on_laptop = on_phone.elsewhere(&mut devices, laptop);
+	on_laptop.insert(&mut devices, b"a line\n");
+	assert_eq!(on_laptop.blobs(&devices, laptop), [1, 1, 0]);
+	// Another file with what the phone wrote.
+	let mut other = File::new(&mut devices, laptop, "another.bin", bytes(3, 1_000));
+	other.edit(&mut devices, bytes(2, 90_000));
+
+	// The NAS knows nothing of what the phone wrote, so its revocation sets that aside.
+	let replica = (devices.libraries[0].replicas().expect("lists").into_iter())
+		.find(|replica| replica.device_name.as_deref() == Some("phone"))
+		.expect("the phone")
+		.id;
+	let at = devices.tick();
+	devices.libraries[0]
+		.revoke(&[replica], at, &mut devices.rng)
+		.expect("revokes");
+	devices.sync(0, laptop);
+	devices.sync(0, laptop);
+	for device in [0, laptop] {
+		assert_eq!(on_laptop.held_on(&devices, device), [0, 1, 2], "{device}");
+	}
+	// A purge of that content from the other file takes no version of this one.
+	other.purge(&mut devices, laptop, 1).expect("purges");
+	devices.sync(0, laptop);
+	for device in [0, laptop] {
+		assert_eq!(on_laptop.held_on(&devices, device), [0, 2], "{device}");
+	}
+}
+
+#[test]
 fn a_purge_of_a_version_leaves_the_others_readable() {
 	let mut devices = Devices::new("versions purged", true);
 	let laptop = devices.pair("laptop", None);

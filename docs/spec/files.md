@@ -159,7 +159,7 @@ Any device of the space can make a key that says that some sealed blob holds a c
 
 For example, a line added in the middle of a file is `[[H], [[0, 0, 5000], h'…', [0, 5000, 7000]]]`, where `H` is the hash of the content that the blob holds.
 
-- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). One that names a content which only something else in the space holds, as another file, gives nothing. It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
+- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). One that names a content which only something else in the space holds, as another file, gives nothing. What a change that is set aside states of the file counts here too: a device may have made its version on one of a phone's before it learned that another device had revoked the phone. It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
 - **The program that records the version holds those contents,** in blobs or packs, and reads the content back from the recipe before it saves it. It may lack one only if it left that out because a place on the device held the file, once other disks had proven their copies ([Storage policies](policies.md#6-what-a-replica-keeps)). Otherwise it seals the version whole.
 - **Bounds.** The pieces' lengths add up to the length that the version states. A recipe is at most 1 MiB, holds at most 65,536 pieces, and takes no piece from past the end of a content. One that breaks these rules holds nothing.
 - **Much new text.** A program whose recipe would hold more than 4 KiB of new text seals that text as a blob, one for the whole recipe, and names that among the contents.
@@ -221,6 +221,8 @@ A person may also purge some versions of a file and keep the others, as after a 
 
 - one pack for the old versions of a file, in a change that comes before the purge. It may hold versions that another pack covers too;
 - a blob for a version that is current or the only one, or whose content something else than a file's version states.
+
+A recipe that names a content of a version which the purge takes from the file is a source no more, also where the content itself stays, as something else states it.
 
 A recipe that takes nothing from what the purge destroys counts as a source only once the replica read the version whole by it, as another device may have stated the version beside a recipe that gives something else. The replica may bound that work, and then makes a source.
 

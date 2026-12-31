@@ -337,15 +337,16 @@ impl LogRows {
 	}
 
 	/// Takes the space keys that a call to the log gave, by which the contents of replaced
-	/// statements are read.
-	pub(crate) fn learn(&self, keys: &SpaceKeys) {
+	/// statements are read, and returns whether they are others than before.
+	pub(crate) fn learn(&self, keys: &SpaceKeys) -> bool {
 		let mut known = self.keys.lock();
 		if (known.as_ref()).is_some_and(|known| known.has_same_space_keys(keys)) {
-			return;
+			return false;
 		}
 		let mut keys = keys.clone();
 		keys.forget_secrets();
 		*known = Some(Arc::new(keys));
+		true
 	}
 
 	/// The space keys that [`LogRows::learn`] took.
