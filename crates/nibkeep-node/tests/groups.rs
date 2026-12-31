@@ -10,6 +10,7 @@
 //!
 //! [technical design: groups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#138-groups
 
+use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::common::devices::bytes;
@@ -18,9 +19,10 @@ use crate::common::{
 	LOGIN, forge, invite_member, login_type, now, own_key, pair_device, replica_folder,
 	replica_keys, sync_in_memory, user_library,
 };
-use nibkeep_base::{EntityId, Hash, SpaceId};
+use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId};
 use nibkeep_crypto::{KeyId, PassphraseParams};
 use nibkeep_governance::{GroupRef, add_group, replica_record};
+use nibkeep_log::Kind;
 use nibkeep_model::{FieldName, Name, TypeName, Value};
 use nibkeep_node::{Library, MemberRole, NewProtection, NodeError, Replica, Syncing, Unlocker};
 use nibkeep_std::CONTENT;
@@ -1149,6 +1151,82 @@ fn what_following_a_group_writes_has_the_time_of_the_change() {
 	assert!(after.len() > before, "it writes in the family");
 	let latest = after.into_iter().max().expect("it wrote");
 	assert!(latest < at + HOUR / 2, "{} ms ahead", latest - at);
+}
+
+/// A device that went on writing in a group while its person was kept out of a space has many
+/// anchors there that do not count, of which only the last few are judged by what they name.
+/// Once its person is let back in, its next sync anchors all of the group's changes again, once.
+#[test]
+fn a_device_let_back_in_anchors_what_its_older_anchors_named() {
+	let mut rng = TestRng::new("many anchors, let back in");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	// Sam is an admin of the household, and Fred an editor there.
+	let sam = (families.mona.find_member(household, "Sam")).expect("a member");
+	let at = families.at;
+	(families
+		.mona
+		.give_role(household, sam, MemberRole::Admin, at, &mut rng))
+	.expect("gives it");
+	let mut fred = user_library("Fred", "desktop", &mut rng);
+	invite_member(
+		&mut families.mona,
+		(household, MemberRole::Editor),
+		&mut fred,
+		at + 1_000,
+	);
+	families.at += 3_000;
+	families.at = sync_rounds(&mut families.mona, &mut fred, families.at, 3);
+	families.sync_all(3);
+	let own = own_key(&families.sam).id();
+	let anchors = |sam: &mut Library, at: u64| {
+		let aside: BTreeSet<ChangeId> = (sam.set_aside_in(family).expect("lists").iter())
+			.map(|aside| aside.change)
+			.collect();
+		let written = (parcels(sam, family, at)
+			.into_iter()
+			.map(|parcel| parcel.change))
+		.filter(|change| change.author() == own && change.kind() == Kind::Governing);
+		let (aside, counting): (Vec<_>, Vec<_>) =
+			(written.map(|change| change.id())).partition(|change| aside.contains(change));
+		(aside.len(), counting.len())
+	};
+	let before = anchors(&mut families.sam, families.at);
+	assert_eq!(before.0, 0, "all of his count");
+	// Mona keeps Sam out of the family, lets him back in, and tells Gran alone.
+	let kept_out = (families.mona.find_group_member(family, "Sam")).expect("finds Sam");
+	let at = families.at;
+	(families.mona.keep_out(family, kept_out, at, &mut rng)).expect("keeps Sam out");
+	(families.mona.let_in(family, kept_out, at + 1_000, &mut rng)).expect("lets Sam back in");
+	let mut at = sync_rounds(&mut families.mona, &mut families.gran, at + 1_000, 1);
+	// Sam, who does not know, changes Fred's role in the household many times, and removes
+	// him last. Nobody but him has these changes, so nobody else anchors them.
+	let inside = (families.sam.find_member(household, "Fred")).expect("a member");
+	for _ in 0..6 {
+		for role in [MemberRole::Viewer, MemberRole::Editor] {
+			(families
+				.sam
+				.give_role(household, inside, role, at, &mut rng))
+			.expect("gives it");
+			at += 1_000;
+		}
+	}
+	(families.sam.remove_member(household, inside, at, &mut rng)).expect("removes Fred");
+	note(&mut fred, family, "After Fred was removed", at, &mut rng).expect("Fred adds");
+	// Gran's device tells his, and he anchors what no counting anchor names.
+	at = sync_rounds(&mut families.sam, &mut families.gran, at, 2);
+	let (aside, counting) = anchors(&mut families.sam, at);
+	assert!(aside >= 13, "an anchor of each of his changes: {aside}");
+	assert!(counting > before.1, "a new anchor");
+	// So Fred is out of the family on Gran's device too, which has it from Sam's anchor alone.
+	at = sync_rounds(&mut families.gran, &mut fred, at + 1_000, 1);
+	assert_eq!(
+		found(&families.gran, family, "removed"),
+		Vec::<String>::new()
+	);
+	// And it anchors no more after.
+	at = sync_rounds(&mut families.sam, &mut families.gran, at, 3);
+	assert_eq!(anchors(&mut families.sam, at), (aside, counting));
 }
 
 /// The unlocker of the tests' libraries.
