@@ -1,20 +1,29 @@
 //! A sync as a device that turned against its user runs it: with its library's keys, holding
 //! what its library holds and what it made up, and sending all of it. The simulations of an
-//! infected device share it.
+//! infected device share it. Beside it, what tests that write such a device's changes by hand
+//! make them of.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::sync::Mutex;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
-use nibkeep_crypto::ShortKey;
-use nibkeep_governance::RecoveryListing;
-use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
+use nibkeep_crypto::{EncryptionKey, ShortKey, SigningKey};
+use nibkeep_governance::{
+	Listing, RecoveryListing, SpaceReplica, device_record, list_replica, replica_record,
+};
+use nibkeep_log::{
+	Change, ChangeId, Draft, Kind, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey,
+};
+use nibkeep_model::Operation;
 use nibkeep_node::{Library, NodeError, SyncError, Synced, Syncing};
 use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
+use nibkeep_testkit::TestRng;
+use nibkeep_time::Timestamp;
 
 use super::in_process::pipes;
 use super::kinds::{HOLDING, ITEM, Kinds, MESSAGE, of_holding, sent_as};
+use super::own_key;
 
 /// What an infected device sends beside what its library holds.
 #[derive(Default)]
@@ -440,4 +449,68 @@ pub(crate) fn sync_infected(
 		by_infected.map(|synced| (synced, infected_known)),
 		by_honest.map(|synced| (synced, known)),
 	)
+}
+
+/// Every change that a device holds of a space.
+pub(crate) fn parcels(library: &mut Library, space: SpaceId, at: u64) -> Vec<Parcel> {
+	let now = || at;
+	let peer = Peer::Replica(own_key(library).short());
+	let syncing = Syncing::new(library, &now);
+	(syncing.holdings(space).expect("reads").into_iter())
+		.filter_map(|holding| match holding {
+			Holding::Change { id, .. } => syncing.parcel(space, &peer, id).expect("reads"),
+			_ => None,
+		})
+		.collect()
+}
+
+/// The changes that no other change of a space builds on, as a device holds it.
+pub(crate) fn heads(library: &mut Library, space: SpaceId, at: u64) -> BTreeSet<ChangeId> {
+	let held = parcels(library, space, at);
+	let below: BTreeSet<ChangeId> = (held.iter())
+		.flat_map(|parcel| parcel.change.parents().iter().copied())
+		.collect();
+	(held.iter().map(|parcel| parcel.change.id()))
+		.filter(|id| !below.contains(id))
+		.collect()
+}
+
+/// The governing operations that list a key, by its own signature, as a replica of `member`'s.
+pub(crate) fn listing(
+	(space, member): (SpaceId, EntityId),
+	(signing, encryption): (&SigningKey, &EncryptionKey),
+	rng: &mut TestRng,
+) -> Vec<Operation> {
+	let key = signing.verifying_key();
+	let listing = Listing::sign(signing, encryption, space, (member, false)).to_text();
+	let replica = SpaceReplica {
+		record: replica_record(space, &key),
+		device_record: device_record(space, &key),
+		member,
+		signing: &key,
+		encryption,
+		listing: &listing,
+		endpoint: None,
+		device: "x",
+		app: "nib",
+		ai_agent: false,
+	};
+	list_replica(&replica, rng).governing
+}
+
+/// A governing change of `space` that `key` signs, on these parents and at this time.
+pub(crate) fn governing(
+	(space, keys): (SpaceId, &SpaceKeys),
+	key: &SigningKey,
+	(on, at): (BTreeSet<ChangeId>, u64),
+	operations: Vec<Operation>,
+	rng: &mut TestRng,
+) -> Parcel {
+	let payload = Payload {
+		operations,
+		..Payload::default()
+	};
+	let mut draft = Draft::new(on, Timestamp::new(at, 0), payload);
+	draft.kind = Kind::Governing;
+	Change::create(space, keys, key, &draft, rng)
 }

@@ -20,7 +20,7 @@ use nibkeep_crypto::RecoveryCode;
 use nibkeep_crypto::{DecryptionKey, EncryptionKey, SigningKey};
 use nibkeep_governance::{
 	Anchor, GroupRef, Joining, RecoveryListing, RecoveryStatement, list_by_recovery_code,
-	replica_record, state_recovery_code,
+	recovery_record, replica_record, revoke_recovery_code, state_recovery_code,
 };
 use nibkeep_log::{ChangeId, Log, LogError, Parcel, SpaceKeys};
 use nibkeep_model::storage::Infallibly;
@@ -680,6 +680,71 @@ fn a_device_that_a_group_lists_by_a_code_counts_in_the_space_by_its_own_anchor()
 	let caption = families.caption(3, "from the new tablet");
 	families.sync_all();
 	assert!(families.counts(&anchor));
+	assert!(families.counts(&caption));
+}
+
+#[test]
+fn a_revoked_code_makes_no_member_of_a_group_an_admin() {
+	let mut families = household_in_family(
+		"a revoked code in a space with a group",
+		&[MOTHER, SON, GRANDMA],
+		EDITOR,
+	);
+	let code = RecoveryCode::generate(&mut families.rng);
+	let (family, mother) = (families.space.id, families.space.members[MOTHER]);
+	let stated = RecoveryStatement::sign(&code, mother, families.devices[0].key.id());
+	let naming = state_recovery_code(family, &stated, &mut families.rng);
+	families.commit(Which::Space, 0, vec![naming]);
+	families.sync_all();
+	let key = code.signing_key().verifying_key();
+	let record = recovery_record(family, mother, &key);
+	let revoking = revoke_recovery_code(record, &key, &mut families.rng);
+	let revoked = families.commit(Which::Space, 0, vec![revoking]);
+	// The son's phone, which the household alone lists, lists itself by the mother's code,
+	// with her as its owner, whether it knows that she revoked the code or not.
+	for knows in [false, true] {
+		if knows {
+			families.sync_all();
+		}
+		let phone = &families.devices[1];
+		let (key, encryption) = (phone.key.clone(), phone.encryption.clone());
+		let signed = RecoveryListing::sign(
+			&code,
+			(family, replica_record(family, key.verifying_key()), mother),
+			key.verifying_key(),
+			&encryption,
+		);
+		let of = (mother, false);
+		let mut listing = common::listing(&mut families.rng, family, (&key, &encryption), of);
+		listing.push(list_by_recovery_code(&signed, &mut families.rng));
+		let by_code = families.commit(Which::Space, 1, listing);
+		let removed = families.give_role(Which::Space, 1, GRANDMA, NONE);
+		let caption = families.caption(1, "as an editor");
+		families.sync_all();
+		assert!(families.counts(&revoked));
+		assert!(!families.counts(&by_code), "knows: {knows}");
+		assert!(!families.counts(&removed), "knows: {knows}");
+		assert!(families.counts(&caption), "knows: {knows}");
+	}
+}
+
+#[test]
+fn of_two_keys_that_revoke_each_other_one_that_a_group_alone_lists_goes() {
+	// The mother's laptop, the third device, is listed in the household alone.
+	let mut families = Families::new("a key of a group alone", &[MOTHER, SON, MOTHER]);
+	families.list(Which::Group, 0, 2);
+	families.invite(Which::Group, 0, 1, EDITOR);
+	families.add_group(0, EDITOR);
+	families.agree(0);
+	families.anchor(0);
+	families.sync_all();
+	let of_phone = families.revoke(Which::Space, 2, 0);
+	let of_laptop = families.revoke(Which::Space, 0, 2);
+	families.sync_all();
+	assert!(families.counts(&of_laptop));
+	assert!(!families.counts(&of_phone));
+	let caption = families.caption(0, "from the phone");
+	families.sync_all();
 	assert!(families.counts(&caption));
 }
 

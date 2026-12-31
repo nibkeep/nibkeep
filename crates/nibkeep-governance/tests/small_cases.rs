@@ -511,6 +511,70 @@ fn codes(members: bool) -> Cases {
 	}
 }
 
+/// A recovery code of an admin's that lists nobody any more, and a viewer's second key that
+/// uses it: the code was revoked, or named by a device that was revoked before.
+fn dead_codes(revoked: bool) -> Cases {
+	let whose = Person::Partner;
+	let mut beginning = shared(Role::Admin, Role::Viewer);
+	let mut moves = by(
+		&[Key::SistersNew],
+		&[
+			Act::ListByCode(whose),
+			Act::Give(Person::Sister, Role::Admin),
+			Act::Give(Person::Founder, Role::None),
+			Act::Revoke(Key::Partners),
+			Act::Pass,
+		],
+	);
+	if revoked {
+		beginning.push((Key::Partners, Act::NameCode(whose)));
+		beginning.push((Key::Partners, Act::RevokeCode(whose)));
+	} else {
+		beginning.push((Key::Partners, Act::List(Key::PartnersNew, whose)));
+		beginning.push((Key::PartnersNew, Act::Revoke(Key::Partners)));
+		moves.push((Key::Partners, Act::NameCode(whose)));
+	}
+	beginning.push((Key::Sisters, Act::List(Key::SistersNew, Person::Sister)));
+	Cases {
+		step: SECOND,
+		beginning,
+		moves,
+		group: None,
+	}
+}
+
+/// A space with a group in it, whose founder named a recovery code, and revoked it too if
+/// `revoked` says so; one of the group's members, whose key the group alone lists, uses it.
+fn codes_with_a_group(revoked: bool) -> Cases {
+	let whose = Person::Founder;
+	let mut beginning = groups::beginning();
+	beginning.push((Key::Desktop, Act::NameCode(whose)));
+	if revoked {
+		beginning.push((Key::Desktop, Act::RevokeCode(whose)));
+	}
+	let mut moves = by(
+		&[Key::Desktop, Key::Sisters],
+		&[
+			Act::NameCode(whose),
+			Act::RevokeCode(whose),
+			Act::Give(whose, Role::None),
+			Act::Group(GroupAct::Give(Role::None)),
+			Act::Group(GroupAct::Give(Role::Viewer)),
+			Act::Group(GroupAct::KeepOut(Key::Sisters, true)),
+			Act::Group(GroupAct::Anchor(3)),
+			Act::Group(GroupAct::Anchor(6)),
+			Act::Pass,
+		],
+	);
+	moves.push((Key::Sisters, Act::ListByCode(whose)));
+	Cases {
+		step: SECOND,
+		beginning,
+		moves,
+		group: Some(groups::history()),
+	}
+}
+
 /// Claims to the admin role: made, seen, rejected and withdrawn, with `days` days from each
 /// change to the next.
 fn claims(days: u64, added: usize) -> Cases {
@@ -657,6 +721,10 @@ fn every_kind(added: usize, one_in: u64) {
 		("personal devices", personal_devices()),
 		("codes with members", codes(true)),
 		("codes of a personal space", codes(false)),
+		("a code that was revoked", dead_codes(true)),
+		("a code that a revoked device names", dead_codes(false)),
+		("codes with a group", codes_with_a_group(false)),
+		("a revoked code with a group", codes_with_a_group(true)),
 		("claims at 16 days", claims(16, added)),
 		("claims at 31 days", claims(31, added)),
 		("claims at 61 days", claims(61, added)),

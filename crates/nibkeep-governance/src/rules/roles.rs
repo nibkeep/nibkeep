@@ -23,7 +23,7 @@ use super::claims::{ClaimEffect, Deciding, Records, WAIT_MILLIS, after, given_at
 use super::groups::{
 	Ends, GroupMember, Knowledge, Lowering, Person, Reach, Routes, key_records, person_of,
 };
-use super::{Fact, KeyBytes, Label};
+use super::{Codes, Fact, KeyBytes, Label};
 use crate::{RecoveryEntry, RecoveryStatement};
 use nibkeep_base::ChangeId;
 
@@ -280,6 +280,23 @@ pub(super) struct Members<'a> {
 	/// The keys whose choices of the space any fact states, so that deciding a fact by its
 	/// author's choices costs nothing where nobody chose.
 	chosen: BTreeSet<KeyBytes>,
+	/// For each fact that lists its author by a recovery code, the facts that name the code
+	/// and those that revoke it.
+	codes: &'a Codes,
+}
+
+/// Whether the recovery code by which a fact lists its author lists them, as far as decided.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CodeHolds {
+	/// Not decided yet whether a counting fact names it.
+	Undecided,
+	/// A counting fact that it builds on names it, and a revocation of it is undecided.
+	Unless,
+	/// A counting fact that it builds on names it, and every counting revocation of it builds
+	/// on it.
+	Yes,
+	/// No counting fact that it builds on names it, or a counting one revokes it.
+	No,
 }
 
 /// What a fact knows of the groups, and the routes by which the groups in the space give keys
@@ -356,11 +373,12 @@ fn admins_since(facts: &[Fact], never: &BTreeSet<usize>) -> BTreeMap<EntityId, A
 
 impl<'a> Members<'a> {
 	/// For `facts` in their order, each of which builds on those `ancestors` names, of which
-	/// those in `never` could never count.
+	/// those in `never` could never count, and whose recovery codes `codes` says.
 	pub(super) fn new(
 		(facts, ancestors): (&'a [Fact], &'a [BTreeSet<usize>]),
 		never: &BTreeSet<usize>,
 		(space, reach): (SpaceId, Option<&'a Reach>),
+		codes: &'a Codes,
 	) -> Self {
 		let mut revoking: BTreeMap<KeyBytes, Vec<usize>> = BTreeMap::new();
 		for (at, fact) in facts.iter().enumerate() {
@@ -382,6 +400,7 @@ impl<'a> Members<'a> {
 				.collect(),
 			groups: RefCell::default(),
 			people: RefCell::default(),
+			codes,
 			chosen: facts
 				.iter()
 				.flat_map(|fact| fact.choices().iter().map(|(key, ..)| *key))
@@ -474,16 +493,35 @@ impl<'a> Members<'a> {
 	/// among the facts it builds on, and, in a space that follows groups, by the groups'
 	/// listings that it knows through its anchors and its own, joined where a key that is
 	/// not revoked is listed on two records. A key that a group revokes, by what it knows,
-	/// is nobody's.
+	/// is nobody's. Whoever a recovery code lists it for is said as soon as only undecided
+	/// revocations of the code could keep it from listing them.
 	fn who(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Who {
 		if let Some(found) = self.people.borrow().get(&at) {
 			return found.clone();
 		}
 		let who = self.find_who(key, at, labels);
-		if !matches!(who, Who::Undecided) {
+		if !matches!(who, Who::Undecided) && !self.waits_for_code(at, labels) {
 			self.people.borrow_mut().insert(at, who.clone());
 		}
 		who
+	}
+
+	/// Whether whose change fact `at` is hangs on undecided revocations of the recovery code
+	/// by which it lists its author.
+	pub(super) fn waits_for_code(&self, at: usize, labels: &[Label]) -> bool {
+		!self.people.borrow().contains_key(&at)
+			&& self.facts[at].by_code.is_some()
+			&& self
+				.latest_listing(&self.facts[at].author, at, labels)
+				.is_none()
+			&& self.codes.holds(at, labels) == CodeHolds::Unless
+	}
+
+	/// Settles whose change fact `at` is, as it is taken to count: what is decided after of
+	/// the recovery code by which it lists its author changes it no more.
+	pub(super) fn settle(&self, at: usize, labels: &[Label]) {
+		let who = self.who(&self.facts[at].author, at, labels);
+		self.people.borrow_mut().insert(at, who);
 	}
 
 	/// The person whose key `key` is at fact `at`, as [`Members::who`] finds it, without
@@ -616,6 +654,7 @@ impl<'a> Members<'a> {
 				Label::Undecided => None,
 			},
 			person_of: |fact: usize| match self.who(&self.facts[fact].author, fact, labels) {
+				_ if self.waits_for_code(fact, labels) => None,
 				Who::Undecided => None,
 				Who::Nobody => Some(None),
 				Who::Person(person) => Some(Some(person_records(&person))),
@@ -759,25 +798,32 @@ impl<'a> Members<'a> {
 	/// The member that a key belongs to at fact `at`: the owner that the latest fact it
 	/// builds on that lists the key names, if that one counts; or, for a key that no such
 	/// fact lists and that lists itself at `at` by a recovery code, the owner that the code
-	/// lists it for, whose role it has at once, as the rules count that listing apart.
+	/// lists it for, whose role it has at once, unless the code lists nobody.
 	fn owner(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Owner {
-		let latest = self.ancestors[at]
-			.iter()
-			.rev()
-			.find(|&&listing| labels[listing] != Label::SetAside && self.facts[listing].lists(key));
-		match latest {
+		match self.latest_listing(key, at, labels) {
 			None => {
 				let fact = &self.facts[at];
-				match fact.by_code {
-					Some(by_code) if fact.author == *key => Owner::Member(by_code.owner),
-					_ => Owner::Nobody,
+				let Some(by_code) = fact.by_code.filter(|_| fact.author == *key) else {
+					return Owner::Nobody;
+				};
+				match self.codes.holds(at, labels) {
+					CodeHolds::Undecided => Owner::Undecided,
+					CodeHolds::Unless | CodeHolds::Yes => Owner::Member(by_code.owner),
+					CodeHolds::No => Owner::Nobody,
 				}
 			}
-			Some(&listing) if labels[listing] == Label::Counts => self.facts[listing]
+			Some(listing) if labels[listing] == Label::Counts => self.facts[listing]
 				.owner_of(key)
 				.map_or(Owner::Nobody, Owner::Member),
 			Some(_) => Owner::Undecided,
 		}
+	}
+
+	/// The latest of the facts that fact `at` builds on that lists a key, but for those that
+	/// do not count.
+	fn latest_listing(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Option<usize> {
+		(self.ancestors[at].iter().rev().copied())
+			.find(|&listing| labels[listing] != Label::SetAside && self.facts[listing].lists(key))
 	}
 
 	/// The records of a member at fact `at`: the member's own, and those of the replicas,

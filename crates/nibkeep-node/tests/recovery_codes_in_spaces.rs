@@ -4,10 +4,20 @@
 //!
 //! [technical design: recovery codes]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#111-recovery-codes
 
-use crate::common::{invite_member, now, sync_in_memory, user_library};
-use nibkeep_base::SpaceId;
-use nibkeep_crypto::RecoveryCode;
-use nibkeep_node::{Library, MemberRole, RecoveryKeys};
+use std::collections::BTreeSet;
+
+use crate::common::infected::{MadeUp, governing, heads, listing, sync_infected};
+use crate::common::{
+	invite_member, now, own_key, pair_device, replica_keys, sync_in_memory, user_library,
+};
+use nibkeep_base::{EntityId, SpaceId, StatementId};
+use nibkeep_crypto::{DecryptionKey, RecoveryCode, SigningKey};
+use nibkeep_governance::{
+	RecoveryListing, RecoveryStatement, list_by_recovery_code, replica_record, state_recovery_code,
+};
+use nibkeep_log::{ChangeId, Parcel, SpaceKeys};
+use nibkeep_model::{Operation, Statement, Value, fields};
+use nibkeep_node::{Library, MemberRole, RecoveryKeys, Unlocker};
 use nibkeep_testkit::TestRng;
 
 /// Syncs `a` and `b` back and forth `rounds` times, from `at` on; returns the time after.
@@ -188,4 +198,191 @@ fn revoking_a_code_revokes_it_in_every_space_with_a_new_key_there() {
 	let changes_before = (changes(&ada, space), changes(&bea, space));
 	sync_rounds(&mut ada, &mut bea, at, 2);
 	assert_eq!((changes(&ada, space), changes(&bea, space)), changes_before);
+}
+
+const UNLOCKER: Unlocker<'static> = Unlocker::Passphrase("battery staple");
+
+/// How a code of Ada's came to list nobody.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Dead {
+	/// Ada revoked it.
+	Revoked,
+	/// Ada's laptop named it after her phone had revoked the laptop.
+	NamedTooLate,
+}
+
+/// Ada's household, with her laptop and her phone, Bea as a viewer and Cal as an editor; and a
+/// code of Ada's that lists nobody any more, which Bea's device holds.
+struct Household {
+	phone: Library,
+	bea: Library,
+	cal: Library,
+	space: SpaceId,
+	keys: SpaceKeys,
+	/// The members' records.
+	adas: EntityId,
+	beas: EntityId,
+	code: RecoveryCode,
+	/// What Bea's device builds on: what it knew before Ada revoked the code or the laptop.
+	known: BTreeSet<ChangeId>,
+	/// The change by which the laptop named the code, where that was too late.
+	named: Option<Parcel>,
+	at: u64,
+	rng: TestRng,
+}
+
+impl Household {
+	fn new(dead: Dead) -> Self {
+		let mut rng = TestRng::new(&format!("a dead code: {dead:?}"));
+		let mut laptop = user_library("Ada", "laptop", &mut rng);
+		let mut bea = user_library("Bea", "phone", &mut rng);
+		let mut cal = user_library("Cal", "tablet", &mut rng);
+		let mut at = now() + 100_000;
+		let space = (laptop.create_space("Household", at, &mut rng)).expect("makes it");
+		for (role, library) in [
+			(MemberRole::Viewer, &mut bea),
+			(MemberRole::Editor, &mut cal),
+		] {
+			at += 2_000;
+			invite_member(&mut laptop, (space, role), library, at);
+		}
+		let mut phone = pair_device(&mut laptop, &format!("Ada, {dead:?}"), "phone", &mut rng);
+		at = sync_rounds(&mut laptop, &mut phone, at + 2_000, 4);
+		let mut code = make_code(&mut laptop, at, &mut rng);
+		for other in [&mut phone, &mut bea, &mut cal] {
+			at = sync_rounds(&mut laptop, other, at + 1_000, 2);
+		}
+		let member = |name: &str| laptop.find_member(space, name).expect("a member");
+		let (adas, beas) = (member("Ada"), member("Bea"));
+		let mut known = heads(&mut bea, space, at);
+		let directory = laptop.library_directory().expect("a library");
+		let (replica, keys) = replica_keys(directory, &UNLOCKER, space);
+		let keys = keys.writing_with(0);
+		let mut named = None;
+		at += 1_000;
+		match dead {
+			Dead::Revoked => {
+				let name = RecoveryCode::name_of(&code.signing_key().verifying_key());
+				(phone.revoke_recovery_code(&name, at, &mut rng)).expect("revokes");
+			}
+			Dead::NamedTooLate => {
+				let own = own_key(&laptop);
+				let lost = (phone.replicas().expect("lists").into_iter())
+					.find(|replica| replica.signing.as_ref() == Some(&own))
+					.expect("the laptop");
+				phone.revoke(&[lost.id], at, &mut rng).expect("revokes");
+				code = RecoveryCode::generate(&mut rng);
+				let stated = RecoveryStatement::sign(&code, adas, own.id());
+				let naming = vec![state_recovery_code(space, &stated, &mut rng)];
+				let on = (known, at + 100);
+				let naming = governing((space, &keys), &replica.signing, on, naming, &mut rng);
+				known = BTreeSet::from([naming.id()]);
+				named = Some(naming);
+			}
+		}
+		for other in [&mut cal, &mut bea] {
+			at = sync_rounds(&mut phone, other, at + 1_000, 2);
+		}
+		Self {
+			phone,
+			bea,
+			cal,
+			space,
+			keys,
+			adas,
+			beas,
+			code,
+			known,
+			named,
+			at,
+			rng,
+		}
+	}
+
+	/// A governing change on what Bea's device builds on.
+	fn governing(&mut self, key: &SigningKey, operations: Vec<Operation>) -> Parcel {
+		self.at += 100;
+		let on = (self.known.clone(), self.at);
+		governing((self.space, &self.keys), key, on, operations, &mut self.rng)
+	}
+
+	/// Bea's device lists a second key as Bea's; and that key lists itself by Ada's code, with
+	/// Ada as its owner, and makes Bea an admin.
+	fn uses_the_code(&mut self) -> [Parcel; 2] {
+		let (space, adas, beas) = (self.space, self.adas, self.beas);
+		let directory = self.bea.library_directory().expect("a library");
+		let (own, _) = replica_keys(directory, &UNLOCKER, space);
+		let second = SigningKey::generate(&mut self.rng);
+		let encryption = DecryptionKey::generate(&mut self.rng).encryption_key();
+		let as_beas = listing((space, beas), (&second, &encryption), &mut self.rng);
+		let mut by_code = listing((space, adas), (&second, &encryption), &mut self.rng);
+		let key = second.verifying_key();
+		let of = (space, replica_record(space, &key), adas);
+		let signed = RecoveryListing::sign(&self.code, of, key, &encryption);
+		by_code.push(list_by_recovery_code(&signed, &mut self.rng));
+		by_code.push(Operation::assert(Statement::new(
+			StatementId::random(&mut self.rng),
+			beas,
+			fields::ROLE,
+			Value::Text("admin".to_owned()),
+		)));
+		[
+			self.governing(&own.signing, as_beas),
+			self.governing(&second, by_code),
+		]
+	}
+}
+
+/// Bea, a viewer whose device turned against Ada, uses a code of Ada's that lists nobody. No
+/// honest device takes Bea for more than a viewer, and Ada stays the admin.
+fn a_dead_code_gives_nothing(dead: Dead) {
+	let mut household = Household::new(dead);
+	let used = household.uses_the_code();
+	let Household {
+		mut phone,
+		mut bea,
+		mut cal,
+		space,
+		adas,
+		beas,
+		named,
+		mut at,
+		mut rng,
+		..
+	} = household;
+	let changes = (named.iter().chain(&used).zip(1_000..))
+		.map(|(parcel, depth)| (space, parcel, depth))
+		.collect();
+	let made = MadeUp {
+		changes,
+		..MadeUp::default()
+	};
+	let role = |library: &Library, of: EntityId| {
+		let members = library.members(space).expect("lists");
+		(members.iter().find(|member| member.record == of)).map(|member| member.role)
+	};
+	for honest in [&mut phone, &mut cal] {
+		at += 1_000;
+		let (_, _, by_honest) = sync_infected((&mut bea, &made), honest, true, at);
+		by_honest.expect("syncs");
+		let aside = honest.set_aside_in(space).expect("lists");
+		assert!(aside.iter().any(|aside| aside.change == used[1].id()));
+		assert_eq!(role(honest, beas), Some(MemberRole::Viewer));
+		assert_eq!(role(honest, adas), Some(MemberRole::Admin));
+	}
+	let removed = bea.remove_member(space, adas, at + 1_000, &mut rng);
+	assert!(removed.is_err(), "{removed:?}");
+	sync_rounds(&mut phone, &mut cal, at + 2_000, 2);
+	assert!(!phone.has_left(space).expect("reads"));
+	assert_eq!(role(&cal, adas), Some(MemberRole::Admin));
+}
+
+#[test]
+fn a_revoked_code_makes_no_viewer_an_admin() {
+	a_dead_code_gives_nothing(Dead::Revoked);
+}
+
+#[test]
+fn a_code_that_a_revoked_device_names_makes_no_viewer_an_admin() {
+	a_dead_code_gives_nothing(Dead::NamedTooLate);
 }

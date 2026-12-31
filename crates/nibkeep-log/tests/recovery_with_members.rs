@@ -55,10 +55,15 @@ impl Family {
 	/// founder; device 3 is a new device of `new_of`'s, which holds what the others hold, as
 	/// if from a backup, and is listed nowhere.
 	fn new(seed: &str, new_of: usize) -> Self {
+		Self::with(seed, &[new_of])
+	}
+
+	/// The same, with a new device of each of those that `new_of` names, from device 3 on.
+	fn with(seed: &str, new_of: &[usize]) -> Self {
 		let mut rng = TestRng::new(seed);
 		let id = rng.space_id();
 		let keys = SpaceKeys::new(0, rng.key());
-		let member_of = vec![FOUNDER, PARTNER, SISTER, new_of];
+		let member_of = [&[FOUNDER, PARTNER, SISTER], new_of].concat();
 		let mut devices: Vec<Device> = member_of
 			.iter()
 			.map(|_| Device::new(&mut rng, id))
@@ -336,4 +341,55 @@ fn a_revoked_code_lists_nobody_in_a_space_with_members() {
 	let listed = family.commit(NEW, listing);
 	family.sync_all();
 	assert!(!family.counts(&listed));
+}
+
+/// What a member does with a recovery code of the founder's that lists nobody: they list a
+/// second key of their own, device `with`, which then lists itself by the code, as if it knew
+/// nothing of its first listing, and makes its owner an admin. Checks that it gives them
+/// nothing, and that what the founder writes with device `founders` counts.
+fn gives_nothing(family: &mut Family, (founders, with): (usize, usize), code: &RecoveryCode) {
+	let key = (&family.devices[with].key, &family.encryptions[with]);
+	let sister = family.members[SISTER];
+	let listing = common::listing(&mut family.rng, family.id, key, (sister, false));
+	let hers = family.commit(2, listing);
+	let mut operations = family.by_code(with, code);
+	operations.push(family.assert(sister, fields::ROLE, Value::Text("admin".to_owned())));
+	let by_code = family.commit(with, operations);
+	family.sync_all();
+	assert!(family.counts(&hers));
+	assert!(!family.counts(&by_code));
+	let removed = family.give_role(2, FOUNDER, "none");
+	let caption = family.caption(founders, "still here");
+	family.sync_all();
+	assert!(!family.counts(&removed));
+	assert!(family.counts(&caption));
+}
+
+#[test]
+fn a_revoked_code_gives_a_member_who_lists_its_device_nothing() {
+	let mut family = Family::new("a listed device by a revoked code", FOUNDER);
+	let code = RecoveryCode::generate(&mut family.rng);
+	family.name_code(0, FOUNDER, &code);
+	family.sync_all();
+	let revoked = family.revoke_code(0, FOUNDER, &code);
+	family.sync_all();
+	assert!(family.counts(&revoked));
+	gives_nothing(&mut family, (0, NEW), &code);
+}
+
+#[test]
+fn a_code_that_a_revoked_device_names_gives_nobody_anything() {
+	// The founder's second device, which revokes the first, and the one that uses the code.
+	let mut family = Family::with("a code of a revoked device", &[FOUNDER, FOUNDER]);
+	let listing = family.listing(NEW);
+	family.commit(0, listing);
+	family.sync_all();
+	let revoked = family.revoke(NEW, 0);
+	// The first one names a code, not knowing that it was revoked.
+	let code = RecoveryCode::generate(&mut family.rng);
+	let named = family.name_code(0, FOUNDER, &code);
+	family.sync_all();
+	assert!(family.counts(&revoked));
+	assert!(!family.counts(&named));
+	gives_nothing(&mut family, (NEW, NEW + 1), &code);
 }

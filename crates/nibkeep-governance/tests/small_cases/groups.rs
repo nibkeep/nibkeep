@@ -209,20 +209,50 @@ impl<'a> ThroughGroup<'a> {
 		.contains(&true)
 	}
 
-	/// The role of a change's author by what the change builds on.
+	/// The role of a change's author by what the change builds on: the better of what the space
+	/// itself and the group give them.
 	pub(super) fn role(&self, at: usize) -> Role {
+		self.founder_path(at).max(self.group_path(at))
+	}
+
+	/// Whether the group revoked the key of a change's author, as far as the change knows.
+	fn is_revoked(&self, at: usize) -> bool {
 		let author = self.case.changes[at].author;
-		let person = author.owner();
-		if person == Person::Founder {
-			return self.founders(self.below(at));
+		each(self.known(at)).any(|known| self.group.changes[known].act == Act::Revoke(author))
+	}
+
+	/// The role of a change's author by the space itself, where the key is the founder's: one of
+	/// theirs, or one that their recovery code lists, by a counting change that this one builds
+	/// on or by this one, once a counting change that it builds on names the code.
+	fn founder_path(&self, at: usize) -> Role {
+		let change = &self.case.changes[at];
+		let below = self.below(at);
+		let by_code = Act::ListByCode(Person::Founder);
+		let listed = each(below).any(|earlier| {
+			let earlier = &self.case.changes[earlier];
+			earlier.author == change.author && earlier.act == by_code
+		});
+		let named = || {
+			each(below)
+				.any(|earlier| self.case.changes[earlier].act == Act::NameCode(Person::Founder))
+		};
+		let is_founders = change.author.owner() == Person::Founder
+			|| listed
+			|| (change.act == by_code && named());
+		if !is_founders || self.is_revoked(at) {
+			return Role::None;
 		}
-		let known = self.known(at);
-		let revoked = each(known).any(|at| self.group.changes[at].act == Act::Revoke(author));
-		if revoked || self.kept_out(person, at) {
+		self.founders(below)
+	}
+
+	/// The role of a change's author through the group.
+	fn group_path(&self, at: usize) -> Role {
+		let person = self.case.changes[at].author.owner();
+		if person == Person::Founder || self.is_revoked(at) || self.kept_out(person, at) {
 			return Role::None;
 		}
 		(self.groups(at))
-			.min(self.in_group(person, known))
+			.min(self.in_group(person, self.known(at)))
 			.min(Role::Editor)
 	}
 
@@ -236,7 +266,13 @@ impl<'a> ThroughGroup<'a> {
 		let person = self.case.changes[at].author.owner();
 		match self.case.changes[at].act {
 			Act::Pass | Act::Group(GroupAct::Anchor(_)) => Some(Role::Viewer),
-			Act::Give(to, Role::None) if to == person && to == Person::Founder => {
+			// What is the founder's own.
+			Act::Give(Person::Founder, Role::None)
+			| Act::NameCode(Person::Founder)
+			| Act::RevokeCode(Person::Founder)
+			| Act::ListByCode(Person::Founder)
+				if self.founder_path(at) != Role::None =>
+			{
 				Some(Role::Viewer)
 			}
 			Act::Group(GroupAct::KeepOut(key, true)) if key.owner() == person => Some(Role::Viewer),
@@ -259,31 +295,79 @@ impl<'a> ThroughGroup<'a> {
 	/// What ends the author of a change that the change did not know of: a change of the
 	/// space that counts, by its place, or one of the group's.
 	pub(super) fn ended_by(&self, at: usize) -> Option<String> {
-		let (person, need) = (self.case.changes[at].author.owner(), self.need(at)?);
-		for by in each(self.counting).filter(|&by| self.case.apart(by, at)) {
-			let lowers = match self.case.changes[by].act {
-				Act::Give(to, role) => to == person && role < need,
-				Act::Group(GroupAct::Give(role)) => person != Person::Founder && role < need,
-				Act::Group(GroupAct::KeepOut(key, true)) => {
-					person != Person::Founder && key.owner() == person
-				}
-				_ => false,
-			};
-			if lowers {
-				return Some(format!("{by}"));
-			}
+		let (change, need) = (&self.case.changes[at], self.need(at)?);
+		// The code that lists the author, if none but this change says that it lists them.
+		if change.act == Act::ListByCode(Person::Founder)
+			&& !each(self.below(at)).any(|earlier| {
+				let earlier = &self.case.changes[earlier];
+				earlier.author == change.author && earlier.act == change.act
+			})
+			&& let Some(by) = each(self.counting).find(|&by| {
+				self.case.changes[by].act == Act::RevokeCode(Person::Founder)
+					&& !self.case.builds_on(by, at)
+			}) {
+			return Some(format!("{by}"));
 		}
+		// Every path that allows it must be ended.
+		let by_space = (need <= self.founder_path(at)).then(|| self.founder_ended_by(at, need));
+		let by_group = (need <= self.group_path(at)).then(|| self.group_ended_by(at, need));
+		if let Some(by) = self.revoked_by(at) {
+			return Some(by);
+		}
+		match (by_space, by_group) {
+			(Some(by), None) | (None, Some(by)) => by,
+			(Some(by), Some(also)) => by.and(also),
+			(None, None) => self
+				.founder_ended_by(at, need)
+				.or_else(|| self.group_ended_by(at, need)),
+		}
+	}
+
+	/// What lowers the founder without the change's knowing.
+	fn founder_ended_by(&self, at: usize, need: Role) -> Option<String> {
+		each(self.counting)
+			.filter(|&by| self.case.apart(by, at))
+			.find(
+				|&by| matches!(self.case.changes[by].act, Act::Give(Person::Founder, role) if role < need),
+			)
+			.map(|by| format!("{by}"))
+	}
+
+	/// What revokes the key of a change's author in the group without the change's knowing.
+	fn revoked_by(&self, at: usize) -> Option<String> {
+		let author = self.case.changes[at].author;
+		self.group_ends(at, |act| act == Act::Revoke(author))
+	}
+
+	/// What lowers a change's author's path through the group without the change's knowing.
+	fn group_ended_by(&self, at: usize, need: Role) -> Option<String> {
+		let person = self.case.changes[at].author.owner();
 		if person == Person::Founder {
 			return None;
 		}
-		let known = self.known(at);
-		each(self.of_group & !known)
-			.filter(|&change| match self.group.changes[change].act {
-				Act::Give(to, role) => to == person && role < need,
-				Act::Revoke(key) => key == self.case.changes[at].author,
-				Act::Group(GroupAct::Withdraw) => true,
+		each(self.counting)
+			.filter(|&by| self.case.apart(by, at))
+			.find(|&by| match self.case.changes[by].act {
+				Act::Group(GroupAct::Give(role)) => role < need,
+				Act::Group(GroupAct::KeepOut(key, true)) => key.owner() == person,
 				_ => false,
 			})
+			.map(|by| format!("{by}"))
+			.or_else(|| {
+				self.group_ends(at, |act| match act {
+					Act::Give(to, role) => to == person && role < need,
+					Act::Group(GroupAct::Withdraw) => true,
+					_ => false,
+				})
+			})
+	}
+
+	/// Of the group's counting changes that a change does not know, one that does what
+	/// `ends` says, but for one whose first anchor knows the change.
+	fn group_ends(&self, at: usize, ends: impl Fn(Act) -> bool) -> Option<String> {
+		let known = self.known(at);
+		each(self.of_group & !known)
+			.filter(|&change| ends(self.group.changes[change].act))
 			.find(|&change| {
 				// What a first anchor of it builds on stays.
 				let anchors = each(self.counting)

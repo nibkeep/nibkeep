@@ -8,17 +8,16 @@ use std::path::Path;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::{DecryptionKey, SigningKey, VerifyingKey};
-use nibkeep_governance::{Listing, SpaceReplica, device_record, list_replica, replica_record};
-use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload};
+use nibkeep_governance::replica_record;
+use nibkeep_log::{ChangeId, Parcel};
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_node::{Library, MemberRole, Syncing, Unlocker};
-use nibkeep_sync::{Holder as _, Holding, Peer};
+use nibkeep_sync::{Holder as _, Peer};
 use nibkeep_testkit::{TestRng, noise};
-use nibkeep_time::Timestamp;
 
 use crate::common::devices::Devices;
 use crate::common::in_process::settle;
-use crate::common::infected::{MadeUp, sync_infected};
+use crate::common::infected::{MadeUp, governing, heads, listing, parcels, sync_infected};
 use crate::common::{
 	invite_member, listed_there, now, own_key, own_record, pair_device, replica_keys,
 	sync_in_memory, user_library,
@@ -137,13 +136,7 @@ impl People {
 	) -> Parcel {
 		let at = self.tick();
 		let (_, keys) = replica_keys(folder(&self.devices[PHONE]), &UNLOCKER, self.trip);
-		let payload = Payload {
-			operations,
-			..Payload::default()
-		};
-		let mut draft = Draft::new(on, Timestamp::new(at, 0), payload);
-		draft.kind = Kind::Governing;
-		Change::create(self.trip, &keys, key, &draft, rng)
+		governing((self.trip, &keys), key, (on, at), operations, rng)
 	}
 
 	fn role(&self, device: usize, whose: EntityId) -> Option<MemberRole> {
@@ -195,30 +188,6 @@ fn folder(library: &Library) -> &Path {
 		.expect("a library")
 }
 
-/// Every change that a device holds of a space.
-fn parcels(library: &mut Library, space: SpaceId, at: u64) -> Vec<Parcel> {
-	let now = || at;
-	let peer = Peer::Replica(own_key(library).short());
-	let syncing = Syncing::new(library, &now);
-	(syncing.holdings(space).expect("reads").into_iter())
-		.filter_map(|holding| match holding {
-			Holding::Change { id, .. } => syncing.parcel(space, &peer, id).expect("reads"),
-			_ => None,
-		})
-		.collect()
-}
-
-/// The changes that no other change of a space builds on, as a device holds it.
-fn heads(library: &mut Library, space: SpaceId, at: u64) -> BTreeSet<ChangeId> {
-	let held = parcels(library, space, at);
-	let below: BTreeSet<ChangeId> = (held.iter())
-		.flat_map(|parcel| parcel.change.parents().iter().copied())
-		.collect();
-	(held.iter().map(|parcel| parcel.change.id()))
-		.filter(|id| !below.contains(id))
-		.collect()
-}
-
 /// Any statement that governs: what it says is never read.
 fn anything(on: EntityId, rng: &mut TestRng) -> Vec<Operation> {
 	let id = StatementId::random(rng);
@@ -234,23 +203,10 @@ fn new_device(
 	rng: &mut TestRng,
 ) -> (SigningKey, VerifyingKey, Vec<Operation>) {
 	let signing = SigningKey::generate(rng);
-	let verifying = signing.verifying_key();
 	let encryption = DecryptionKey::generate(rng).encryption_key();
-	let listing = Listing::sign(&signing, &encryption, space, (member, false)).to_text();
-	let replica = SpaceReplica {
-		record: replica_record(space, &verifying),
-		device_record: device_record(space, &verifying),
-		member,
-		signing: &verifying,
-		encryption: &encryption,
-		listing: &listing,
-		endpoint: None,
-		device: "x",
-		app: "nib",
-		ai_agent: false,
-	};
-	let listed = list_replica(&replica, rng);
-	(signing, verifying, listed.governing)
+	let listed = listing((space, member), (&signing, &encryption), rng);
+	let verifying = signing.verifying_key();
+	(signing, verifying, listed)
 }
 
 /// What Ada's phone sent her laptop before she revoked it there, and with which it goes on.
