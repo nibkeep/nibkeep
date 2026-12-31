@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::path::Path;
 use std::sync::Mutex;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -513,4 +514,13 @@ pub(crate) fn governing(
 	let mut draft = Draft::new(on, Timestamp::new(at, 0), payload);
 	draft.kind = Kind::Governing;
 	Change::create(space, keys, key, &draft, rng)
+}
+
+/// Gives a file a time, which NibKeep records with it: with the clock's, no two runs of a
+/// seed would be alike.
+pub(crate) fn date(path: &Path, millis: u64) {
+	let modified = std::time::UNIX_EPOCH + std::time::Duration::from_millis(millis);
+	(std::fs::File::options().write(true).open(path))
+		.and_then(|file| file.set_modified(modified))
+		.expect("sets the file's time");
 }

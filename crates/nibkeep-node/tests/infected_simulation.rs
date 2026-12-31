@@ -52,7 +52,7 @@ use std::fmt::Write as _;
 use std::path::PathBuf;
 
 use crate::common::in_process::{Pipe, settle};
-use crate::common::infected::{Infected, MadeUp, sync_infected};
+use crate::common::infected::{Infected, MadeUp, date, sync_infected};
 use crate::common::kinds::{self, Kinds, TO_MAILBOX, sent_as};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
@@ -238,6 +238,7 @@ impl Private {
 		]));
 		std::fs::write(folder.join("backup.cbor"), named).expect("writes");
 		std::fs::write(folder.join("private.txt"), name).expect("writes");
+		date(&folder.join("private.txt"), 1_791_799_200_000);
 		assert_eq!(nibkeep_node::backup_named_at(&folder), Some(backup));
 		let (_, device) = library.user_and_device().expect("reads");
 		Self {
@@ -634,6 +635,7 @@ impl Run {
 		let size = 200 + self.draw(2_000);
 		let seed = u8::try_from(now % 251).expect("small");
 		std::fs::write(&path, common::devices::bytes(seed, size)).expect("writes");
+		date(&path, now);
 		let personal = self.personal();
 		let added = self.honest[device]
 			.library
@@ -1282,9 +1284,10 @@ impl Run {
 		let phone = listed(self.records[1]);
 		check!(
 			self,
+			// What a revoked phone says counts no more, unless who revoked it knew of it.
 			!phone.holds_secrets
-				&& phone.asks_for_secrets
-				&& phone.secrets_from == Some(self.records[0]),
+				&& (phone.revoked
+					|| phone.asks_for_secrets && phone.secrets_from == Some(self.records[0])),
 			"the {name} says that the phone holds the secrets ({}), or asks {:?} for them",
 			phone.holds_secrets,
 			phone.secrets_from
@@ -2557,7 +2560,9 @@ impl Run {
 		self.saw("an honest device synced through the mailbox");
 		// The honest devices were owner devices before the infected one: whatever it set, they
 		// are again after their syncs, unless they learned that they are revoked.
-		let revoked = self.revoked_itself(device);
+		// The other one takes away what it counts as revoked, until the two agree again.
+		let revoked =
+			self.revoked_itself(device) || self.counts_revoked(1 - device, self.records[device]);
 		check!(
 			self,
 			revoked || ours.upkeep.owner,
