@@ -453,30 +453,27 @@ impl Library {
 		let known = self.checkout_contents_in(space)?;
 		let purging = (contents, of_secrets);
 		self.keep_readable(space, statements, purging, wall_millis, rng)?;
-		let signing = &self.replica.signing;
-		let code_types = &self.code_types;
-		let open = self
-			.spaces
-			.get_mut(&space)
-			.ok_or(NodeError::NoSpace(space))?;
-		let purged = open.stored.purge_with_blobs(
-			signing,
-			&open.keys,
-			statements,
-			(contents, of_secrets),
-			wall_millis,
-			rng,
-		)?;
+		let purged = self.sealing(space, (wall_millis, rng), |library, rng| {
+			let signing = &library.replica.signing;
+			let open = (library.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+			Ok(open.stored.purge_with_blobs(
+				signing,
+				&open.keys,
+				statements,
+				(contents, of_secrets),
+				wall_millis,
+				rng,
+			)?)
+		})?;
 		// What was purged may have defined types, or held a list of languages.
-		open.read_types(code_types)?;
-		if space == self.info.personal {
-			self.refresh_languages()?;
-		}
+		self.read_again(space)?;
 		// The purge is done; a later settling ends what this one could not. Folders learn the
 		// content first, so that no copy of it anywhere in them is committed again.
 		let contents: BTreeSet<Hash> = contents.iter().copied().collect();
 		let _ = self.note_purged(space, (&contents, of_secrets));
 		if !of_secrets {
+			// The records of the drafts that stay are sealed anew, for the personal space.
+			let _ = self.settle_writing_key(self.info.personal, wall_millis, rng);
 			let _ = self.purge_drafts(space, &contents, rng);
 		}
 		// The state was made anew, with every commit to look at.

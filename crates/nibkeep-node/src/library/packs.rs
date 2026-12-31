@@ -404,11 +404,13 @@ impl Library {
 		(wall_millis, stop): (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
 	) -> Result<Packed, NodeError> {
-		let signing = &self.replica.signing;
-		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-		let by = (signing, &open.keys);
-		let what = (file, SHRINKS_BY);
-		Ok((open.stored).pack_versions(by, what, (wall_millis, stop), rng)?)
+		self.sealing(space, (wall_millis, rng), |library, rng| {
+			let signing = &library.replica.signing;
+			let open = (library.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+			let by = (signing, &open.keys);
+			let what = (file, SHRINKS_BY);
+			Ok((open.stored).pack_versions(by, what, (wall_millis, stop), rng)?)
+		})
 	}
 
 	/// Lets go of the recipes of a space that packs make spare, and returns how many went.

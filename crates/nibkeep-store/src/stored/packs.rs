@@ -1703,6 +1703,7 @@ impl StoredLog {
 	) -> Result<Result<(Made, Hash), Packed>, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
+		self.check_writing_key(keys)?;
 		let file = which.file;
 		let by = (author.id(), keys);
 		let sealed = match self.seal_pack(which, by, (wall_millis, stop), rng) {

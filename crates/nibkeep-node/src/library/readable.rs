@@ -192,8 +192,9 @@ impl Library {
 	/// Gives the versions that the purges which are set aside would take the source of another
 	/// one, before a change that governs the space, which waits for nothing, may have those
 	/// purges count. What this cannot do keeps no such change back, as a revocation is one. It
-	/// writes nothing while no key is safe ([`Library::choose_writing_key_with`]), as when that
-	/// change gives the space its new key: the next one does.
+	/// writes nothing where it can neither hold nor make a key that nobody who was ended holds
+	/// ([`Library::settle_writing_key`]), nor before the change that gives the space such a key,
+	/// which has no purge count.
 	pub(crate) fn ready_for_set_aside_purges(
 		&mut self,
 		space: SpaceId,
@@ -212,7 +213,7 @@ impl Library {
 	) -> Result<(), NodeError> {
 		let open = self.space(space)?;
 		let purges = open.stored.log().purges_set_aside()?;
-		if purges.is_empty() || !self.writes_with_a_safe_key(space)? {
+		if purges.is_empty() || !self.settle_writing_key(space, now, rng)? {
 			return Ok(());
 		}
 		let open = self.space(space)?;
@@ -269,10 +270,12 @@ impl Library {
 		let mut made = false;
 		// Too many for one pack go into another.
 		while rest.len() > 1 {
-			let signing = &self.replica.signing;
-			let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-			let by = (signing, &open.keys);
-			let packed = (open.stored).pack_these(by, (file, &rest, going), now, rng)?;
+			let packed = self.sealing(space, (now, rng), |library, rng| {
+				let signing = &library.replica.signing;
+				let open = (library.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+				let by = (signing, &open.keys);
+				Ok((open.stored).pack_these(by, (file, &rest, going), now, rng)?)
+			})?;
 			let before = rest.len();
 			rest.retain(|version| !(versions.get(version)).is_some_and(|it| packed.contains(it)));
 			if rest.len() == before {

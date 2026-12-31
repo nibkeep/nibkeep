@@ -982,12 +982,11 @@ impl Library {
 		// aside on one record, as on a record in a group that a removal from the group took
 		// the member's path through, leaves those on the others standing.
 		for revoked in revoking {
-			let roster = self.roster(space)?;
 			let ending = Ending {
 				codes: &[revoked],
 				..Ending::default()
 			};
-			self.rotate_ending(space, &ending, &roster, wall_millis, rng)?;
+			self.rotate(space, &ending, wall_millis, rng)?;
 		}
 		Ok(())
 	}
@@ -1101,7 +1100,7 @@ impl Library {
 				without: &then,
 				..Ending::default()
 			};
-			self.rotate_ending(space, &ending, &roster, wall_millis, rng)?;
+			self.rotate(space, &ending, wall_millis, rng)?;
 		}
 		let mut listed = Vec::new();
 		for revoked in then {
@@ -1110,8 +1109,11 @@ impl Library {
 			}
 		}
 		if !listed.is_empty() {
-			let roster = self.roster(space)?;
-			self.rotate(space, &listed, &roster, wall_millis, rng)?;
+			let ending = Ending {
+				replicas: &listed,
+				..Ending::default()
+			};
+			self.rotate(space, &ending, wall_millis, rng)?;
 		}
 		Ok(unknown)
 	}

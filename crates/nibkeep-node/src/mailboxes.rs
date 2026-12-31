@@ -533,9 +533,11 @@ fn sync_mailbox(
 	let known = library.checkout_contents().unwrap_or_default();
 	let result = sync_connected(library, &mut connection, &used, with, records, now);
 	network.end_mailbox(connection);
+	// A sync that broke off may have ended a replica too.
+	let settled = library.settle_keys(now(), rng);
 	let (synced, state, offered) = result.map_err(|error| of_the_mailbox(&used.at, error))?;
 	with.recovery = recovery_keys(&state);
-	library.settle_keys(now(), rng)?;
+	settled?;
 	// What a restore that came brought back, and a wait that the marks changed.
 	let _ = library.settle_waiting(now());
 	with.deleted.extend(

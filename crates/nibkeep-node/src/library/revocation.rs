@@ -259,8 +259,11 @@ impl Library {
 			}
 		}
 		self.record_own_endpoint(wall_millis, rng)?;
-		let roster = self.roster(personal)?;
-		self.rotate(personal, &revoking, &roster, wall_millis, rng)?;
+		let ending = Ending {
+			replicas: &revoking,
+			..Ending::default()
+		};
+		self.rotate(personal, &ending, wall_millis, rng)?;
 		// And in every other space where they are listed, each with a new key. The personal
 		// space's revocation is made: a space where this fails revokes after the next sync.
 		let asked: Vec<VerifyingKey> = revoking.iter().map(|(_, key)| key.clone()).collect();
@@ -280,15 +283,11 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let personal = self.info.personal;
-		let roster = self.roster(personal)?;
-		self.rotate(
-			personal,
-			&[(replica, key.clone())],
-			&roster,
-			wall_millis,
-			rng,
-		)
+		let ending = Ending {
+			replicas: &[(replica, key.clone())],
+			..Ending::default()
+		};
+		self.rotate(self.info.personal, &ending, wall_millis, rng)
 	}
 
 	/// The changes set aside in the personal space, waiting for review, ordered by ID.
@@ -485,21 +484,80 @@ impl Library {
 		settled
 	}
 
-	/// Whether this replica writes in a space with a key that nobody who was ended there holds,
-	/// as [`Library::choose_writing_key_with`] says.
+	/// Whether this replica holds a key of a space that nobody who was ended there holds, with
+	/// which it then writes ([`Library::choose_writing_key_with`]).
 	pub(crate) fn writes_with_a_safe_key(&mut self, space: SpaceId) -> Result<bool, NodeError> {
+		let open = self.space(space)?;
+		if open.safe == Some(true) && open.stored.log().is_key_chosen(&open.keys)? {
+			return Ok(true);
+		}
 		let roster = self.roster(space)?;
 		self.choose_writing_key_with(space, &roster)
 	}
 
-	/// Settles one space's keys after a sync, as [`Library::settle_keys`] says, or before the
-	/// sync ends, where this replica is to write something then.
-	pub(super) fn settle_space(
+	/// Has this replica write in a space with a key that nobody who was ended there holds, as
+	/// far as its log tells now: before anything is sealed, as the log seals nothing with a key
+	/// that was chosen before it learned of an end ([`nibkeep_log::Log::check_writing_key`]). It
+	/// chooses among the keys it holds, takes those given to it, or gives the space a new one.
+	/// Returns whether it has such a key now: an AI agent's replica makes none, nor does one
+	/// whose member was removed, and each writes what it is asked to with the best key it holds.
+	/// What nobody asked for waits then.
+	///
+	/// A batch can hold no change that gives a key, so what it holds is saved first, and it
+	/// begins again: nothing yet, as no batch learns of an end, and it asks here before its
+	/// first change.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the space cannot be read, or the key or its change saved.
+	pub(crate) fn settle_writing_key(
 		&mut self,
 		space: SpaceId,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<(), NodeError> {
+	) -> Result<bool, NodeError> {
+		let open = self.space(space)?;
+		if let Some(safe) = open.safe
+			&& open.stored.log().is_key_chosen(&open.keys)?
+		{
+			return Ok(safe);
+		}
+		if self.writes_with_a_safe_key(space)? {
+			return Ok(true);
+		}
+		// The change that gives the key is wrapped with the space's first one.
+		if self.giving_key == Some(space) {
+			return Ok(false);
+		}
+		let in_batch = self.space(space)?.stored.in_batch();
+		if in_batch {
+			self.open_mut(space)?.stored.end_batch()?;
+		}
+		let was = self.giving_key.replace(space);
+		let given = self.take_or_give_key(space, wall_millis, rng);
+		self.giving_key = was;
+		if in_batch {
+			let open = self.open_mut(space)?;
+			open.stored.begin_batch(&open.keys)?;
+		}
+		given?;
+		let safe = self.writes_with_a_safe_key(space)?;
+		if !safe {
+			let open = self.open_mut(space)?;
+			let ends = open.stored.log().ends(&open.keys)?;
+			open.keys.choose(ends);
+			open.safe = Some(false);
+		}
+		Ok(safe)
+	}
+
+	/// A space, to write to.
+	fn open_mut(&mut self, space: SpaceId) -> Result<&mut super::Space, NodeError> {
+		(self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))
+	}
+
+	/// What this replica may do about a space's keys.
+	fn standing(&self, space: SpaceId) -> Result<Standing, NodeError> {
 		let open = self.space(space)?;
 		let log = open.stored.log();
 		let own = self.replica.signing.verifying_key();
@@ -507,14 +565,56 @@ impl Library {
 			|| log.is_revoked(&own, &open.keys)?
 			|| !log.is_listed(&own, &open.keys)?
 		{
-			return Ok(());
+			return Ok(Standing::Nothing);
 		}
 		// An AI agent's replica governs nothing, and one whose member left or was removed
 		// changes nothing there any more: each only takes the keys given it before.
-		if log.is_ai_agent(&own, &open.keys)? || log.is_removed(&own, &open.keys)? {
-			let roster = self.roster(space)?;
-			self.take_keys(space, &roster, rng)?;
-			self.choose_writing_key_with(space, &roster)?;
+		if self.is_ai_agent()?
+			|| log.is_ai_agent(&own, &open.keys)?
+			|| log.is_removed(&own, &open.keys)?
+		{
+			return Ok(Standing::Takes);
+		}
+		Ok(Standing::Gives)
+	}
+
+	/// Takes the keys of a space that are given to this replica, and gives the space a new one
+	/// if none it holds then is safe, where it may.
+	fn take_or_give_key(
+		&mut self,
+		space: SpaceId,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let standing = self.standing(space)?;
+		if standing == Standing::Nothing {
+			return Ok(());
+		}
+		let roster = self.roster(space)?;
+		self.take_keys(space, &roster, rng)?;
+		if !self.choose_writing_key_with(space, &roster)? && standing == Standing::Gives {
+			self.rotate(space, &Ending::default(), wall_millis, rng)?;
+		}
+		Ok(())
+	}
+
+	/// Settles one space's keys after a sync, as [`Library::settle_keys`] says.
+	fn settle_space(
+		&mut self,
+		space: SpaceId,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let standing = self.standing(space)?;
+		if standing == Standing::Nothing {
+			return Ok(());
+		}
+		// The keys given to it open what came, and one may be newer than the one it writes with.
+		let roster = self.roster(space)?;
+		self.take_keys(space, &roster, rng)?;
+		self.choose_writing_key_with(space, &roster)?;
+		self.settle_writing_key(space, wall_millis, rng)?;
+		if standing == Standing::Takes {
 			return Ok(());
 		}
 		// Others can only give keys to a record with an encryption key.
@@ -522,14 +622,7 @@ impl Library {
 			self.record_own_endpoint(wall_millis, rng)?;
 		}
 		self.mark_secret_fields(space, wall_millis, rng)?;
-		// Giving keys out adds statements of keys, but no rotation.
-		let roster = self.roster(space)?;
-		self.take_keys(space, &roster, rng)?;
-		self.give_keys_with(space, &roster, wall_millis, rng)?;
-		if !self.choose_writing_key_with(space, &roster)? {
-			self.rotate(space, &[], &roster, wall_millis, rng)?;
-		}
-		Ok(())
+		self.give_keys(space, wall_millis, rng)
 	}
 
 	/// Who the replicas of a space are, as its counting governing changes say.
@@ -587,8 +680,9 @@ impl Library {
 	/// counting revocation and every departure, so that whoever made it knew of each, and whose
 	/// number is the one of its hash, so that no other key can take its place; the
 	/// newest is the one whose rotation came last, by time and then by ID, key 0's being the
-	/// space's first change. Returns whether one is safe; if none is, it writes with the
-	/// newest, until a new key is made.
+	/// space's first change. Returns whether one is safe; if none is, the key is the newest
+	/// whose rotation counts, and the log takes it only once a safe one could not be made
+	/// ([`Library::settle_writing_key`]).
 	fn choose_writing_key_with(
 		&mut self,
 		space: SpaceId,
@@ -603,6 +697,9 @@ impl Library {
 				.get_mut(&space)
 				.ok_or(NodeError::NoSpace(space))?;
 			open.keys.write_with(Some(0));
+			let ends = open.stored.log().ends(&open.keys)?;
+			open.keys.choose(ends);
+			open.safe = Some(true);
 			return Ok(true);
 		}
 		let open = self.space(space)?;
@@ -635,19 +732,14 @@ impl Library {
 			}
 		}
 		candidates.sort_by(|a, b| b.cmp(a));
-		let mut departures = log.revocations(&open.keys)?;
-		departures.extend(log.removals(&open.keys)?);
-		// A recovery code's revocation is a departure too: a key sealed to the code by one
-		// who had not heard of it is not written with.
-		departures.extend(
-			roster
-				.codes()
-				.flat_map(|code| code.revoked_by.iter().copied()),
-		);
+		// A recovery code's revocation is among them: a key sealed to the code by one who had not
+		// heard of it is not written with.
+		let ends = log.ends(&open.keys)?;
+		let ended: Vec<ChangeId> = ends.iter().copied().collect();
 		// The newest first: it is usually the safe one, and the walks are few.
 		let mut writing = None;
 		for &((_, rotation), epoch) in &candidates {
-			if !drawn.contains(&epoch) && log.builds_on_all(rotation, &departures)? {
+			if !drawn.contains(&epoch) && log.builds_on_all(rotation, &ended)? {
 				writing = Some(epoch);
 				break;
 			}
@@ -669,6 +761,10 @@ impl Library {
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		open.keys.write_with(Some(epoch));
+		open.safe = safe.then_some(true);
+		if safe {
+			open.keys.choose(ends);
+		}
 		Ok(safe)
 	}
 
@@ -970,63 +1066,51 @@ impl Library {
 	}
 
 	/// Gives a space a new key, sealed to every replica that remains, this one included, and
-	/// revokes the keys of `revoking` in the same change. The key's number is the one of its
-	/// hash ([`key_number`]), so that keys made at the same time differ. The key is
-	/// saved before the change that gives it out.
+	/// revokes in the same change what `ending` says: nothing that it names is given the key,
+	/// nor anyone whom another program of this replica ended meanwhile
+	/// ([`Library::commit_new_key`]). The key's number is the one of its hash ([`key_number`]),
+	/// so that keys made at the same time differ. The key is saved before the change that gives
+	/// it out.
 	pub(crate) fn rotate(
 		&mut self,
 		space: SpaceId,
-		revoking: &[(EntityId, VerifyingKey)],
-		roster: &Roster,
-		wall_millis: u64,
-		rng: &mut impl CryptoRng,
-	) -> Result<(), NodeError> {
-		let ending = Ending {
-			replicas: revoking,
-			..Ending::default()
-		};
-		self.rotate_ending(space, &ending, roster, wall_millis, rng)
-	}
-
-	/// Gives a space a new key, as [`Library::rotate`] does, and revokes in the same change
-	/// what `ending` says: nothing that it names is given the new key.
-	pub(crate) fn rotate_ending(
-		&mut self,
-		space: SpaceId,
 		ending: &Ending<'_>,
-		roster: &Roster,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let open = self.space(space)?;
+		self.catch_up_space(space)?;
 		// Every number the space knows: the keys held, and those that statements name.
-		let mut known: BTreeSet<u64> = open.keys.epochs().collect();
-		known.extend(roster.numbers());
+		let mut known: BTreeSet<u64> = self.space(space)?.keys.epochs().collect();
+		known.extend(self.roster(space)?.numbers());
 		let (epoch, key, hash) = fresh_key(&known, rng);
-		let mut operations = nibkeep_governance::revoke(ending.replicas, rng);
-		for (record, key) in ending.codes {
-			operations.push(nibkeep_governance::revoke_recovery_code(*record, key, rng));
-		}
+		self.save_space_keys(space, &[(epoch, key.clone())], rng)?;
 		let leaving: Vec<(EntityId, VerifyingKey)> = (ending.replicas.iter())
 			.chain(ending.codes)
 			.chain(ending.without)
 			.cloned()
 			.collect();
-		for (replica, encryption) in self.key_recipients(space, roster, &leaving)? {
-			let sealed =
-				SealedSpaceKey::seal(&encryption, space, replica, (epoch, &key, hash), rng);
-			operations.push(nibkeep_governance::give_key(replica, &sealed, rng));
-		}
-		self.save_space_keys(space, &[(epoch, key)], rng)?;
-		self.commit(space, operations, wall_millis, rng)?;
+		self.commit_new_key(space, (wall_millis, rng), |library, rng| {
+			let mut operations = nibkeep_governance::revoke(ending.replicas, rng);
+			for (record, key) in ending.codes {
+				operations.push(nibkeep_governance::revoke_recovery_code(*record, key, rng));
+			}
+			let roster = library.roster(space)?;
+			for (replica, encryption) in library.key_recipients(space, &roster, &leaving)? {
+				let sealed =
+					SealedSpaceKey::seal(&encryption, space, replica, (epoch, &key, hash), rng);
+				operations.push(nibkeep_governance::give_key(replica, &sealed, rng));
+			}
+			Ok(operations)
+		})?;
 		let roster = self.roster(space)?;
 		self.choose_writing_key_with(space, &roster)?;
 		Ok(())
 	}
 
 	/// Takes the keys of the spaces that another program of this replica saved since this one
-	/// last read the key file, and returns whether it lacked one. A key file that cannot be
-	/// read now is read at the next change.
+	/// last read the key file, also one that took the place of another of its number, and
+	/// returns whether there was one. A key file that cannot be read now is read at the next
+	/// change.
 	pub(crate) fn take_saved_keys(&mut self) -> bool {
 		let path = self.directory.join(super::KEYS);
 		let Ok(written) =
@@ -1047,10 +1131,11 @@ impl Library {
 			let Some(open) = self.spaces.get_mut(space) else {
 				continue;
 			};
-			let held: BTreeSet<u64> = open.keys.epochs().collect();
-			for (epoch, key) in keys.iter().filter(|(epoch, _)| !held.contains(epoch)) {
-				open.keys.insert(*epoch, key.clone());
-				given = true;
+			for (&epoch, key) in keys {
+				if !open.keys.get(epoch).is_some_and(|held| held.same_as(key)) {
+					open.keys.insert(epoch, key.clone());
+					given = true;
+				}
 			}
 		}
 		self.replica.spaces = replica.spaces;
@@ -1089,6 +1174,17 @@ impl Library {
 		}
 		Ok(())
 	}
+}
+
+/// What a replica may do about a space's keys ([`Library::standing`]).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Standing {
+	/// Nothing, as one that is revoked there, or listed by no change that counts.
+	Nothing,
+	/// It takes those given to it.
+	Takes,
+	/// It gives keys to others too, and makes new ones.
+	Gives,
 }
 
 /// What a new key of a space is made without, each by its record and its key.

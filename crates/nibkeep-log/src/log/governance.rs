@@ -1292,6 +1292,61 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(Roster::new(self.space, &self.governing_statements(keys)?))
 	}
 
+	/// The counting changes that end a replica or a recovery code: the revocations of
+	/// replicas' keys and of codes, and in a space with members every removal
+	/// ([`Log::removals`]). Whoever they ended may hold every space key whose rotation does not
+	/// build on them.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn ends(&self, keys: &SpaceKeys) -> Result<BTreeSet<ChangeId>, LogError> {
+		self.with_ends(keys, BTreeSet::clone)
+	}
+
+	/// Whether `keys` choose the key to write with for the ends that the log knows of now, or
+	/// it is taken as it is ([`SpaceKeys::choose`]).
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn is_key_chosen(&self, keys: &SpaceKeys) -> Result<bool, LogError> {
+		self.with_ends(keys, |ends| keys.fits(ends))
+	}
+
+	/// Refuses to seal with a key that was chosen before the log learned of an end, as whoever
+	/// it ended may hold the key.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::OutdatedKey`] then, and [`LogError::Storage`] if the history cannot
+	/// be read.
+	pub fn check_writing_key(&self, keys: &SpaceKeys) -> Result<(), LogError> {
+		if self.is_key_chosen(keys)? {
+			Ok(())
+		} else {
+			Err(LogError::OutdatedKey)
+		}
+	}
+
+	/// What `read` tells of the ends ([`Log::ends`]).
+	fn with_ends<T>(
+		&self,
+		keys: &SpaceKeys,
+		read: impl FnOnce(&BTreeSet<ChangeId>) -> T,
+	) -> Result<T, LogError> {
+		if let Some(ends) = self.ends.borrow().as_ref() {
+			return Ok(read(ends));
+		}
+		let mut ends: BTreeSet<ChangeId> = self.revocations(keys)?.into_iter().collect();
+		ends.extend(self.removals(keys)?);
+		let roster = self.roster(keys)?;
+		ends.extend((roster.codes()).flat_map(|code| code.revoked_by.iter().copied()));
+		let told = read(&ends);
+		*self.ends.borrow_mut() = Some(ends);
+		Ok(told)
+	}
+
 	/// Decides again which changes count, after a governing change could be read, and takes
 	/// in or sets aside every change whose decision changed. A change that counted and is set
 	/// aside leaves the state stale; what it purged is no longer purged, unless a change that
@@ -1337,6 +1392,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			&self.following,
 		);
 		*self.governance.borrow_mut() = Some(after.clone());
+		*self.ends.borrow_mut() = None;
 		let unchanged = *before == after;
 		for fact in &facts {
 			match (counting.contains(&fact.id()), statuses[&fact.id()]) {

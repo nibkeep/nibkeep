@@ -532,7 +532,10 @@ impl Library {
 				followed.push(open.stored.log().followed(&open.keys)?);
 			}
 		}
-		if (self.space(space)?.stored.log()).would_decide_again(&followed) {
+		// It gives no key before it follows the groups, which say who is to have one.
+		if (self.space(space)?.stored.log()).would_decide_again(&followed)
+			&& self.writes_with_a_safe_key(space)?
+		{
 			self.ready_for_set_aside_purges(space, wall_millis, &mut UnwrapErr(SysRng));
 		}
 		let open = self

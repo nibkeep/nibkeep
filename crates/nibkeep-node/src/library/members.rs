@@ -19,6 +19,7 @@ use nibkeep_sync::{Accepting, Inviting};
 
 use super::Library;
 use super::entities::display_name;
+use super::revocation::Ending;
 use crate::NodeError;
 
 /// A member of a shared space, as its counting governing changes say: a user, with a role,
@@ -632,7 +633,7 @@ impl Library {
 			}
 		}
 		if ended {
-			let _ = self.rotate(space, &[], &roster, wall_millis, rng);
+			let _ = self.rotate(space, &Ending::default(), wall_millis, rng);
 		}
 		Ok(())
 	}

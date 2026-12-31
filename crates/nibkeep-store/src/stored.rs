@@ -2303,7 +2303,16 @@ impl StoredLog {
 	) -> Result<Hash, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
+		self.check_writing_key(keys)?;
 		self.import_from(keys, content, elsewhere, (wall_millis, rng))
+	}
+
+	/// Refuses to seal with a space key that was chosen before the log learned of an end
+	/// ([`Log::check_writing_key`]). A content is asked about before it is sealed, which may
+	/// take long, and not again after it; the change that states it is, as every change is.
+	pub(crate) fn check_writing_key(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		let checked = self.log.check_writing_key(keys);
+		logged(&mut self.log, checked)
 	}
 
 	/// Whether the replica holds a sealed copy of the content with the hash `content` that it

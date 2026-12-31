@@ -963,6 +963,15 @@ impl NodeError {
 		matches!(self, Self::Store(StoreError::InUse))
 	}
 
+	/// Whether the log refused to seal with a space key that was chosen before another program
+	/// of this replica ended one that may hold it: nothing was saved, and it is to choose again.
+	pub(crate) const fn is_outdated_key(&self) -> bool {
+		matches!(
+			self,
+			Self::Store(StoreError::Log(LogError::OutdatedKey)) | Self::Log(LogError::OutdatedKey)
+		)
+	}
+
 	/// Whether the program may go on after the error, which passes: the process or the system
 	/// had no more files to open, or a database could not be opened, as when files ran out.
 	#[must_use]

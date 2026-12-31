@@ -106,6 +106,9 @@ pub struct Log<S: Statements = Memory, H: History = MemoryHistory<<S as Statemen
 	/// which revoked. It is read from the governing changes and their statuses, and decided
 	/// anew when a governing change can be read.
 	governance: RefCell<Option<Governance>>,
+	/// Which changes that count end a replica or a recovery code, once asked for: read from
+	/// what the governing changes say, and forgotten with it.
+	ends: RefCell<Option<BTreeSet<ChangeId>>>,
 	/// Whether the space's first change must govern it, as in every space of NibKeep, so that
 	/// a change without parents that does not is rejected whenever it comes.
 	expects_governed: bool,
@@ -362,6 +365,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			secret_blobs: SecretBlobs::default(),
 			stale: false,
 			governance: RefCell::new(None),
+			ends: RefCell::new(None),
 			expects_governed: false,
 			expected_roots: None,
 			facts: RefCell::new(BTreeMap::new()),
@@ -397,6 +401,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			secret_blobs,
 			stale,
 			governance,
+			ends,
 			expects_governed: _,
 			expected_roots: _,
 			facts,
@@ -418,6 +423,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		secret_blobs.clear();
 		*stale = false;
 		*governance.get_mut() = None;
+		*ends.get_mut() = None;
 		facts.get_mut().clear();
 		*frontiers.get_mut() = governance::Frontiers::default();
 		*destroyed = Destroyed::default();
@@ -569,6 +575,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
 		let kind = self.kind_of(&operations)?;
+		self.check_writing_key(keys)?;
 		let first_key;
 		let keys = if kind == Kind::Governing {
 			first_key = keys.get(0).map(|_| keys.writing_with(0));
@@ -1776,6 +1783,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		rng: &mut impl CryptoRng,
 	) -> Result<Parcel, LogError> {
 		self.check_storage()?;
+		self.check_writing_key(keys)?;
 		if restores.is_empty() {
 			return Err(LogError::InvalidPurge);
 		}
@@ -3181,6 +3189,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		rng: &mut impl CryptoRng,
 	) -> Result<Vec<Parcel>, LogError> {
 		self.check_storage()?;
+		self.check_writing_key(keys)?;
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
 		let mut made = Vec::new();

@@ -849,6 +849,7 @@ impl StoredLog {
 	) -> Result<(Hash, u64), StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
+		self.check_writing_key(keys)?;
 		if let Some(kept) = self.prepare(keys, content, before, wall_millis, rng)? {
 			return Ok(kept);
 		}

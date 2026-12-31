@@ -546,9 +546,6 @@ pub struct Syncing<'a> {
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
 	received: BTreeSet<SpaceId>,
-	/// Those of them that received governing ones, since their keys were settled: one of these
-	/// may have ended a replica that holds the key that this one writes with.
-	unsettled: BTreeSet<SpaceId>,
 	/// The sealed blobs offered through `nibkeep/blob/1` that it took, whose room on the
 	/// disk it counted as it took them.
 	room_taken: BTreeSet<Hash>,
@@ -690,7 +687,6 @@ impl<'a> Syncing<'a> {
 			packs_there: BTreeMap::new(),
 			removals: None,
 			received: BTreeSet::new(),
-			unsettled: BTreeSet::new(),
 			room_taken: BTreeSet::new(),
 			held_back: BTreeMap::new(),
 			came_into: BTreeMap::new(),
@@ -959,9 +955,7 @@ impl Syncing<'_> {
 			return Ok(None);
 		}
 		if parcel.change.kind() == nibkeep_log::Kind::Governing {
-			self.settle_before_writing(space);
-			let going = (&going, Unreadable::LeaveOut);
-			let _ = self.library.give_sources(space, going, now, &mut self.rng);
+			let _ = self.give_sources(space, &going)?;
 			return Ok(None);
 		}
 		let held_back = self.held(space)?;
@@ -970,15 +964,24 @@ impl Syncing<'_> {
 		Ok(Some(true))
 	}
 
-	/// Settles a space's keys if a governing change came since they were settled: before this
-	/// replica writes anything there, so that nothing it writes is under a key that a replica
-	/// holds whose end this sync brought ([`Library::settle_space`]). Keys that cannot be
-	/// settled stop no sync: they are settled again after it, which tells why.
-	fn settle_before_writing(&mut self, space: SpaceId) {
-		if self.unsettled.remove(&space) {
-			let now = (self.now)();
-			let _ = self.library.settle_space(space, now, &mut self.rng);
+	/// Gives the versions of files that lose their source another one, where none came, and
+	/// returns whether they have one now: not on a full disk, nor while this replica has no key
+	/// to seal it with that nobody who was ended holds, some of whom this sync may have ended.
+	fn give_sources(&mut self, space: SpaceId, going: &Going) -> Result<bool, NodeError> {
+		let now = (self.now)();
+		if !self.library.has_to_give(space, going, now)? {
+			return Ok(true);
 		}
+		let safe = self
+			.library
+			.settle_writing_key(space, now, &mut self.rng)
+			.unwrap_or(false);
+		let going = (going, Unreadable::LeaveOut);
+		Ok(safe
+			&& self.has_room(0)?
+			&& (self.library)
+				.give_sources(space, going, now, &mut self.rng)
+				.is_ok())
 	}
 
 	/// The purges of a space that are held back, with those that wait in the records.
@@ -1032,6 +1035,8 @@ impl Syncing<'_> {
 		}
 		if !purges.is_empty() {
 			self.take_in_purges(space, &purges)?;
+			// One of them may take a type's definition.
+			self.library.read_again(space)?;
 		}
 		if held.recorded > 0 {
 			let taken: Vec<ChangeId> = (purges.iter().take(held.recorded))
@@ -1045,20 +1050,14 @@ impl Syncing<'_> {
 	}
 
 	/// Takes in purges, once this replica gave the versions of files that lose their source by
-	/// them another one, where none came. One for which it cannot, as the disk is full, comes
-	/// again at the next sync.
+	/// them another one. One for which it cannot comes again at the next sync.
 	fn take_in_purges(&mut self, space: SpaceId, purges: &[Parcel]) -> Result<(), NodeError> {
 		self.library.take_in_packs(space, (u64::MAX, &|| false))?;
 		for parcel in purges {
-			let now = (self.now)();
 			let open = self.library.space(space)?;
 			if let Some(going) = open.stored.going_with(parcel, &open.keys)? {
-				let going = (&going, Unreadable::LeaveOut);
-				if !self.has_room(0)?
-					|| (self.library)
-						.give_sources(space, going, now, &mut self.rng)
-						.is_err()
-				{
+				self.end_batch()?;
+				if !self.give_sources(space, &going)? {
 					self.refused += 1;
 					continue;
 				}
@@ -1093,7 +1092,6 @@ impl Syncing<'_> {
 		// Who the space ended may differ once a governing change came.
 		if (governs || alone) && received {
 			self.ended.borrow_mut().remove(&space);
-			self.unsettled.insert(space);
 		}
 		if received {
 			self.plan = None;
@@ -1417,6 +1415,10 @@ impl Holder for Syncing<'_> {
 		// Drafts that cannot be told now are told by the next sync, as pages of accounts are.
 		if self.tells_drafts_in(space) {
 			let wall = (self.now)();
+			let personal = self.library.info.personal;
+			let _ = self
+				.library
+				.settle_writing_key(personal, wall, &mut self.rng);
 			let _ = self.library.refresh_drafts(wall, &mut self.rng);
 		}
 		// A replica gives an account of a space only once it counts there. Accounts only
@@ -2035,12 +2037,9 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		self.save_blobs()?;
 		self.save_received_checks();
-		self.settle_before_writing(space);
-		self.take_in_held_back(space, blobs_follow)?;
-		// A governing change may have waited for one of those purges.
-		self.settle_before_writing(space);
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
+		self.take_in_held_back(space, blobs_follow)?;
 		// Packs that came, or what tells of them, say which recipes this replica needs from
 		// nobody. One that cannot be read back now is by the holder of the sync role.
 		if self.blobs_came.remove(&space) || self.received.contains(&space) {
@@ -2064,7 +2063,14 @@ impl Holder for Syncing<'_> {
 			BTreeSet::new()
 		};
 		let changed = self.received.contains(&space).then_some(space);
-		for of in told.into_iter().chain(changed) {
+		let of: Vec<SpaceId> = told.into_iter().chain(changed).collect();
+		if !of.is_empty() {
+			let (now, personal) = ((self.now)(), self.library.info.personal);
+			let _ = self
+				.library
+				.settle_writing_key(personal, now, &mut self.rng);
+		}
+		for of in of {
 			let _ = self.library.settle_drafts(of, true, &mut self.rng);
 		}
 		// What came in a type's old shape, as from a device with an older program, moves to
@@ -2531,6 +2537,7 @@ impl<'a> Joining<'a> {
 					acting: None,
 					migrations: nibkeep_std::migrations(),
 					migrating: false,
+					giving_key: None,
 					thumbnailer: None,
 				};
 				library.refresh_languages()?;

@@ -3000,3 +3000,64 @@ fn a_stolen_device_does_not_undo_its_revocation_through_a_device_that_it_lists()
 		assert!(space.set_aside(device, undoing.id()), "on {device}");
 	}
 }
+
+#[test]
+fn nothing_is_sealed_with_a_key_that_was_chosen_before_an_end_was_learned() {
+	let mut space = Space::new("an outdated key", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	space.sync(0, 1);
+	space.sync(0, 2);
+	let mut keys = space.keys.clone();
+	let ends = |space: &Space| space.devices[0].log.ends(&space.keys).expect("reads");
+	assert!(ends(&space).is_empty());
+	keys.choose(ends(&space));
+	let written = |space: &mut Space, keys: &SpaceKeys, operations| {
+		let wall = space.tick();
+		let Space { devices, rng, .. } = space;
+		let Device { key, log } = &mut devices[0];
+		(log.commit(key, keys, operations, wall, rng)).map(|parcel| parcel.id())
+	};
+	let before = space.rng.statement_id();
+	let note = Statement::new(
+		before,
+		space.thing,
+		NOTE.parse().expect("valid"),
+		text("before"),
+	);
+	written(&mut space, &keys, vec![Operation::assert(note)]).expect("commits");
+
+	// Another device revokes the phone, and this one hears of it.
+	let revoking = space.revoking(1);
+	let revocation = space.commit(2, revoking).id();
+	space.sync(2, 0);
+	assert_eq!(ends(&space), [revocation].into());
+	let note = space.note("after");
+	let refused = written(&mut space, &keys, note);
+	assert_eq!(refused, Err(LogError::OutdatedKey));
+	assert_eq!(
+		space.devices[0].log.check_writing_key(&keys),
+		Err(LogError::OutdatedKey)
+	);
+	let wall = space.tick();
+	let Device { key, log } = &mut space.devices[0];
+	let purged = log.purge(key, &keys, [before], wall, &mut space.rng);
+	assert_eq!(purged.map(drop), Err(LogError::OutdatedKey));
+	assert_eq!(space.notes(0), ["before"]);
+	// What governs the space is sealed with the first key, whichever was chosen, so the change
+	// that gives a new key can be made; but only to those who remain after every end.
+	let governs = space.making_secret(0, "org.example.pin");
+	let refused = written(&mut space, &keys.to_govern(Some(&BTreeSet::new())), governs);
+	assert_eq!(refused, Err(LogError::OutdatedKey));
+	for remained in [Some(ends(&space)), None] {
+		let governs = space.making_secret(0, "org.example.pin");
+		written(&mut space, &keys.to_govern(remained.as_ref()), governs).expect("commits");
+	}
+
+	keys.choose(ends(&space));
+	let note = space.note("chosen again");
+	written(&mut space, &keys, note).expect("commits");
+	assert_eq!(space.notes(0), ["before", "chosen again"]);
+}

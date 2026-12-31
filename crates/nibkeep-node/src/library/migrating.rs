@@ -184,9 +184,8 @@ impl Library {
 			if self.old_shapes(space, migration)?.is_empty() {
 				continue;
 			}
-			// After a sync that ended a replica, nothing is written with a key that it holds:
-			// the change that gives the new key migrates.
-			if !self.writes_with_a_safe_key(space)? {
+			// Written unasked, it waits for a key that nobody who was ended holds.
+			if !self.settle_writing_key(space, wall_millis, rng)? {
 				break;
 			}
 			// What it writes is read as the newer versions of the types say, such as a field

@@ -70,6 +70,11 @@ pub enum LogError {
 	/// value.
 	#[error("secret values need the space's secrets key")]
 	SecretsLocked,
+	/// The space key to seal with was chosen before the log learned that a replica or a recovery
+	/// code was ended, which may hold it ([`SpaceKeys::choose`](crate::SpaceKeys::choose)): the
+	/// caller chooses again.
+	#[error("who holds the space's keys changed while this was written: try again")]
+	OutdatedKey,
 	/// A statement is not one that this replica can purge: it does not have it, or it was
 	/// asserted in a change that governs the space, or whose payload it cannot read.
 	#[error("the value cannot be purged here")]

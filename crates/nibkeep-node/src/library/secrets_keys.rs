@@ -432,7 +432,7 @@ impl Library {
 				continue;
 			};
 			if !self.choose_secrets_key_with(space, &roster)? {
-				self.new_secrets_key(space, (&roster, personal.as_ref()), wall_millis, rng)?;
+				self.new_secrets_key(space, wall_millis, rng)?;
 			}
 			let roster = self.roster(space)?;
 			self.give_secrets_to_holders(space, (&roster, personal.as_ref()), wall_millis, rng)?;
@@ -951,12 +951,12 @@ impl Library {
 	/// Gives a space a new secrets key, whose number is the one of its hash: saved in the
 	/// secrets compartment first, then given to this replica, linked with the key it sealed
 	/// with until now, and to the replicas known to hold the secrets, as
-	/// [`Library::give_secrets_to_holders`] links them, in one change that governs the space.
-	/// New secret values are sealed with it.
+	/// [`Library::give_secrets_to_holders`] links them, in one change that governs the space,
+	/// but to none that another program of this replica ended meanwhile
+	/// ([`Library::commit_new_key`]). New secret values are sealed with it.
 	fn new_secrets_key(
 		&mut self,
 		space: SpaceId,
-		(roster, personal): (&Roster, Option<&PersonalHolders>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
@@ -964,6 +964,7 @@ impl Library {
 			return Ok(());
 		};
 		let own = self.own_record(space)?;
+		let roster = self.roster(space)?;
 		let Some(own_encryption) = roster.secrets_encryption_of(own).cloned() else {
 			return Ok(());
 		};
@@ -993,20 +994,24 @@ impl Library {
 		let (link_epoch, link_key) = previous
 			.as_ref()
 			.map_or((epoch, &key), |(epoch, key)| (*epoch, key));
-		let mine = SealedSecretsKey::seal(
-			&own_encryption,
-			space,
-			own,
-			(epoch, &key, hash),
-			(space, link_epoch, link_key),
-			rng,
-		);
-		let mut operations = vec![nibkeep_governance::give_secrets_key(own, &mine, rng)];
-		let given = self.given_out(space, roster)?;
-		for holder in &self.known_holders(space, roster, own, personal)? {
-			operations.push(linked_gift(space, holder, (epoch, &key, hash), &given, rng));
-		}
-		self.commit(space, operations, wall_millis, rng)?;
+		self.commit_new_key(space, (wall_millis, rng), |library, rng| {
+			let mine = SealedSecretsKey::seal(
+				&own_encryption,
+				space,
+				own,
+				(epoch, &key, hash),
+				(space, link_epoch, link_key),
+				rng,
+			);
+			let mut operations = vec![nibkeep_governance::give_secrets_key(own, &mine, rng)];
+			let roster = library.roster(space)?;
+			let given = library.given_out(space, &roster)?;
+			let personal = library.personal_holders()?;
+			for holder in &library.known_holders(space, &roster, own, personal.as_ref())? {
+				operations.push(linked_gift(space, holder, (epoch, &key, hash), &given, rng));
+			}
+			Ok(operations)
+		})?;
 		let roster = self.roster(space)?;
 		self.choose_secrets_key_with(space, &roster)?;
 		Ok(())
