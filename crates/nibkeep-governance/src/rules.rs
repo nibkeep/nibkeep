@@ -1406,7 +1406,7 @@ fn label(
 					Verdict::Allowed { .. } => match members.kept(index, &labels) {
 						Kept::Yes => {}
 						Kept::No => (revoked, not_revoked) = (true, false),
-						Kept::Undecided => not_revoked = false,
+						Kept::Undecided(_) => not_revoked = false,
 					},
 				}
 			}
@@ -1428,21 +1428,31 @@ fn label(
 		if changed {
 			continue;
 		}
-		let first = first_waiting(
-			&waiting,
-			|index| {
-				let lowering = members.map_or_default(|members| members.lowering(index, &labels));
-				let of_code = codes.ending(index, &labels, &listings[index]);
-				(attackers[index].iter().chain(of_code).chain(&lowering))
-					.filter(|&&at| labels[at] == Label::Undecided)
-					.copied()
-					.collect()
-			},
-			|at| {
-				let member = members.map(|members| members.seniority_of_author(at, &labels));
-				(member, order(&facts[at].author))
-			},
-		);
+		let comes = |at: usize| {
+			let member = members.map(|members| members.seniority_of_author(at, &labels));
+			(member, order(&facts[at].author))
+		};
+		let before = |index: usize| {
+			let own = comes(index);
+			let first_of = |others: &[usize]| {
+				(others.iter().filter(|&&at| labels[at] == Label::Undecided))
+					.map(|&at| Reverse(comes(at)))
+					.filter(|Reverse(theirs)| *theirs < own)
+					.max()
+			};
+			let revoking: Vec<usize> = (attackers[index].iter())
+				.chain(codes.ending(index, &labels, &listings[index]))
+				.copied()
+				.collect();
+			// Its author has the role until each path to it is lowered, so of what lowers them,
+			// the path that is hardest to lower tells.
+			let lowering = match members.map(|members| members.kept(index, &labels)) {
+				Some(Kept::Undecided(paths)) => paths.iter().map(|path| first_of(path)).min(),
+				_ => None,
+			};
+			first_of(&revoking).max(lowering.flatten())
+		};
+		let first = first_waiting(&waiting, before, comes);
 		if let Some(first) = first {
 			if let Some(members) = members {
 				members.settle(first, &labels);
@@ -1458,24 +1468,18 @@ fn label(
 	}
 }
 
-/// Which of the facts `waiting` counts first, though undecided ones, as `by` finds them for each,
-/// could set it aside: one that none by somebody who comes before its author could, as `comes`
-/// ranks the authors. So what somebody ended stays ended, though that waits for what the one it
-/// ends wrote. Where somebody could set aside each, it is the one for which the first of those
-/// who could comes last. Of several, it is the one whose author comes first, and then the
-/// earliest.
+/// Which of the facts `waiting` counts first, though undecided ones could set it aside: one
+/// that none by somebody who comes before its author could, as `comes` ranks the authors and
+/// `before` finds the first of those who could. So what somebody ended stays ended, though
+/// that waits for what the one it ends wrote. Where somebody could set aside each, it is the
+/// one for which the first of those who could comes last. Of several, it is the one whose
+/// author comes first, and then the earliest.
 fn first_waiting<R: Ord>(
 	waiting: &[usize],
-	by: impl Fn(usize) -> Vec<usize>,
+	before: impl Fn(usize) -> Option<Reverse<R>>,
 	comes: impl Fn(usize) -> R,
 ) -> Option<usize> {
-	waiting.iter().copied().min_by_key(|&index| {
-		let own = comes(index);
-		let before = (by(index).into_iter().map(&comes))
-			.filter(|theirs| *theirs < own)
-			.min();
-		(before.map(Reverse), own, index)
-	})
+	(waiting.iter().copied()).min_by_key(|&index| (before(index), comes(index), index))
 }
 
 /// How a key comes among others, for which of two changes that set each other aside counts:

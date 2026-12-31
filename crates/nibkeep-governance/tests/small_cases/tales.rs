@@ -341,3 +341,44 @@ fn what_keeps_somebody_out_through_groups_keeps_nothing_that_a_removal_ends() {
 		Tale { beginning, added }.first_ends_second(&groups::history(), (5, 6), &[0, 1, 2, 3, 4]);
 	}
 }
+
+/// A member of a space and of a group in it, whose lost device revokes the one that they have
+/// in hand, while the founder keeps them out of the space through groups: their own record
+/// still lets them revoke the lost device, whatever that says of the record.
+#[test]
+fn who_is_kept_out_through_groups_revokes_a_device_as_the_member_they_are() {
+	let partner = Person::Partner;
+	let keeps_out = Act::Group(GroupAct::KeepOut(Key::Partners, true));
+	let in_hand = (Key::Partners, Act::Revoke(Key::PartnersNew));
+	let lost = (Key::PartnersNew, Act::Revoke(Key::Partners));
+	let leaves = (Key::PartnersNew, Act::Give(partner, Role::None));
+	let relists = (Key::Partners, Act::List(Key::PartnersNew, partner));
+	let with = |(author, act): (Key, Act), knows: &'static [usize]| (author, act, knows);
+	let founder = |knows: &'static [usize]| (Key::Desktop, keeps_out, knows);
+	for (name, added) in [
+		(
+			"nothing lowers their record",
+			vec![
+				with(relists, &[]),
+				with(in_hand, &[0]),
+				with(lost, &[]),
+				founder(&[2]),
+			],
+		),
+		(
+			"only the lost device lowers their record",
+			vec![
+				with(leaves, &[2, 3]),
+				with(in_hand, &[]),
+				with(lost, &[]),
+				founder(&[2]),
+			],
+		),
+	] {
+		println!("{name}");
+		let mut beginning = groups::beginning();
+		beginning.push((Key::Desktop, Act::Invite(Key::Partners, Role::Editor)));
+		beginning.push((Key::Partners, Act::List(Key::PartnersNew, partner)));
+		Tale { beginning, added }.first_ends_second(&groups::history(), (1, 2), &[0, 3]);
+	}
+}
