@@ -18,7 +18,7 @@ use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
 
-use super::packs::{proves, reads_whole};
+use super::packs::proves;
 use super::{Going, StoredLog, opens};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
@@ -462,16 +462,25 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<ContentReader, StoreError> {
+		self.open_reading(content, keys, &mut { MOST_PROVEN })
+	}
+
+	/// As [`StoredLog::open_content`] says, reading `left` bytes at most to find what gives it,
+	/// all told, which it lowers.
+	fn open_reading(
+		&self,
+		content: &Hash,
+		keys: &SpaceKeys,
+		left: &mut u64,
+	) -> Result<ContentReader, StoreError> {
 		let own = self.held_as(content, false)?;
 		let holds = !own.is_empty();
-		let mut left = MOST_PROVEN;
 		let mut recipes = self.stated_recipes(content, None, keys)?;
-		let others =
-			!recipes.is_empty() || (own.len() == 1 && self.is_in_packs(content, &mut left)?);
-		if let Some((reader, _)) = self.open_copy(content, own, (others, &mut left))? {
+		let others = !recipes.is_empty() || (own.len() == 1 && self.is_in_packs(content, left)?);
+		if let Some((reader, _)) = self.open_copy(content, own, (others, left))? {
 			return Ok(ContentReader::Blob(Box::new(reader)));
 		}
-		if let Some(reader) = self.open_from_packs(content, None, &mut left)? {
+		if let Some(reader) = self.open_from_packs(content, None, left)? {
 			return Ok(ContentReader::Pack(Box::new(reader)));
 		}
 		// One that says that the content is longer than it is costs nothing before the others.
@@ -481,13 +490,13 @@ impl StoredLog {
 		let mut unproven = None;
 		for (_, recipe) in recipes {
 			let of = (*content, recipe.length());
-			let Some(mut reader) = self.put_together(recipe, of, None, (None, &mut left))? else {
+			let Some(mut reader) = self.put_together(recipe, of, None, (None, left))? else {
 				continue;
 			};
 			let gives = if is_only {
 				Some(true)
 			} else {
-				proves(&mut reader, of.1, &mut left)
+				proves(&mut reader, of.1, left)
 			};
 			match gives {
 				Some(true) => return Ok(ContentReader::Recipe(Box::new(reader))),
@@ -495,7 +504,7 @@ impl StoredLog {
 				None => unproven = unproven.or(Some(reader)),
 			}
 		}
-		if let Some(reader) = self.open_unread(content, unread, &mut left)? {
+		if let Some(reader) = self.open_unread(content, unread, left)? {
 			return Ok(ContentReader::Pack(Box::new(reader)));
 		}
 		if let Some(reader) = unproven {
@@ -753,6 +762,30 @@ impl StoredLog {
 		Ok(reader.is_some_and(|mut reader| proves(&mut reader, length, left) == Some(true)))
 	}
 
+	/// Whether a recipe that a change to the file `entity` has gives a content of `length` bytes,
+	/// so that a new version needs none of its own: read whole, which may take no more than
+	/// `left` bytes for all of them and lowers that. One that a pack stands for is gone
+	/// elsewhere, or goes, and one may name what only a key's word calls a content of the file:
+	/// neither counts.
+	fn is_given_by_recipe(
+		&self,
+		(content, length): (Hash, u64),
+		entity: EntityId,
+		keys: &SpaceKeys,
+		left: &mut u64,
+	) -> Result<bool, StoreError> {
+		for (change, recipe) in self.stated_recipes(&content, Some(entity), keys)? {
+			if self.can_follow(&recipe)?
+				&& !self.is_packed(entity, change)?
+				&& (self.put_together(recipe, (content, length), None, (None, &mut *left))?)
+					.is_some_and(|mut reader| proves(&mut reader, length, left) == Some(true))
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
 	/// A reader of a content by its recipe, from the sealed copies and the packs that the
 	/// replica holds, but for those that `going` takes, and from `text`, new text that is not in
 	/// place yet. `None` if it lacks one, or the recipe takes from it what it does not hold. It
@@ -882,18 +915,12 @@ impl StoredLog {
 			self.relied.insert(found.content);
 			return Ok(Some((found.content, found.length)));
 		}
-		for (change, recipe) in self.stated_recipes(&found.content, Some(before.entity), keys)? {
-			// One that a pack stands for is gone elsewhere, or goes: a new one is made. So is one
-			// that names what only a key's word calls a content of the file.
-			let (of, mut left) = ((found.content, found.length), MOST_PROVEN);
-			if self.can_follow(&recipe)?
-				&& !self.is_packed(before.entity, change)?
-				&& (self.put_together(recipe, of, None, (None, &mut left))?)
-					.is_some_and(|reader| reads_whole(reader, &|| false) == Some(true))
-			{
-				self.relied.insert(found.content);
-				return Ok(Some((found.content, found.length)));
-			}
+		let of = (found.content, found.length);
+		// Enough to read one of them whole, however long the content is.
+		let mut left = MOST_PROVEN.max(found.length);
+		if self.is_given_by_recipe(of, before.entity, keys, &mut left)? {
+			self.relied.insert(found.content);
+			return Ok(Some(of));
 		}
 		let Some((prepared, blob)) = self.recipe_of(&found, content, wall_millis, rng)? else {
 			return Ok(None);
@@ -1253,6 +1280,7 @@ mod tests {
 	use nibkeep_std::CONTENT;
 	use nibkeep_testkit::{TestRng, millis_at, noise};
 	use nibkeep_time::Clock;
+	use nibkeep_versions::{Piece, Recipe};
 
 	use super::may_give_enough;
 	use crate::StoredLog;
@@ -1319,6 +1347,58 @@ mod tests {
 		let (author, made) = (rng.signing_key(), vec![Operation::assert(statement)]);
 		(stored.commit(&author, &keys, made, now, &mut rng)).expect("commits");
 		assert_eq!(gives(&stored, 0), (true, 0));
+		drop(stored);
+		let _ = std::fs::remove_dir_all(&path);
+	}
+
+	/// Any device that may edit the space can state a content as often as it likes, each time
+	/// beside a recipe that gives something else as long. All of them together take no more
+	/// reading than one opening may.
+	#[test]
+	fn however_many_recipes_give_something_else_they_are_read_up_to_one_limit() {
+		let mut rng = TestRng::new("false recipes");
+		let path = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-store-false-recipes-{}", std::process::id()),
+		);
+		let (space, keys) = (rng.space_id(), SpaceKeys::new(0, rng.key()));
+		let storage = nibkeep_testkit::storage_key();
+		let log = crate::log_path(&path, space);
+		let mut stored =
+			StoredLog::open(&log, space, &keys, &storage, 3_600_000, []).expect("opens");
+		let now = millis_at("2026-12-31", 9, 0);
+		let (author, file) = (rng.signing_key(), rng.entity_id());
+		let note = noise("the note", 1_000);
+		let of = (Hash::of(&note), note.len() as u64);
+		let mut state = |stored: &mut StoredLog, gives: Vec<u8>| {
+			let recipe = Recipe::new(&[], [Piece::New(gives)]).expect("is one");
+			let value = Value::content_of(of.0, of.1);
+			let version = Statement::new(rng.statement_id(), file, CONTENT, value);
+			let encoded = Some(nibkeep_base::cbor::to_vec(&recipe));
+			let with = (vec![Operation::assert(version)], encoded);
+			(stored.commit_with_recipe(&author, &keys, with, now, &mut rng)).expect("commits");
+		};
+		for n in 0..20 {
+			state(&mut stored, noise(&format!("garbage {n}"), 1_000));
+		}
+		let mut left = 3_500;
+		let opened = stored.open_reading(&of.0, &keys, &mut left);
+		let read = opened.and_then(|mut reader| Ok(reader.read_to_end(&mut Vec::new())?));
+		assert!(read.is_err(), "none gives it");
+		assert_eq!(left, 500);
+		let mut left = 3_500;
+		assert!(!(stored.is_given_by_recipe(of, file, &keys, &mut left)).expect("reads"));
+		assert_eq!(left, 500);
+		// Where the limit lets each be read, the one that gives it is found among them.
+		state(&mut stored, note.clone());
+		let mut left = 21_000;
+		let mut read = Vec::new();
+		(stored.open_reading(&of.0, &keys, &mut left).expect("opens"))
+			.read_to_end(&mut read)
+			.expect("reads");
+		assert_eq!(read, note);
+		let mut left = 21_000;
+		assert!((stored.is_given_by_recipe(of, file, &keys, &mut left)).expect("reads"));
 		drop(stored);
 		let _ = std::fs::remove_dir_all(&path);
 	}
