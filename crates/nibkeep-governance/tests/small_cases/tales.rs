@@ -382,3 +382,22 @@ fn who_is_kept_out_through_groups_revokes_a_device_as_the_member_they_are() {
 		Tale { beginning, added }.first_ends_second(&groups::history(), (1, 2), &[0, 3]);
 	}
 }
+
+/// Listing a key once more for its member says nothing new, so nothing waits for it: a
+/// revocation by their other device, which has seen it, counts whatever else is undecided.
+#[test]
+fn a_key_listed_again_for_its_member_keeps_nothing_waiting() {
+	let sister = Person::Sister;
+	let mut beginning = shared(Role::Viewer, Role::Admin);
+	beginning.push((Key::Sisters, Act::List(Key::SistersNew, sister)));
+	Tale {
+		beginning,
+		added: vec![
+			(Key::Sisters, Act::Give(Person::Partner, Role::Admin), &[]),
+			(Key::Sisters, Act::Revoke(Key::Sisters), &[]),
+			(Key::Sisters, Act::List(Key::Sisters, sister), &[]),
+			(Key::SistersNew, Act::Revoke(Key::Sisters), &[2]),
+		],
+	}
+	.first_ends_second(&groups::history(), (3, 0), &[1, 2]);
+}

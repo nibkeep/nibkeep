@@ -1353,12 +1353,12 @@ pub(super) struct Person {
 }
 
 /// The person whose key `key` is at a change, from the space's own listings there, `direct`,
-/// each key's member, and the keys' members in the groups that routes reach, `through`, with
-/// `joins(key)` saying whether a key joins records, as one that is not revoked does. `None`
-/// if no listing names the key.
+/// each key's member, or all that it could have, and the keys' members in the groups that
+/// routes reach, `through`, with `joins(key)` saying whether a key joins records, as one that
+/// is not revoked does. `None` if no listing names the key.
 pub(super) fn person_of(
 	key: &KeyBytes,
-	direct: &BTreeMap<KeyBytes, EntityId>,
+	direct: &BTreeMap<KeyBytes, BTreeSet<EntityId>>,
 	through: &BTreeMap<KeyBytes, Vec<GroupMember>>,
 	mut joins: impl FnMut(&KeyBytes) -> bool,
 ) -> Option<Person> {
@@ -1369,10 +1369,8 @@ pub(super) fn person_of(
 		InGroup(SpaceId, EntityId),
 	}
 	let nodes_of = |key: &KeyBytes| -> Vec<Node> {
-		let mut nodes: Vec<Node> = direct
-			.get(key)
+		let mut nodes: Vec<Node> = (direct.get(key).into_iter().flatten())
 			.map(|&record| Node::Direct(record))
-			.into_iter()
 			.collect();
 		nodes.extend(
 			through
@@ -1419,7 +1417,7 @@ pub(super) fn person_of(
 		.collect();
 	let member = direct
 		.get(key)
-		.copied()
+		.and_then(|records| records.first().copied())
 		.or_else(|| direct_records.iter().next().copied())
 		.or_else(|| {
 			reached.iter().find_map(|node| match node {

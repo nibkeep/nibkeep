@@ -1369,28 +1369,25 @@ fn label(
 				continue;
 			}
 			let fact = &facts[index];
+			let is = |label: Label| {
+				let labels = &labels;
+				move |at: &usize| labels[*at] == label
+			};
 			// A key that a group in the space lists, by what the change knows, is listed.
 			let lists_itself = (fact.root && fact.lists(&fact.author))
 				|| members.is_some_and(|members| members.listed_through_groups(index));
 			// A listing by a code counts once a counting change that it builds on names the
 			// code, and every counting revocation of the code builds on it.
 			let by_code = codes.holds(index, &labels);
-			let listed_before = lists_itself
-				|| listings[index]
-					.iter()
-					.any(|&at| labels[at] == Label::Counts);
+			let listed_before = lists_itself || listings[index].iter().any(is(Label::Counts));
 			let listed = listed_before || by_code == CodeHolds::Yes;
 			let may_be_listed = lists_itself
 				|| by_code != CodeHolds::No
 				|| listings[index]
 					.iter()
 					.any(|&at| labels[at] != Label::SetAside);
-			let mut revoked = attackers[index]
-				.iter()
-				.any(|&at| labels[at] == Label::Counts);
-			let mut not_revoked = attackers[index]
-				.iter()
-				.all(|&at| labels[at] == Label::SetAside);
+			let mut revoked = attackers[index].iter().any(is(Label::Counts));
+			let mut not_revoked = attackers[index].iter().all(is(Label::SetAside));
 			// In a space with members, what the author's role allows, and the changes that
 			// lower that role without knowing of this one, which set it aside as revocations
 			// do. The first change is decided by its listing alone.
@@ -1407,6 +1404,7 @@ fn label(
 						Kept::Yes => {}
 						Kept::No => (revoked, not_revoked) = (true, false),
 						Kept::Undecided(_) => not_revoked = false,
+						Kept::Unsure => allowed = false,
 					},
 				}
 			}
