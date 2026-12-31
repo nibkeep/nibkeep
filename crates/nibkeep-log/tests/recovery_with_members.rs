@@ -393,3 +393,24 @@ fn a_code_that_a_revoked_device_names_gives_nobody_anything() {
 	assert!(!family.counts(&named));
 	gives_nothing(&mut family, (NEW, NEW + 1), &code);
 }
+
+#[test]
+fn a_device_that_a_code_lists_sees_a_claim_by_its_first_change() {
+	let mut family = Family::new("a claim seen by a code", FOUNDER);
+	let code = RecoveryCode::generate(&mut family.rng);
+	family.name_code(0, FOUNDER, &code);
+	let record = family.members[PARTNER];
+	let claiming = family.assert(record, fields::CLAIM, Value::Boolean(true));
+	let claim = family.commit(1, vec![claiming]);
+	family.sync(0, 1);
+	family.sync(1, NEW);
+	let listing = family.by_code(NEW, &code);
+	let listed = family.commit(NEW, listing);
+	family.sync_all();
+	assert!(family.counts(&claim) && family.counts(&listed));
+	for device in &family.devices {
+		let claims = (device.log.claims(&family.keys)).expect("reads the claims");
+		assert_eq!(claims.len(), 1);
+		assert_eq!(claims[0].seen, Some(listed.change.timestamp()));
+	}
+}

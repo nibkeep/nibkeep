@@ -12,6 +12,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::rc::Rc;
 
 use nibkeep_base::{EntityId, SpaceId};
@@ -673,24 +674,15 @@ impl<'a> Members<'a> {
 		if role == Role::Admin || role < Role::Editor {
 			return Some(role);
 		}
-		let mut deciding = Deciding {
-			facts: self.facts,
-			ancestors: self.ancestors,
-			counts: |fact: usize| match labels[fact] {
-				Label::Counts => Some(true),
-				Label::SetAside => Some(false),
-				Label::Undecided => None,
-			},
-			person_of: |fact: usize| match self.who(&self.facts[fact].author, fact, labels) {
-				_ if self.waits_for_code(fact, labels) => None,
-				Who::Undecided => None,
-				Who::Nobody => Some(None),
-				Who::Person(person) => Some(Some(person_records(&person))),
-			},
-		};
+		let mut deciding = self.deciding_claims(labels);
 		let order = self.facts[at].order.0;
 		for &claim in claims {
-			if !self.ancestors[at].contains(&claim) || !(deciding.counts)(claim)? {
+			// What withdraws the claim, or rejects it, has nothing by it, and waits for no more.
+			if !self.ancestors[at].contains(&claim)
+				|| deciding.withdraws(at, claim)
+				|| deciding.rejects(at, claim)
+				|| !(deciding.counts)(claim)?
+			{
 				continue;
 			}
 			let Some(claimant) = (deciding.person_of)(claim)? else {
@@ -718,6 +710,32 @@ impl<'a> Members<'a> {
 			}
 		}
 		Some(role)
+	}
+
+	/// How to decide claims, by what is decided of the facts.
+	fn deciding_claims<'m>(
+		&'m self,
+		labels: &'m [Label],
+	) -> Deciding<
+		'm,
+		impl FnMut(usize) -> Option<bool> + 'm,
+		impl FnMut(usize) -> Option<Option<Records>> + 'm,
+	> {
+		Deciding {
+			facts: self.facts,
+			ancestors: self.ancestors,
+			counts: |fact: usize| match labels[fact] {
+				Label::Counts => Some(true),
+				Label::SetAside => Some(false),
+				Label::Undecided => None,
+			},
+			person_of: |fact: usize| match self.who(&self.facts[fact].author, fact, labels) {
+				_ if self.waits_for_code(fact, labels) => None,
+				Who::Undecided => None,
+				Who::Nobody => Some(None),
+				Who::Person(person) => Some(Some(person_records(&person))),
+			},
+		}
 	}
 
 	/// Whether fact `at` does what a new admin by a claim cannot while they can only undo:
@@ -1472,41 +1490,38 @@ impl View {
 		view
 	}
 
-	/// The same, with what each counting claim to the admin role among `facts` gives, once
-	/// the view knows the groups the space follows, as whose a change is depends on them.
+	/// The same, with what each counting claim to the admin role among the facts of `space`
+	/// gives, once the view knows the groups the space follows, as whose a change is depends on
+	/// them. Whose each is, is found as when it was decided whether it counts.
 	#[must_use]
 	pub fn with_claims(
 		mut self,
-		facts: &[Fact],
+		(space, facts): (SpaceId, &[Fact]),
 		ancestors: &[BTreeSet<usize>],
 		counting: &BTreeSet<ChangeId>,
 	) -> Self {
 		if facts.iter().all(|fact| fact.claims.is_empty()) {
 			return self;
 		}
-		let empty = BTreeSet::new();
-		let claims = Deciding {
-			facts,
-			ancestors,
-			counts: |fact: usize| Some(counting.contains(&facts[fact].id)),
-			person_of: |fact: usize| {
-				let known = self.ancestors.get(&facts[fact].id).unwrap_or(&empty);
-				Some(
-					self.standing(&facts[fact].author, known, NOW, |_| true)
-						.map(|standing| {
-							standing
-								.direct
-								.iter()
-								.copied()
-								.chain([standing.member])
-								.collect()
-						}),
-				)
-			},
-		}
-		.effects()
-		.unwrap_or_default();
-		self.claims = claims;
+		let index: BTreeMap<ChangeId, usize> =
+			(facts.iter().enumerate().map(|(at, fact)| (fact.id, at))).collect();
+		let Ok(codes) = Codes::of(facts, &mut |earlier, later| {
+			Ok::<_, Infallible>(ancestors[index[&later]].contains(&index[&earlier]))
+		});
+		let labels: Vec<Label> = (facts.iter())
+			.map(|fact| {
+				if counting.contains(&fact.id) {
+					Label::Counts
+				} else {
+					Label::SetAside
+				}
+			})
+			.collect();
+		let never = BTreeSet::new();
+		let groups = (space, self.reach.as_ref());
+		let members = Members::new((facts, ancestors), &never, groups, &codes);
+		let claims = members.deciding_claims(&labels).effects();
+		self.claims = claims.unwrap_or_default();
 		self
 	}
 

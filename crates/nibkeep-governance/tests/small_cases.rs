@@ -636,8 +636,10 @@ fn codes_with_a_group(revoked: bool) -> Cases {
 }
 
 /// Claims to the admin role: made, seen, rejected and withdrawn, with `days` days from each
-/// change to the next.
-fn claims(days: u64, added: usize) -> Cases {
+/// change to the next. `seen` says whether an admin saw the first claim to begin with, so that
+/// where two steps take 30 days, one added change comes before the claim gives anything, and
+/// the next after.
+fn claims(days: u64, seen: bool, added: usize) -> Cases {
 	let mut moves = by(
 		&[Key::Desktop, Key::Partners, Key::Sisters],
 		&[
@@ -653,15 +655,15 @@ fn claims(days: u64, added: usize) -> Cases {
 	moves.push((Key::Sisters, Act::Claim(Person::Sister)));
 	let mut beginning = shared(Role::Editor, Role::Viewer);
 	beginning.push((Key::Partners, Act::Claim(Person::Partner)));
+	if seen {
+		beginning.push((Key::Desktop, Act::Pass));
+	}
 	for claim in 3..(beginning.len() + added) {
 		moves.push((Key::Desktop, Act::Reject(claim)));
 		moves.push((Key::Sisters, Act::Reject(claim)));
 		moves.push((Key::Desktop, Act::Withdraw(claim, Person::Partner)));
-		// A claimant withdraws a claim while it waits.
-		if days < 30 {
-			moves.push((Key::Partners, Act::Withdraw(claim, Person::Partner)));
-			moves.push((Key::Sisters, Act::Withdraw(claim, Person::Sister)));
-		}
+		moves.push((Key::Partners, Act::Withdraw(claim, Person::Partner)));
+		moves.push((Key::Sisters, Act::Withdraw(claim, Person::Sister)));
 		moves.push((Key::Sisters, Act::Withdraw(claim, Person::Partner)));
 	}
 	Cases {
@@ -785,9 +787,10 @@ fn every_kind(added: usize, one_in: u64) {
 		("a code that a revoked device names", dead_codes(false)),
 		("codes with a group", codes_with_a_group(false)),
 		("a revoked code with a group", codes_with_a_group(true)),
-		("claims at 16 days", claims(16, added)),
-		("claims at 31 days", claims(31, added)),
-		("claims at 61 days", claims(61, added)),
+		("claims at 16 days", claims(16, false, added)),
+		("a claim seen at 16 days", claims(16, true, added)),
+		("claims at 31 days", claims(31, false, added)),
+		("claims at 61 days", claims(61, false, added)),
 		("agents", agents(false)),
 		("an agent that is listed", agents(true)),
 		("choices", choices()),

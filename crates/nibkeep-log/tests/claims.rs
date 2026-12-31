@@ -545,6 +545,25 @@ fn a_claim_whose_claimant_withdraws_it_gives_nothing() {
 }
 
 #[test]
+fn a_claimant_withdraws_a_claim_that_took_effect() {
+	for days in [31, 61] {
+		let mut family = family("withdrawn late", &[OLGA, IVAN, VERA]);
+		let claim = family.claim(1);
+		family.sync(1, 2);
+		family.see(2, &claim);
+		family.sync(2, 1);
+		family.wait(days);
+		let statement = family.statement_of_on(1, &claim);
+		let record = family.members[IVAN];
+		let withdrawal = family.commit(1, vec![Operation::retract(record, [statement])]);
+		let as_admin = family.give_role(1, VERA, "viewer");
+		family.sync_among(&[1, 2]);
+		assert!(family.counts(&withdrawal), "after {days} days");
+		assert!(!family.counts(&as_admin), "after {days} days");
+	}
+}
+
+#[test]
 fn another_member_takes_nothing_of_a_claim_away_on_their_own_record() {
 	// Vera, an editor, and Nina, a viewer, each name Ivan's claim in a change on their own
 	// record, which is theirs to change: a retraction there, or an assertion there that

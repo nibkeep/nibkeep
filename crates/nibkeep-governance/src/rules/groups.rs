@@ -153,7 +153,11 @@ impl Followed {
 					})
 			},
 		);
-		let view = View::of(&facts, &ancestry, &counting).with_claims(&facts, &ancestry, &counting);
+		let view = View::of(&facts, &ancestry, &counting).with_claims(
+			(self.group, &facts),
+			&ancestry,
+			&counting,
+		);
 		let ai_agents = listings(&facts).ai_agents;
 		let mut decided = Decided {
 			view,

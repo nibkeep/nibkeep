@@ -701,7 +701,7 @@ impl Governance {
 		governance.view = ancestors.filter(|_| members).map(|ancestors| {
 			View::of(facts, ancestors, counting)
 				.with_reach(space, reach)
-				.with_claims(facts, ancestors, counting)
+				.with_claims((space, facts), ancestors, counting)
 		});
 		if let Some(view) = &governance.view {
 			governance.listed.extend(view.listed_through_groups_now());
