@@ -3834,6 +3834,69 @@ mod tests {
 	use super::*;
 	use crate::{NewLibrary, NewProtection};
 
+	/// Every history of five looks at what is asked of a file, a moment or about 30 days apart,
+	/// where any of them may find another number of copies, fewer in one way and more in another
+	/// too.
+	#[test]
+	fn no_copy_goes_by_fewer_needs_before_they_stood_for_30_days() {
+		const WINDOW: u64 = 30;
+		const LOOKS: u32 = 5;
+		let usual = Needs::FALLBACK;
+		let asked = [
+			None,
+			Some(Needs::CRITICAL),
+			Some(Needs {
+				copies: 2,
+				away: 2,
+				..usual
+			}),
+			Some(Needs {
+				copies: 1,
+				away: 0,
+				..usual
+			}),
+		];
+		let gaps = [1, WINDOW - 1, WINDOW, WINDOW + 1];
+		let ways = asked.len() * gaps.len();
+		for history in 0..ways.pow(LOOKS) {
+			let mut row = NeedsRow::default();
+			let mut at = 1_000;
+			// What each look found, and until when it is known to have been asked: what was
+			// usual before the first.
+			let mut found = vec![(usual, u64::MAX)];
+			let mut of_look = history;
+			for _ in 0..LOOKS {
+				let way = of_look % ways;
+				of_look /= ways;
+				at += gaps[way % gaps.len()];
+				let now = asked[way / gaps.len()];
+				row = row.after(now, Some(usual), (at, WINDOW));
+				let now = now.unwrap_or(usual);
+				let holds = (row.before).map_or(now, |(before, _)| now.strictest(before));
+				if let Some((_, until)) = found.last_mut() {
+					*until = at;
+				}
+				let of_late = (found.iter())
+					.filter(|(needs, until)| *needs != now && until + WINDOW > at)
+					.fold(now, |all, (needs, _)| all.strictest(*needs));
+				assert_eq!(
+					holds.strictest(of_late),
+					holds,
+					"{history}: too few at {at}"
+				);
+				// Nor does it ask for more than was ever asked, or once all has long been so.
+				let ever = (found.iter()).fold(now, |all, (needs, _)| all.strictest(*needs));
+				assert_eq!(holds.strictest(ever), ever, "{history}: too many at {at}");
+				let stood = (found.iter().rev()).take_while(|(needs, _)| *needs == now);
+				let changed = found.iter().rev().nth(stood.count());
+				if changed.is_none_or(|(_, until)| until + WINDOW <= at) {
+					assert_eq!(holds, now, "{history}: more than is asked at {at}");
+				}
+				found.push((now, u64::MAX));
+			}
+		}
+	}
+
 	/// A directory that goes when the test ends, also when it fails.
 	struct Removed(PathBuf);
 
