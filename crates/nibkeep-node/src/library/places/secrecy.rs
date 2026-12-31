@@ -230,7 +230,9 @@ fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Names {
 		if is_exception {
 			patterns::add(builder, line);
 		} else {
-			patterns::add(builder, &fold(line));
+			// A range such as `[Z-a]` holds more as it is spelled, and no name has an upper case.
+			patterns::add(builder, line);
+			patterns::add(builder, &fold(line).replace("[:upper:]", "[:lower:]"));
 		}
 	}
 	let turns: Result<_, _> = (turns.into_iter())
@@ -279,9 +281,9 @@ fn read_text(at: &Found) -> Option<String> {
 #[cfg(test)]
 mod tests {
 	use std::collections::BTreeSet;
-	use std::fmt::Write as _;
 	use std::fs;
 	use std::io::Write as _;
+	use std::path::PathBuf;
 	use std::process::{Command, Stdio};
 
 	use super::{Rules, could_expose, is_nibsecret, matcher, patterns};
@@ -371,6 +373,66 @@ mod tests {
 		assert!(taken_out.is_secret("sub/in/a.seed"));
 	}
 
+	/// A Git repository of a test, whose `.gitignore` files say what the test's lines are to.
+	struct LikeGit {
+		folder: PathBuf,
+	}
+
+	impl LikeGit {
+		/// `None` where there is no Git.
+		fn new(name: &str) -> Option<Self> {
+			if !nibkeep_testkit::has_git() {
+				return None;
+			}
+			let name = format!("nibkeep-node-like-git-{name}-{}", std::process::id());
+			let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+			fs::write(folder.join("no settings"), "").expect("writes");
+			let git = Self { folder };
+			let made = git.runs(&["init", "--quiet"]).wait_with_output();
+			assert!(made.expect("ends").status.success());
+			Some(git)
+		}
+
+		fn runs(&self, arguments: &[&str]) -> std::process::Child {
+			let mut git = Command::new("git");
+			git.args(["-c", "core.ignoreCase=false"])
+				.args(arguments)
+				.current_dir(&self.folder)
+				.env("GIT_CONFIG_GLOBAL", self.folder.join("no settings"))
+				.env("GIT_CONFIG_NOSYSTEM", "1")
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped());
+			git.spawn().expect("runs Git")
+		}
+
+		/// Fails unless Git ignores those of these paths that are said to be secret, by the
+		/// lines given, and no others; and unless these are more than `least`.
+		fn agrees(self, asked: &[(String, bool, String)], least: usize) {
+			let mut git = self.runs(&["check-ignore", "--no-index", "--stdin", "-z"]);
+			let mut to_git = git.stdin.take().expect("takes paths");
+			let paths: String =
+				(asked.iter()).fold(String::new(), |all, (path, ..)| all + path + "\0");
+			let writing = std::thread::spawn(move || to_git.write_all(paths.as_bytes()));
+			let answer = git.wait_with_output().expect("ends");
+			writing.join().expect("no panic").expect("takes the paths");
+			assert!(answer.status.success(), "{answer:?}");
+			let ignored = String::from_utf8(answer.stdout).expect("UTF-8");
+			let ignored: BTreeSet<&str> = ignored.split_terminator('\0').collect();
+			let (mut more, mut less) = (Vec::new(), Vec::new());
+			for (path, is_secret, lines) in asked {
+				match (is_secret, ignored.contains(path.as_str())) {
+					(true, false) => more.push((path, lines)),
+					(false, true) => less.push((path, lines)),
+					_ => {}
+				}
+			}
+			assert!(more.is_empty(), "secret, and not ignored: {more:#?}");
+			assert!(less.is_empty(), "ignored, and not secret: {less:#?}");
+			assert!(ignored.len() > least, "{}", ignored.len());
+			fs::remove_dir_all(&self.folder).expect("removes");
+		}
+	}
+
 	/// Every pair of these lines in a folder, and each of these alone in a folder below it, make
 	/// secret what the same lines make Git ignore.
 	#[test]
@@ -392,33 +454,16 @@ mod tests {
 			"{c}",
 			"in/{b.a,c}",
 		];
-		if !nibkeep_testkit::has_git() {
+		let Some(git) = LikeGit::new("pairs") else {
 			return;
-		}
-		let name = format!("nibkeep-node-nibsecret-like-git-{}", std::process::id());
-		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
-		let config = folder.join("no settings");
-		fs::write(&config, "").expect("writes");
-		let git = |arguments: &[&str]| {
-			let mut git = Command::new("git");
-			git.args(["-c", "core.ignoreCase=false"])
-				.args(arguments)
-				.current_dir(&folder)
-				.env("GIT_CONFIG_GLOBAL", &config)
-				.env("GIT_CONFIG_NOSYSTEM", "1")
-				.stdin(Stdio::piped())
-				.stdout(Stdio::piped());
-			git.spawn().expect("runs Git")
 		};
-		let made = git(&["init", "--quiet"]).wait_with_output().expect("ends");
-		assert!(made.status.success(), "{made:?}");
-		let (mut asked, mut secret) = (String::new(), BTreeSet::new());
+		let mut asked = Vec::new();
 		let mut case = 0;
 		for first in LINES {
 			for last in LINES {
 				for below in BELOW {
 					let lines = format!("{first}\n{last}\n");
-					let at = folder.join(case.to_string());
+					let at = git.folder.join(case.to_string());
 					fs::create_dir_all(at.join("in")).expect("makes the folder");
 					fs::write(at.join(".gitignore"), &lines).expect("writes");
 					let mut files = vec![("", lines.as_str())];
@@ -428,34 +473,59 @@ mod tests {
 					}
 					let rules = rules(&files);
 					for path in PATHS {
-						let _ = write!(asked, "{case}/{path}\0");
-						if rules.is_secret(path) {
-							secret.insert(format!("{case}/{path}: {lines:?}, in: {below:?}"));
-						}
+						let by = format!("{lines:?}, in: {below:?}");
+						asked.push((format!("{case}/{path}"), rules.is_secret(path), by));
 					}
 					case += 1;
 				}
 			}
 		}
-		let mut git = git(&["check-ignore", "--no-index", "--stdin", "-z"]);
-		let mut to_git = git.stdin.take().expect("takes paths");
-		let writing = std::thread::spawn(move || to_git.write_all(asked.as_bytes()));
-		let answer = git.wait_with_output().expect("ends");
-		writing.join().expect("no panic").expect("takes the paths");
-		assert!(answer.status.success(), "{answer:?}");
-		let ignored = String::from_utf8(answer.stdout).expect("UTF-8");
-		let ignored: BTreeSet<&str> = ignored.split_terminator('\0').collect();
-		let paths: BTreeSet<&str> = (secret.iter())
-			.filter_map(|case| Some(case.split_once(": ")?.0))
-			.collect();
-		let more: Vec<&String> = (secret.iter())
-			.filter(|case| !(case.split_once(": ")).is_some_and(|(path, _)| ignored.contains(path)))
-			.collect();
-		let less: Vec<&&str> = ignored.difference(&paths).collect();
-		assert!(more.is_empty(), "secret, and not ignored: {more:#?}");
-		assert!(less.is_empty(), "ignored, and not secret: {less:#?}");
-		assert!(ignored.len() > 1_000, "{}", ignored.len());
-		fs::remove_dir_all(&folder).expect("removes");
+		git.agrees(&asked, 1_000);
+	}
+
+	/// Each of these lines alone makes secret what it makes Git ignore.
+	#[test]
+	fn a_line_names_what_it_names_to_git() {
+		const LINES: &str = concat!(
+			"[[:alpha:]].a|[[:digit:]].a|[^[:alpha:]].a|[![:alpha:]].a|[[:lower:]x].a|",
+			"[[:space:]].a|[[:punct:]].a|[[:alnum:]_].a|[[:xdigit:]].a|[[:nope:]].a|",
+			"[:alpha:].a|[[:alpha:].a|[a-c].a|[!b].a|[^b].a|[]b].a|[!]b].a|[b-].a|[-b].a|",
+			"[c-a].a|[\\]b].a|[!\\]b].a|[b\\-x].a|[\\-x].a|[\\^].a|[\\!].a|[\\^!].a|[Z-\\]].a|",
+			"[Z-a].a|[+-0].a|[--1].a|[\\[:].a|[[:].a|[:]|[[:alpha:]-].a|[[:alpha:]-z].a|",
+			"[!-~].a|[\\\\].a|[a\\|[a-|[a-c-x].a|[[:graph:]].a|[[:print:]].a|[[:blank:]].a|",
+			"[[:cntrl:]].a|[!!].a|[!^].a|[^!b].a|[\\b].a|[b.a|b[.a|b.a]|[].a|[]|\\!b.a|\\#b.a|",
+			"\\b.a|b\\.a|b.a\\|\\*.a|\\?.a|?.a|??.a|b?a|b.a\\ |b*a|*b*|b**a|**b.a|**|**/b.a|",
+			"in/**/b.a|in**b.a|in/*.a|in/?.a|i[n]/b.a|in[/]b.a|in\\/b.a|in//b.a|./b.a|",
+			"in/../b.a|/|//|/in|/in/|\\{c}|{c\\}|[{]c}|[[:alpha:]{].a|b.a\t| b.a|\\ b.a|b.a\r|",
+			"in/***|***/b.a|/**/b.a|/*/b.a|*/b.a|*/|**/|[*].a|[?].a|[[]*|[é].a|é.a|[à-ü].a|"
+		);
+		const PATHS: &str = concat!(
+			"b.a|x.a|1.a|_.a|-.a|].a|:.a|[.a|\\.a|!b.a|#b.a|{.a|é.a|ba|bxa|bb.a|c|{c}|[b.a|",
+			"b[.a|b.a]|b.a | b.a|in/b.a|in/x.a|in/deep/b.a|in/deep/c|inb.a|inxb.a|out/b.a|",
+			"out/in/b.a| .a|p]|!.a|^.a|#.a|+.a|c.a|"
+		);
+		let Some(git) = LikeGit::new("lines") else {
+			return;
+		};
+		let mut asked = Vec::new();
+		for (case, line) in LINES.split_terminator('|').enumerate() {
+			let lines = format!("{line}\n");
+			let at = git.folder.join(case.to_string());
+			fs::create_dir_all(&at).expect("makes the folder");
+			fs::write(at.join(".gitignore"), &lines).expect("writes");
+			let rules = rules(&[("", &lines)]);
+			for path in PATHS.split_terminator('|') {
+				asked.push((
+					format!("{case}/{path}"),
+					rules.is_secret(path),
+					lines.clone(),
+				));
+			}
+		}
+		git.agrees(&asked, 400);
+		// In the lines of secret names, the case of a letter says nothing.
+		let upper = self::rules(&[("", "[[:upper:]].a\n")]);
+		assert!(upper.is_secret("b.a") && upper.is_secret("B.a") && !upper.is_secret("1.a"));
 	}
 
 	#[test]
