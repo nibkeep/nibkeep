@@ -52,6 +52,11 @@ impl Going {
 		self.sealed.contains(sealed)
 	}
 
+	/// Whether it takes the payload of a change.
+	pub(super) fn takes_change(&self, change: ChangeId) -> bool {
+		self.changes.contains(&change)
+	}
+
 	/// Whether it takes a statement.
 	pub(super) fn takes_statement(&self, statement: StatementId) -> bool {
 		self.statements.contains(&statement)
@@ -317,13 +322,15 @@ impl StoredLog {
 			}
 			Ok(())
 		};
-		let aside = self.stated_aside()?;
-		for content in &contents {
-			for stated in self.postings().holding(content)? {
-				touch(stated.statement.entity, &stated.statement.field)?;
-			}
-			for (entity, field) in aside.get(content).into_iter().flatten() {
-				touch(*entity, field)?;
+		if !contents.is_empty() {
+			let aside = self.stated_aside()?;
+			for content in &contents {
+				for stated in self.postings().holding(content)? {
+					touch(stated.statement.entity, &stated.statement.field)?;
+				}
+				for (_, entity, field) in aside.get(content).into_iter().flatten() {
+					touch(*entity, field)?;
+				}
 			}
 		}
 		// Those too that lose a version whose content stays, as something else states it.
@@ -332,6 +339,13 @@ impl StoredLog {
 				&& stated.statement.value.as_content().is_some()
 			{
 				touch(stated.statement.entity, &stated.statement.field)?;
+			}
+		}
+		for change in &going.changes {
+			if self.log.is_set_aside(*change)? {
+				for (_, entity, field) in self.contents_said_by(*change, &*self.known_keys()?)? {
+					touch(entity, &field)?;
+				}
 			}
 		}
 		Ok(files)

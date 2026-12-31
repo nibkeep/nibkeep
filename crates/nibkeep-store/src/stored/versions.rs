@@ -586,34 +586,51 @@ impl StoredLog {
 				.iter()
 				.filter_map(|content| aside.get(content))
 				.flatten();
-			if !files.any(|(of, by)| *of == entity && by == field) {
+			if !files.any(|(change, of, by)| {
+				*of == entity
+					&& by == field
+					&& !going.is_some_and(|going| going.takes_change(*change))
+			}) {
 				return Ok(false);
 			}
 		}
 		Ok(true)
 	}
 
-	/// The contents that the changes which are set aside state, each with the entities that they
-	/// state it of, and the fields.
+	/// The contents that the changes which are set aside state, each with these changes, the
+	/// entities that they state it of, and the fields.
 	pub(super) fn stated_aside(&self) -> Result<Arc<StatedAside>, StoreError> {
 		if let Some(aside) = self.file().stated_aside() {
 			return Ok(aside);
 		}
 		let (mut aside, keys) = (StatedAside::new(), self.known_keys()?);
 		for change in self.log.history().set_aside()? {
-			let payload = said_by(&self.log, change, &keys)?;
-			for operation in payload.iter().flat_map(Payload::all_operations) {
-				if let Operation::Assert { statement, .. } = operation
-					&& let Some(content) = statement.value.as_content()
-				{
-					let of = (statement.entity, statement.field.clone());
-					aside.entry(content).or_default().push(of);
-				}
+			for (content, entity, field) in self.contents_said_by(change, &keys)? {
+				(aside.entry(content).or_default()).push((change, entity, field));
 			}
 		}
 		let aside = Arc::new(aside);
 		self.file().keep_stated_aside(&aside);
 		Ok(aside)
+	}
+
+	/// The contents that a change states, counting or not, each with the entity and the field
+	/// that it states it of: none if the replica cannot read what it says.
+	pub(super) fn contents_said_by(
+		&self,
+		change: ChangeId,
+		keys: &SpaceKeys,
+	) -> Result<Vec<(Hash, EntityId, FieldName)>, StoreError> {
+		let payload = said_by(&self.log, change, keys)?;
+		let operations = payload.iter().flat_map(Payload::all_operations);
+		let stated = operations.filter_map(|operation| match operation {
+			Operation::Assert { statement, .. } => {
+				let content = statement.value.as_content()?;
+				Some((content, statement.entity, statement.field.clone()))
+			}
+			_ => None,
+		});
+		Ok(stated.collect())
 	}
 
 	/// Whether the replica holds every content that a recipe names.

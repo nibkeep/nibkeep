@@ -461,6 +461,13 @@ impl Packs<'_> {
 		if files.is_empty() && packs.is_empty() {
 			return Ok(false);
 		}
+		// Of a file too that only a change which is set aside states it of: a recipe may name it.
+		let aside = self.stored.stated_aside()?;
+		for (_, entity, field) in held_for.iter().filter_map(|held| aside.get(held)).flatten() {
+			if *field == CONTENT {
+				files.insert(*entity);
+			}
+		}
 		for file in files {
 			if self.named(file)?.may_name(content) {
 				return Ok(false);

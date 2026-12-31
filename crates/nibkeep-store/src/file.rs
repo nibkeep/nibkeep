@@ -531,9 +531,9 @@ pub struct LogFile {
 	aside: RefCell<Option<Arc<StatedAside>>>,
 }
 
-/// The contents that the changes which are set aside state, each with the entities that they
-/// state it of, and the fields.
-pub(crate) type StatedAside = BTreeMap<Hash, Vec<(EntityId, FieldName)>>;
+/// The contents that the changes which are set aside state, each with these changes, the
+/// entities that they state it of, and the fields.
+pub(crate) type StatedAside = BTreeMap<Hash, Vec<(ChangeId, EntityId, FieldName)>>;
 
 impl std::fmt::Debug for LogFile {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -2728,7 +2728,9 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
-		self.aside.take();
+		if status == Status::SetAside || History::status(self, id)? == Some(Status::SetAside) {
+			self.aside.take();
+		}
 		let payload_hash = match payload {
 			Some(_) => None,
 			None => Some(self.payload_hash_of(n)?),
@@ -2769,7 +2771,10 @@ impl History for LogFile {
 		let Some(n) = self.number_of(id)? else {
 			return Ok(());
 		};
-		self.forget_read();
+		self.rows.forget();
+		if History::status(self, id)? == Some(Status::SetAside) {
+			self.aside.take();
+		}
 		self.write(
 			"UPDATE changes SET payload = NULL, payload_hash = ?2, recipe_hash = ?3, key = NULL,
 				status = CASE status WHEN 3 THEN 3 ELSE 2 END WHERE n = ?1",
