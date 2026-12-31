@@ -74,7 +74,7 @@ impl Library {
 		Ok(claims)
 	}
 
-	/// What a claim gives a member of a shared space now, by the latest wall clock time the
+	/// What a claim gives a member of a shared space now, by the last wall clock time the
 	/// library was given, if it makes them an admin.
 	pub(crate) fn claim_now(
 		&self,

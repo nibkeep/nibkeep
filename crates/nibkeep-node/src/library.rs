@@ -142,10 +142,10 @@ pub struct Library {
 	/// and the list of plain files are closed (technical design: drives without a journal).
 	#[expect(dead_code, reason = "held for what it does as it goes")]
 	pub(crate) in_use: Option<in_use::InUse>,
-	/// The latest wall clock time, in milliseconds, that the library was given: the
-	/// computer's when it opened, and each one that a change or a sync was given since. What a
-	/// claim to the admin role gives now depends on it. It never dates a change: a clock that
-	/// was ahead stays in it until the library closes.
+	/// The last wall clock time, in milliseconds, that the library was given: the
+	/// computer's when it opened, or the one that the last change or sync was given since, so
+	/// that a clock put right counts from then on. What a claim to the admin role gives now
+	/// depends on it. It never dates a change, which has the time that its caller gives.
 	pub(crate) wall: std::cell::Cell<u64>,
 	/// For each space, the state mark and the wall clock at which this replica last brought
 	/// its account of the space up to date ([`accounts`]).
@@ -1736,9 +1736,9 @@ impl Library {
 }
 
 impl Library {
-	/// Notes a wall clock time that the library was given, if it is the latest.
+	/// Notes a wall clock time that the library was given.
 	pub(crate) fn observe_wall(&self, wall_millis: u64) {
-		self.wall.set(self.wall.get().max(wall_millis));
+		self.wall.set(wall_millis);
 	}
 }
 

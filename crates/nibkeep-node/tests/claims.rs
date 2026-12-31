@@ -11,15 +11,15 @@
 
 use crate::common::{invite_member, now, sync_in_memory, user_library};
 use nibkeep_base::SpaceId;
-use nibkeep_node::{Library, MemberRole, NodeError};
+use nibkeep_node::{Library, MemberRole, NodeError, Syncing};
 use nibkeep_testkit::TestRng;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const DAY: u64 = 86_400_000;
 
-/// The computer's clock, in milliseconds. What a claim gives now goes by the latest wall clock
-/// time a library was given, the computer's when it opened among them, so the family's days
-/// start from it: from a fixed date, the computer's clock would one day pass them.
+/// The computer's clock, in milliseconds. What a claim gives now goes by the last wall clock
+/// time a library was given, the computer's until the first, so the family's days start from
+/// it: from a fixed date, the computer's clock would one day pass them.
 fn computer_clock() -> u64 {
 	let since = SystemTime::now()
 		.duration_since(UNIX_EPOCH)
@@ -279,4 +279,31 @@ fn a_settled_claim_is_rejected_no_more() {
 		family.ada.reject_claim(space, bea, at, &mut rng),
 		Err(NodeError::NoClaim(_))
 	));
+}
+
+/// A clock that was ahead by months counts no more once a library is given the right time.
+#[test]
+fn a_clock_put_right_settles_no_claim() {
+	let mut rng = TestRng::new("a clock put right");
+	let mut family = Family::new(&mut rng);
+	let space = family.space;
+	let at = family.at;
+	family
+		.bea
+		.claim_admin(space, at, &mut rng)
+		.expect("Bea claims");
+	family.sync_bea_and_cal();
+	family.sync_bea_and_cal();
+	family.at = sync_once(&mut family.ada, &mut family.bea, family.at);
+	let ahead = family.at + 90 * DAY;
+	for library in [&mut family.ada, &mut family.bea] {
+		drop(Syncing::new(library, &|| ahead));
+	}
+	let role = |family: &Family| family.bea.own_role(space).expect("reads");
+	assert_eq!(role(&family), MemberRole::Admin);
+	let at = family.at;
+	drop(Syncing::new(&mut family.bea, &|| at));
+	assert_eq!(role(&family), MemberRole::Editor);
+	let bea = family.ada.find_member(space, "Bea").expect("a member");
+	(family.ada.reject_claim(space, bea, at, &mut rng)).expect("Ada rejects it in time");
 }
