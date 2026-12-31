@@ -315,12 +315,10 @@ fn agreed(devices: &[Device], list: EntityId) -> Vec<EntityId> {
 
 #[test]
 fn a_move_neither_brings_back_what_another_device_deletes_nor_loses_what_it_inserts() {
+	// Each of the phone and the laptop has nine moves: any of the three items, to any of the
+	// three places.
 	for (case, phones, laptops) in (0..4).flat_map(|case| {
-		(0..9).flat_map(move |phones| {
-			(0..9)
-				.step_by(4)
-				.map(move |laptops| (case, phones, laptops))
-		})
+		(0..9).flat_map(move |phones| (0..9).map(move |laptops| (case, phones, laptops)))
 	}) {
 		let mut shared = shared_list("three devices", 3);
 		let (rng, key, list) = (&mut shared.rng, &shared.key, shared.list);
