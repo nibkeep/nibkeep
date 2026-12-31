@@ -383,17 +383,16 @@ pub(super) fn takes(
 			let (_, key) = blob;
 			let held = self::row(db, row.id, &key)?;
 			let part = held.map_or(0, |held| held.written);
-			// No sealed blob is empty.
-			if offer.size == 0
-				|| part > offer.size
-				|| held.is_some_and(|held| held.whole && held.size != offer.size)
+			let size = offer.size.get();
+			if part > size
+				|| held.is_some_and(|held| held.whole && held.size != size)
 				|| hidden(db, mailbox, log, Hide::Blob, &key)?
 				|| !keyed(db, mailbox, (log, row.id), &key)?
 			{
 				taken.push(None);
 				continue;
 			}
-			let rest = offer.size - part;
+			let rest = size - part;
 			let whole = held.filter(|held| held.whole);
 			let counts = whole.map_or(rest, |held| held.label_counts(offer.kept));
 			let fits = planned.saturating_add(counts) <= allowed
@@ -462,14 +461,14 @@ impl Transfer<'_> {
 	/// another wrote, nor gives the blob a size or a label. Of a blob that is whole, it takes
 	/// the label.
 	fn begin(&self, db: &Connection, now: u64) -> rusqlite::Result<Option<Step>> {
-		if self.offer.size == 0 || !self.taken(db, now)? {
+		if !self.taken(db, now)? {
 			return Ok(Some(Step::Stop(false)));
 		}
 		match self::row(db, self.row, &self.key)? {
 			Some(held) if held.whole => {
 				return Ok(Some(Step::Stop(self.label(db, held, now)?)));
 			}
-			Some(held) if held.written != self.at || held.written > self.offer.size => {
+			Some(held) if held.written != self.at || held.written > self.offer.size.get() => {
 				return Ok(Some(Step::Stop(false)));
 			}
 			Some(_) => {}
@@ -482,7 +481,7 @@ impl Transfer<'_> {
 				.execute(params![
 					self.row,
 					self.key,
-					self.offer.size,
+					self.offer.size.get(),
 					self.offer.kept,
 					now
 				])?;
@@ -545,12 +544,12 @@ impl Transfer<'_> {
 				return Ok(Step::Stop(false));
 			}
 		}
-		if self.at == self.offer.size {
+		if self.at == self.offer.size.get() {
 			return Ok(Step::Check);
 		}
 		let limit = self.store.settings().upload;
 		let allowed = super::store::may_still_upload(db, &mailbox, payer, (limit, now))?;
-		let next = SLICE.min(self.offer.size - self.at).min(allowed);
+		let next = SLICE.min(self.offer.size.get() - self.at).min(allowed);
 		if next == 0 {
 			return Ok(Step::Stop(false));
 		}

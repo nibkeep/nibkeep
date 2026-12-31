@@ -64,8 +64,8 @@ use nibkeep_time::Timestamp;
 use rusqlite::Connection;
 use rusqlite::types::Value;
 
-use crate::folder;
 use crate::store::wrapped;
+use crate::{folder, sized};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -1064,7 +1064,7 @@ impl Uploaded {
 	fn offer(&self) -> MailboxOffer {
 		MailboxOffer {
 			sealed: self.blob_key.0,
-			size: self.blob.len() as u64,
+			size: sized(self.blob.len() as u64),
 			kept: true,
 		}
 	}

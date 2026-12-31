@@ -26,7 +26,7 @@ use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Timestamp;
 
-use crate::folder;
+use crate::{folder, sized};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -342,7 +342,7 @@ where
 	note("wanted", format!("{:?}", wanted.contains(&sealed)));
 	let offer = MailboxOffer {
 		sealed,
-		size: f.blob.len() as u64,
+		size: sized(f.blob.len() as u64),
 		kept: true,
 	};
 	note(
@@ -385,7 +385,7 @@ where
 		});
 	note("sent", format!("{sent:?}"));
 	// Held whole, it is taken for its label alone.
-	for (size, kept) in [(offer.size, false), (offer.size, true), (1, true)] {
+	for (size, kept) in [(offer.size, false), (offer.size, true), (sized(1), true)] {
 		let offer = MailboxOffer {
 			size,
 			kept,
@@ -407,7 +407,7 @@ where
 				&listed_one,
 				f.space,
 				&offer,
-				offer.size,
+				offer.size.get(),
 				&mut std::io::empty()
 			)
 		),
@@ -564,7 +564,7 @@ where
 	);
 	let offer = MailboxOffer {
 		sealed: late,
-		size: 10,
+		size: sized(10),
 		kept: false,
 	};
 	note(

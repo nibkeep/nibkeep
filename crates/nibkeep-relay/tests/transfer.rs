@@ -13,8 +13,8 @@ use nibkeep_relay::mailbox::{
 use nibkeep_relay::testing::mailboxes;
 use nibkeep_sync::mailbox::{Caller, MailboxOffer, Mailboxes, Plan};
 
-use crate::folder;
 use crate::store::{World, wrapped};
+use crate::{folder, sized};
 
 /// Bytes as lowercase hexadecimal, as the folders name blobs.
 fn hex(bytes: &[u8]) -> String {
@@ -35,7 +35,7 @@ impl World {
 			.expect("receives");
 		let offer = MailboxOffer {
 			sealed,
-			size: bytes.len() as u64,
+			size: sized(bytes.len() as u64),
 			kept: true,
 		};
 		let mut rest = &bytes[..upto];
@@ -101,7 +101,7 @@ fn takes_from(store: &MailboxStore, caller: &Caller, world: &World, sealed: Hash
 	assert!(wanted.contains(&sealed));
 	let offer = MailboxOffer {
 		sealed,
-		size: 50_000,
+		size: sized(50_000),
 		kept: true,
 	};
 	store

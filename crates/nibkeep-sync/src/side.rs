@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::num::NonZeroU64;
 
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
@@ -12,11 +13,11 @@ use crate::session::Peer;
 use crate::{BlobBytes, Challenge, Holder, Holding, Listed, SyncError};
 
 /// A blob offered through `nibkeep/blob/1` or to a mailbox: its sealed hash and whole size,
-/// and, to a mailbox, whether it is to keep it.
+/// which holds a tag at least, and, to a mailbox, whether it is to keep it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Offered {
 	pub(crate) sealed: Hash,
-	pub(crate) size: u64,
+	pub(crate) size: NonZeroU64,
 	/// `Some` in an offer to a mailbox: whether it keeps the blob until an order releases
 	/// it, or for 30 days at most.
 	pub(crate) kept: Option<bool>,
@@ -311,7 +312,7 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		};
 		let offers: Vec<(Hash, u64)> = offers
 			.iter()
-			.map(|offer| (offer.sealed, offer.size))
+			.map(|offer| (offer.sealed, offer.size.get()))
 			.collect();
 		self.holder
 			.takes_blobs(space, peer, &offers)
@@ -326,7 +327,7 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		bytes: &mut dyn Read,
 	) -> Result<bool, SyncError> {
 		self.holder
-			.receive_blob_from(space, offer.sealed, (offer.size, offset), bytes)
+			.receive_blob_from(space, offer.sealed, (offer.size.get(), offset), bytes)
 			.map_err(SyncError::holder)
 	}
 

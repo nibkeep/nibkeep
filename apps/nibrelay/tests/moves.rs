@@ -2,6 +2,7 @@
 //! one to another relay, and delete one: `nibrelay` with `--bucket` takes whole blobs there
 //! as it runs, and refuses to start where its settings leave blobs out of reach.
 
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -78,7 +79,7 @@ fn fill(name: &str, folder: &Path, sizes: &[usize]) -> Filled {
 			.expect("receives");
 		let offer = MailboxOffer {
 			sealed,
-			size: size as u64,
+			size: NonZeroU64::new(size as u64).expect("no blob is empty"),
 			kept: true,
 		};
 		let mut rest = &bytes[..];

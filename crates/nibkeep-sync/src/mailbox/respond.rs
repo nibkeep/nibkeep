@@ -3,6 +3,7 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
+use std::num::NonZeroU64;
 use std::time::Instant;
 
 use nibkeep_base::cbor::{self, ToCbor, Value};
@@ -115,8 +116,8 @@ pub type Decided<T> = Result<T, Refusal>;
 pub struct MailboxOffer {
 	/// Its sealed hash.
 	pub sealed: Hash,
-	/// Its whole size, in bytes.
-	pub size: u64,
+	/// Its whole size, in bytes: a tag's at least, so none is empty.
+	pub size: NonZeroU64,
 	/// Whether it is a kept file; else a temporary one.
 	pub kept: bool,
 }
