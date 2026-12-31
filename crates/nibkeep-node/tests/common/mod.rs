@@ -7,6 +7,7 @@ pub(crate) mod copies;
 pub(crate) mod devices;
 pub(crate) mod holders;
 pub(crate) mod in_process;
+pub(crate) mod infected;
 pub(crate) mod kinds;
 pub(crate) mod mailboxes;
 pub(crate) mod place_rounds;

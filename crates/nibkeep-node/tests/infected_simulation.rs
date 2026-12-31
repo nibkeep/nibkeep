@@ -49,10 +49,10 @@ use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::PathBuf;
 
-use crate::common::in_process::{Pipe, pipes, settle};
+use crate::common::in_process::{Pipe, settle};
+use crate::common::infected::{Infected, MadeUp, sync_infected};
 use crate::common::kinds::{self, Kinds};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
@@ -60,13 +60,10 @@ use nibkeep_base::cbor::{self, ToCbor as _};
 use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
 use nibkeep_crypto::{
-	DecryptionKey, Ed25519SigningKey, Key, KeyId, PassphraseParams, ShortKey, SigningKey,
-	VerifyingKey,
+	DecryptionKey, Ed25519SigningKey, Key, KeyId, PassphraseParams, SigningKey, VerifyingKey,
 };
-use nibkeep_governance::{RecoveryListing, SealedSecretsKey};
-use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
-};
+use nibkeep_governance::SealedSecretsKey;
+use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys};
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
 	Access, Caller, MOST_IN_ORDER, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
@@ -81,7 +78,7 @@ use nibkeep_std::{
 	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, FOLDER, FOLDER_PLACE, FOUND_ON, MODIFIED,
 	ON_DEVICE, ORIGIN, ORIGIN_OF, PATH, PLACE_MODE, PLACE_OF, SIZE,
 };
-use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer, Range};
+use nibkeep_sync::{Challenge, Holder, Holding, Peer, Range};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -1975,48 +1972,19 @@ impl Run {
 			..
 		} = self;
 		let honest = &mut honest[device].library;
-		let (mut infected_end, mut honest_end) = pipes(infected.endpoint(), honest.endpoint());
-		let now = move || at;
-		let known = honest.checkout_contents().expect("reads");
-		let infected_known = infected.checkout_contents().expect("reads");
-		let (by_infected, by_honest) = std::thread::scope(|scope| {
-			let by_infected = scope.spawn(|| {
-				let mut holder = Infected {
-					syncing: Syncing::new(infected, &now),
-					space,
-					forged,
-					withholding: &withheld[device],
-				};
-				let synced = if initiates {
-					nibkeep_sync::initiate(&mut infected_end, &mut holder)
-				} else {
-					nibkeep_sync::respond(&mut infected_end, &mut holder)
-				};
-				drop(holder);
-				drop(infected_end);
-				synced
-			});
-			let mut syncing = Syncing::new(honest, &now);
-			let synced = if initiates {
-				nibkeep_sync::respond(&mut honest_end, &mut syncing)
-			} else {
-				nibkeep_sync::initiate(&mut honest_end, &mut syncing)
-			};
-			drop(syncing);
-			drop(honest_end);
-			(by_infected.join().expect("the infected device ran"), synced)
-		});
+		let made = made_up(space, forged, &withheld[device]);
+		let (_, by_infected, by_honest) = sync_infected((infected, &made), honest, initiates, at);
 		let settled = by_honest
 			.as_ref()
-			.map(|synced| settle(honest, synced, &known, (at, device)));
-		if let Ok(synced) = by_infected {
-			let _ = settle(infected, &synced, &infected_known, (at, 2));
+			.map(|(synced, known)| settle(honest, synced, known, (at, device)));
+		if let Ok((synced, known)) = by_infected {
+			let _ = settle(infected, &synced, &known, (at, 2));
 		}
 		// A device hears one it counts as revoked that would stay by revoking back those that
 		// revoked it, such as the infected device's key revoked by another that it listed for
 		// itself: it sends it nothing, unless that one's revocation by the infected device's
 		// key came, and it counts it no longer.
-		let sent_nothing = by_honest.as_ref().is_ok_and(|synced| {
+		let sent_nothing = by_honest.as_ref().is_ok_and(|(synced, _)| {
 			synced.spaces.iter().all(|space| {
 				space.sent.changes == 0 && space.sent.keys == 0 && space.sent.blobs == 0
 			})
@@ -3081,12 +3049,8 @@ impl Run {
 			.reach_mailbox(mail.relay.endpoint(), &AT.parse().expect("an address"))
 			.expect("reaches the relay");
 		let now = || at;
-		let mut holder = Infected {
-			syncing: Syncing::new(infected, &now),
-			space: personal,
-			forged,
-			withholding: &withheld,
-		};
+		let made = made_up(personal, forged, &withheld);
+		let mut holder = Infected::new(Syncing::new(infected, &now), &made);
 		let session = match &token {
 			Some(token) => MailboxSession::open(&mut pipe, &holder, token),
 			None => MailboxSession::hello(&mut pipe, &holder, mailbox),
@@ -3576,210 +3540,19 @@ fn where_they_differ(left: &str, right: &str) -> (String, String) {
 	(cut(left), cut(right))
 }
 
-/// A sync as the infected device runs it: with its library's keys, holding what its library
-/// holds and what it made up, and sending all of it.
-struct Infected<'a> {
-	syncing: Syncing<'a>,
+/// What the infected device made up in `space`, with the changes of its library that it sends
+/// without their payloads.
+fn made_up<'a>(
 	space: SpaceId,
 	forged: &'a [Forged],
-	/// The changes it sends without their payloads.
-	withholding: &'a BTreeSet<ChangeId>,
-}
-
-impl Holder for Infected<'_> {
-	type Error = NodeError;
-
-	fn short_key(&self) -> nibkeep_crypto::ShortKey {
-		self.syncing.short_key()
-	}
-
-	fn sign_ed25519(
-		&self,
-		context: &'static str,
-		message: &[u8],
-	) -> nibkeep_crypto::Ed25519Signature {
-		self.syncing.sign_ed25519(context, message)
-	}
-
-	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, NodeError> {
-		self.syncing.spaces_with(peer)
-	}
-
-	fn introductions(&self, peer: &[u8; 32]) -> Result<Vec<RecoveryListing>, NodeError> {
-		self.syncing.introductions(peer)
-	}
-
-	fn introduced(
-		&mut self,
-		peer: &ShortKey,
-		listings: &[RecoveryListing],
-	) -> Result<(), NodeError> {
-		self.syncing.introduced(peer, listings)
-	}
-
-	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), NodeError> {
-		self.syncing.agreed(peer, spaces)
-	}
-
-	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
-		self.syncing.drafts(space, id)
-	}
-
-	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, NodeError> {
-		self.syncing.receive_drafts(space, record)
-	}
-
-	fn prepare(&mut self, space: SpaceId) -> Result<(), NodeError> {
-		self.syncing.prepare(space)
-	}
-
-	fn holdings(&self, space: SpaceId) -> Result<Vec<Holding>, NodeError> {
-		let mut holdings = self.syncing.holdings(space)?;
-		if space == self.space {
-			let held: BTreeSet<ChangeId> = holdings
-				.iter()
-				.filter_map(|holding| match holding {
-					Holding::Change { id, .. } => Some(*id),
-					_ => None,
-				})
-				.collect();
-			let forged = self
-				.forged
-				.iter()
-				.filter(|forged| !held.contains(&forged.parcel.id()));
-			holdings.extend(forged.map(|forged| Holding::Change {
-				id: forged.parcel.id(),
-				millis: forged.parcel.change.timestamp().millis(),
-				depth: forged.depth,
-				complete: forged.parcel.payload.is_some() && !forged.parcel.keys.is_empty(),
-			}));
-		}
-		Ok(holdings)
-	}
-
-	fn sends(&self, space: SpaceId, peer: &Peer, holding: &Holding) -> Result<bool, NodeError> {
-		if let Holding::Change { id, .. } = holding
-			&& self.forged.iter().any(|forged| forged.parcel.id() == *id)
-		{
-			return Ok(true);
-		}
-		self.syncing.sends(space, peer, holding)
-	}
-
-	fn wanted_blobs(
-		&mut self,
-		space: SpaceId,
-		peer: &Peer,
-		asked: &BTreeSet<Hash>,
-		most: usize,
-	) -> Result<Vec<Hash>, NodeError> {
-		self.syncing.wanted_blobs(space, peer, asked, most)
-	}
-
-	fn sends_blobs(&self, space: SpaceId, peer: &Peer) -> Result<bool, NodeError> {
-		self.syncing.sends_blobs(space, peer)
-	}
-
-	fn challenges(&mut self, space: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, NodeError> {
-		self.syncing.challenges(space, peer)
-	}
-
-	fn proved(
-		&mut self,
-		space: SpaceId,
-		peer: &ShortKey,
-		challenges: &[Challenge],
-		answers: &[Option<[u8; 32]>],
-	) -> Result<(), NodeError> {
-		self.syncing.proved(space, peer, challenges, answers)
-	}
-
-	fn prove(
-		&mut self,
-		space: SpaceId,
-		peer: &ShortKey,
-		challenges: &[Challenge],
-	) -> Result<Vec<Option<[u8; 32]>>, NodeError> {
-		self.syncing.prove(space, peer, challenges)
-	}
-
-	fn parcel(
-		&self,
-		space: SpaceId,
-		peer: &Peer,
-		id: ChangeId,
-	) -> Result<Option<Parcel>, NodeError> {
-		if let Some(forged) = self.forged.iter().find(|forged| forged.parcel.id() == id) {
-			return Ok(Some(forged.parcel.clone()));
-		}
-		let mut parcel = self.syncing.parcel(space, peer, id)?;
-		if self.withholding.contains(&id)
-			&& let Some(parcel) = &mut parcel
-		{
-			parcel.payload = None;
-		}
-		Ok(parcel)
-	}
-
-	fn blob(
-		&self,
-		space: SpaceId,
-		sealed: &Hash,
-	) -> Result<Option<(u64, BlobBytes<'_>)>, NodeError> {
-		self.syncing.blob(space, sealed)
-	}
-
-	fn receive_change(
-		&mut self,
-		space: SpaceId,
-		peer: &Peer,
-		parcel: Parcel,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_change(space, peer, parcel)
-	}
-
-	fn receive_record_key(
-		&mut self,
-		space: SpaceId,
-		statement: StatementId,
-		key: WrappedKey,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_record_key(space, statement, key)
-	}
-
-	fn receive_blob_key(
-		&mut self,
-		space: SpaceId,
-		sealed: Hash,
-		key: WrappedBlobKey,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_blob_key(space, sealed, key)
-	}
-
-	fn receive_blob(
-		&mut self,
-		space: SpaceId,
-		sealed: Hash,
-		size: u64,
-		bytes: &mut dyn Read,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_blob(space, sealed, size, bytes)
-	}
-
-	fn account(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
-		self.syncing.account(space, id)
-	}
-
-	fn receive_account(&mut self, space: SpaceId, page: Vec<u8>) -> Result<bool, NodeError> {
-		self.syncing.receive_account(space, page)
-	}
-
-	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), NodeError> {
-		self.syncing.finish_space(space, blobs_follow)
-	}
-
-	fn pause(&mut self) -> Result<(), NodeError> {
-		self.syncing.pause()
+	withheld: &'a BTreeSet<ChangeId>,
+) -> MadeUp<'a> {
+	MadeUp {
+		changes: (forged.iter())
+			.map(|forged| (space, &forged.parcel, forged.depth))
+			.collect(),
+		withheld: Some(withheld),
+		..MadeUp::default()
 	}
 }
 
