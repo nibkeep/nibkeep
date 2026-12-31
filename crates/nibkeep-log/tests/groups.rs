@@ -795,6 +795,36 @@ fn a_removed_members_own_anchor_keeps_nothing() {
 }
 
 #[test]
+fn an_anchor_that_ends_its_own_author_takes_no_other_with_it() {
+	let mut families = Families::new("ending oneself", &[MOTHER, SON, FATHER]);
+	families.invite(Which::Group, 0, 1, EDITOR);
+	families.invite(Which::Group, 0, 2, EDITOR);
+	families.add_group(0, EDITOR);
+	families.agree(0);
+	families.anchor(0);
+	families.sync_all();
+	// The household leaves, which the son reads and anchors himself, and the father does not
+	// know as he anchors what he has.
+	families.withdraw(0);
+	families.sync(Which::Group, 0, 1);
+	let ending_himself = families.anchor(1);
+	let other = families.anchor(2);
+	families.sync_all();
+	assert!(!families.counts(&ending_himself));
+	assert!(families.counts(&other));
+	let caption = families.caption(2, "until an anchor counts");
+	families.sync_all();
+	assert!(families.counts(&caption));
+	// The mother is in the space herself: hers says that the household left.
+	families.anchor(0);
+	families.sync_all();
+	let after = families.caption(2, "after");
+	families.sync_all();
+	assert!(!families.counts(&after));
+	assert!(families.counts(&caption) && families.counts(&other));
+}
+
+#[test]
 fn what_a_group_sets_aside_once_the_space_knows_why_gave_nothing() {
 	let mut families = Families::new("gave nothing", &[MOTHER, SON, GRANDMA, FATHER, COUSIN]);
 	families.invite(Which::Group, 0, 3, ADMIN);

@@ -24,6 +24,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::sync::Arc;
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
 
@@ -232,8 +233,16 @@ impl Decided {
 	}
 }
 
-/// What a space's change knows of each group: the group's changes, with their ancestors.
-pub(super) type Knowledge = BTreeMap<SpaceId, BTreeSet<ChangeId>>;
+/// Some changes of each group, with their ancestors, as anchors name them.
+type Named = BTreeMap<SpaceId, BTreeSet<ChangeId>>;
+
+/// For each group, some of its changes, with their ancestors, and what its rules decide among
+/// them.
+type Groups = BTreeMap<SpaceId, (BTreeSet<ChangeId>, Arc<Decided>)>;
+
+/// What a space's change knows of each group: the group's changes, with their ancestors, and
+/// what the group's rules decide of them and of the others that the space's anchors name.
+pub(super) type Knowledge = Groups;
 
 /// A key's member in a group that the routes from a space reach at a change, with the member's
 /// role there by the group changes that the change knows.
@@ -437,7 +446,7 @@ pub struct Reach {
 	/// For each governing change of the space that anchors, what it knows of each group by
 	/// its own anchors: the changes it names, with their ancestors; `None` if it names a
 	/// change that the replica holds of no group it follows, so that it cannot count yet.
-	knows: BTreeMap<ChangeId, Option<Knowledge>>,
+	knows: BTreeMap<ChangeId, Option<Named>>,
 	/// The space's records of groups, by the governing changes that make them, counting or
 	/// not, in their order: the group, the statement that adds it, and the change.
 	records: Records,
@@ -449,7 +458,10 @@ pub struct Reach {
 	in_groups: InGroups,
 	/// For each group, the changes that the counting anchors name, with their ancestors, and
 	/// what its rules decide among them.
-	groups: BTreeMap<SpaceId, (BTreeSet<ChangeId>, Decided)>,
+	groups: Groups,
+	/// The same for each anchor that is not taken to count and that names a change that none of
+	/// those does, as if it alone were taken too: whether it counts hangs on what it names.
+	apart: BTreeMap<ChangeId, Groups>,
 	/// The keys of the replicas of each group that a record in the space names, whose
 	/// changes the space takes: those its governing changes list, counting or not, but AI
 	/// agents'.
@@ -469,7 +481,7 @@ type Records = BTreeMap<EntityId, Vec<(GroupRef, StatementId, ChangeId)>>;
 
 /// What each group's rules decide among the changes that anchors name, by the group and those
 /// changes, kept while a space's changes are decided.
-pub(super) type DecidedGroups = BTreeMap<(SpaceId, BTreeSet<ChangeId>), Decided>;
+pub(super) type DecidedGroups = BTreeMap<(SpaceId, BTreeSet<ChangeId>), Arc<Decided>>;
 
 impl Reach {
 	/// What the space's governing changes `facts`, each building on those `ancestors` names,
@@ -495,7 +507,8 @@ impl Reach {
 			ancestors: BTreeMap::new(),
 			counting: BTreeSet::new(),
 			in_groups: InGroups::new(),
-			groups: BTreeMap::new(),
+			groups: Groups::new(),
+			apart: BTreeMap::new(),
 			known_keys: BTreeSet::new(),
 			roots: following
 				.iter()
@@ -521,7 +534,7 @@ impl Reach {
 			if fact.anchors.is_empty() {
 				continue;
 			}
-			let mut knows: Option<Knowledge> = Some(BTreeMap::new());
+			let mut knows: Option<Named> = Some(Named::new());
 			for anchor in &fact.anchors {
 				let named = following
 					.get(&anchor.group)
@@ -652,7 +665,7 @@ impl Reach {
 		following: &BTreeMap<SpaceId, Followed>,
 		decided: &mut DecidedGroups,
 	) {
-		let mut named: BTreeMap<SpaceId, BTreeSet<ChangeId>> = BTreeMap::new();
+		let mut named = Named::new();
 		for anchor in &counting {
 			if let Some(Some(knows)) = self.knows.get(anchor) {
 				for (group, changes) in knows {
@@ -660,17 +673,34 @@ impl Reach {
 				}
 			}
 		}
-		self.groups = named
-			.into_iter()
-			.filter_map(|(group, known)| {
-				let followed = following.get(&group)?;
-				let found = decided
-					.entry((group, known.clone()))
-					.or_insert_with(|| followed.decide_among(&known))
-					.clone();
-				Some((group, (known, found)))
+		let mut decide = |named: Named| -> Groups {
+			(named.into_iter())
+				.filter_map(|(group, known)| {
+					let followed = following.get(&group)?;
+					let found = decided
+						.entry((group, known.clone()))
+						.or_insert_with(|| Arc::new(followed.decide_among(&known)));
+					Some((group, (known, Arc::clone(found))))
+				})
+				.collect()
+		};
+		self.apart = (self.knows.iter())
+			.filter(|(anchor, _)| !counting.contains(anchor))
+			.filter_map(|(anchor, knows)| {
+				let names_more = |(group, changes): (&SpaceId, &BTreeSet<ChangeId>)| {
+					!(named.get(group)).is_some_and(|named| changes.is_subset(named))
+				};
+				let knows = knows
+					.as_ref()
+					.filter(|knows| knows.iter().any(names_more))?;
+				let mut named = named.clone();
+				for (group, changes) in knows {
+					named.entry(*group).or_default().extend(changes);
+				}
+				Some((*anchor, decide(named)))
 			})
 			.collect();
+		self.groups = decide(named);
 		self.counting = counting;
 	}
 
@@ -678,7 +708,7 @@ impl Reach {
 	/// the same groups, decided alike, and the same records of groups.
 	#[must_use]
 	pub fn gives_same(&self, other: &Self) -> bool {
-		let named = |reach: &Self| -> Vec<(ChangeId, Option<Knowledge>)> {
+		let named = |reach: &Self| -> Vec<(ChangeId, Option<Named>)> {
 			reach
 				.counting
 				.iter()
@@ -703,39 +733,30 @@ impl Reach {
 		&self.known_keys
 	}
 
-	/// Whether a key is an AI agent's in a group: it counts in the space only where it is
-	/// listed itself.
-	fn is_ai_agent_in(&self, group: &SpaceId, key: &KeyBytes) -> bool {
-		self.groups
-			.get(group)
-			.is_some_and(|(_, decided)| decided.ai_agents.contains(key))
-	}
-
 	/// What a change knows of the groups, if it builds on the governing changes `known` of the
 	/// space, and is `own` itself if it is one: what the counting anchors among them name, and
-	/// what `own` names if it anchors.
+	/// what `own` names if it anchors, as the group's rules decide it if `own` counts.
 	pub fn knowledge<'k>(
 		&self,
 		known: impl IntoIterator<Item = &'k ChangeId>,
 		own: Option<ChangeId>,
 	) -> Knowledge {
-		let mut knowledge = Knowledge::new();
-		let mut add = |anchor: &ChangeId| {
-			if let Some(Some(knows)) = self.knows.get(anchor) {
+		let mut named = Named::new();
+		let counting = (known.into_iter().copied()).filter(|anchor| self.counting.contains(anchor));
+		for anchor in counting.chain(own) {
+			if let Some(Some(knows)) = self.knows.get(&anchor) {
 				for (group, changes) in knows {
-					knowledge.entry(*group).or_default().extend(changes);
+					named.entry(*group).or_default().extend(changes);
 				}
 			}
-		};
-		for anchor in known {
-			if self.counting.contains(anchor) {
-				add(anchor);
-			}
 		}
-		if let Some(own) = own {
-			add(&own);
-		}
-		knowledge
+		let groups = (own.and_then(|own| self.apart.get(&own))).unwrap_or(&self.groups);
+		(named.into_iter())
+			.filter_map(|(group, known)| {
+				let (_, decided) = groups.get(&group)?;
+				Some((group, (known, Arc::clone(decided))))
+			})
+			.collect()
 	}
 
 	/// The groups in the space at a change whose knowledge is `knowledge`, with their records
@@ -760,9 +781,7 @@ impl Reach {
 			if self.roots.get(&group.group).copied().flatten() != Some(group.root) {
 				continue;
 			}
-			let (Some(known), Some((_, decided))) =
-				(knowledge.get(&group.group), self.groups.get(&group.group))
-			else {
+			let Some((known, decided)) = knowledge.get(&group.group) else {
 				continue;
 			};
 			let joining = Joining {
@@ -852,8 +871,7 @@ impl Reach {
 		let (order, hops) = self.walk(
 			tops.iter().map(|top| top.group),
 			|container, record, makings| {
-				let known = knowledge.get(&container)?;
-				let (_, decided) = self.groups.get(&container)?;
+				let (known, decided) = knowledge.get(&container)?;
 				let root = self.roots.get(&container).copied().flatten()?;
 				let (inner, addition, _) = makings.iter().find(|(.., change)| {
 					known.contains(change) && decided.makings.contains(change)
@@ -861,8 +879,7 @@ impl Reach {
 				if self.roots.get(&inner.group).copied().flatten() != Some(inner.root) {
 					return None;
 				}
-				let (group_known, (_, group_decided)) =
-					(knowledge.get(&inner.group)?, self.groups.get(&inner.group)?);
+				let (group_known, group_decided) = knowledge.get(&inner.group)?;
 				let joining = Joining {
 					space: container,
 					root,
@@ -878,13 +895,11 @@ impl Reach {
 		);
 		let mut listed: BTreeMap<KeyBytes, Vec<GroupMember>> = BTreeMap::new();
 		for group in order {
-			let (Some(known), Some((_, decided))) =
-				(knowledge.get(&group), self.groups.get(&group))
-			else {
+			let Some((known, decided)) = knowledge.get(&group) else {
 				continue;
 			};
 			for (key, member) in decided.view.listed_among(known) {
-				if self.is_ai_agent_in(&group, &key) || decided.revokes(&key, known) {
+				if decided.ai_agents.contains(&key) || decided.revokes(&key, known) {
 					continue;
 				}
 				let role = decided.view.role(member, known, |_| false).0;
@@ -902,11 +917,7 @@ impl Reach {
 	/// group, revokes a key: it is ended in the space on every path.
 	#[must_use]
 	pub fn revoked(&self, key: &KeyBytes, knowledge: &Knowledge) -> bool {
-		knowledge.iter().any(|(group, known)| {
-			self.groups
-				.get(group)
-				.is_some_and(|(_, decided)| decided.revokes(key, known))
-		})
+		(knowledge.values()).any(|(known, decided)| decided.revokes(key, known))
 	}
 
 	/// The group changes that the counting anchors name and a change whose knowledge is
@@ -923,7 +934,7 @@ impl Reach {
 		knowledge: &Knowledge,
 	) -> Vec<Lowering> {
 		let empty = BTreeSet::new();
-		let known_of = |group: &SpaceId| knowledge.get(group).unwrap_or(&empty);
+		let known_of = |group: &SpaceId| knowledge.get(group).map_or(&empty, |(known, _)| known);
 		let mut lowerings = Vec::new();
 		for (group, (_, decided)) in &self.groups {
 			let known = known_of(group);
@@ -1222,11 +1233,9 @@ impl Reach {
 	/// whose role allows changing them.
 	#[must_use]
 	pub fn is_listed_record(&self, entity: &EntityId, knowledge: &Knowledge) -> bool {
-		knowledge.iter().any(|(group, known)| {
-			self.groups.get(group).is_some_and(|(_, decided)| {
-				let keys: Vec<KeyBytes> = decided.view.listed_any_among(known).collect();
-				key_records(self.space, &keys).any(|record| record == *entity)
-			})
+		knowledge.values().any(|(known, decided)| {
+			let keys: Vec<KeyBytes> = decided.view.listed_any_among(known).collect();
+			key_records(self.space, &keys).any(|record| record == *entity)
 		})
 	}
 }

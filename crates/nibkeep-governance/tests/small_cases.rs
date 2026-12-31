@@ -741,14 +741,14 @@ fn with_a_group() -> Cases {
 		.map(|last| Act::Group(GroupAct::Anchor(last)))
 		.collect();
 	let mut moves = by(&[Key::Desktop], &anchors);
-	// The group's members name what they knew while they were in it.
+	// The group's members name what they did or know of it, also what ends themselves there.
 	let named = |changes: &[usize]| -> Vec<Act> {
 		(changes.iter())
 			.map(|&last| Act::Group(GroupAct::Anchor(last)))
 			.collect()
 	};
 	moves.extend(by(&[Key::Partners], &named(&[1, 2, 3, 4, 6, 7])));
-	moves.extend(by(&[Key::Sisters], &named(&[1, 2, 4, 7])));
+	moves.extend(by(&[Key::Sisters], &named(&[1, 2, 3, 4, 6, 7])));
 	moves.extend(by(
 		&[Key::Desktop, Key::Partners, Key::Sisters],
 		&[
