@@ -996,7 +996,7 @@ fn commits_leave_out_the_library_git_repositories_and_what_nibignore_names() {
 }
 
 /// Rules of ignored files, each with its folder.
-const RULES: [(&str, &str); 4] = [
+const RULES: [(&str, &str); 5] = [
 	(
 		"",
 		"*.log\n!keep.log\nbuild/\n/root-only.txt\ndocs/**/*.tmp\n**/cache\na?c.txt\n[ab]*.bak\n\\#hash.txt\nspaced\\ \n",
@@ -1008,10 +1008,14 @@ const RULES: [(&str, &str); 4] = [
 		"\u{feff}first.txt\r\n*.CASE\r\nout/\n!out/kept.txt\n[!a]z.txt\nÅ*.txt\n",
 	),
 	("only/", "**\n!*/\n!*.txt\n"),
+	(
+		"braces/",
+		"{one}.txt\n{two,three}.txt\nopen{\nclose}*\n\\{kept}\n[{a]z\n[{b}*.txt\n[!}]{c\n!\ntail  \n",
+	),
 ];
 
 /// The files that they speak of.
-const FILES: [&str; 42] = [
+const FILES: [&str; 57] = [
 	"keep.log",
 	"other.log",
 	"build/out.o",
@@ -1054,15 +1058,28 @@ const FILES: [&str; 42] = [
 	"only/a.txt",
 	"only/deep/er/b.txt",
 	"only/deep/er/b.bin",
+	"braces/one.txt",
+	"braces/{one}.txt",
+	"braces/two.txt",
+	"braces/{two,three}.txt",
+	"braces/open",
+	"braces/open{",
+	"braces/close}.txt",
+	"braces/close.txt",
+	"braces/{kept}",
+	"braces/{z",
+	"braces/az",
+	"braces/bz",
+	"braces/a{c",
+	"braces/}{c",
+	"braces/tail",
 ];
 
 #[test]
 fn nibignore_leaves_out_what_git_would_and_nothing_else() {
-	let Ok(version) = std::process::Command::new("git").arg("--version").output() else {
-		eprintln!("Git is not installed: skipped");
+	if !nibkeep_testkit::has_git() {
 		return;
-	};
-	assert!(version.status.success());
+	}
 	let tree_root = scratch("nibignore like git, place");
 	let git_root = scratch("nibignore like git, git");
 	for (folder, rule) in RULES {

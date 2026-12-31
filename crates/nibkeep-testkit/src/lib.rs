@@ -212,6 +212,22 @@ pub fn allow_more_open_files() {
 	}
 }
 
+/// Whether Git is there for a test that compares with it. Tests on CI never do without it.
+///
+/// # Panics
+///
+/// Panics if it is not there and `CI` is set, as CI services set it.
+#[must_use]
+pub fn has_git() -> bool {
+	let has_git = (std::process::Command::new("git").arg("--version").output())
+		.is_ok_and(|output| output.status.success());
+	if !has_git {
+		assert!(std::env::var_os("CI").is_none(), "Git is not installed");
+		eprintln!("Git is not installed: skipped");
+	}
+	has_git
+}
+
 /// An empty directory of its own for a test, called `name`, under
 /// [`test_directory`]`(default)`: whatever an earlier run left there is deleted.
 ///

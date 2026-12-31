@@ -25,6 +25,7 @@ mod on_demand;
 mod own;
 mod pace;
 pub(super) mod paths;
+mod patterns;
 mod repositories;
 mod resolve;
 mod saves;

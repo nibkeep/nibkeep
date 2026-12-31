@@ -11,6 +11,7 @@ use std::io::Read;
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
 
+use super::patterns;
 use super::walk::{Found, FoundKind, look, open_found};
 
 /// The name of the files that say which other files are secret.
@@ -138,7 +139,7 @@ impl Rules {
 			let text = read_text(at);
 			files.push((
 				folder,
-				matcher(text.as_deref().unwrap_or(EVERYTHING).lines()),
+				matcher(patterns::lines(text.as_deref().unwrap_or(EVERYTHING))),
 			));
 		}
 		// The deepest first, as a folder's file speaks before those above it.
@@ -202,28 +203,13 @@ impl Rules {
 /// secret while it holds `was`: unless it has all the lines that it had, in their order, and
 /// what is new are only lines that name what is secret, and no exception, as `!name`.
 pub(crate) fn could_expose(was: &str, becomes: &str) -> bool {
-	let mut left = patterns(was).peekable();
-	for line in patterns(becomes) {
+	let mut left = patterns::lines(was).peekable();
+	for line in patterns::lines(becomes) {
 		if left.next_if_eq(&line).is_none() && line.starts_with('!') {
 			return true;
 		}
 	}
 	left.next().is_some()
-}
-
-/// The lines of a `.nibsecret` file that say something: neither empty nor comments, without
-/// the spaces at their ends, but for one that a backslash keeps, as Git reads them.
-fn patterns(text: &str) -> impl Iterator<Item = &str> {
-	text.lines()
-		.filter(|line| !line.starts_with('#'))
-		.map(|line| {
-			if line.ends_with("\\ ") {
-				line
-			} else {
-				line.trim_end()
-			}
-		})
-		.filter(|line| !line.is_empty())
 }
 
 /// A matcher of the lines given, relative to the folder they are for. Lines that make no
@@ -241,12 +227,11 @@ fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Names {
 		let Some((_, builder)) = turns.last_mut() else {
 			continue;
 		};
-		// A line that is no pattern says nothing, as Git skips it.
-		let _ = if is_exception {
-			builder.add_line(None, line)
+		if is_exception {
+			patterns::add(builder, line);
 		} else {
-			builder.add_line(None, &fold(line))
-		};
+			patterns::add(builder, &fold(line));
+		}
 	}
 	let turns: Result<_, _> = (turns.into_iter())
 		.map(|(is_exception, builder)| {
@@ -264,7 +249,7 @@ fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Names {
 /// What matches every path.
 fn everything() -> Turn {
 	let mut builder = GitignoreBuilder::new("");
-	let _ = builder.add_line(None, EVERYTHING);
+	patterns::add(&mut builder, EVERYTHING);
 	Turn {
 		is_exception: false,
 		names: builder.build().unwrap_or_else(|_| unreachable!()),
@@ -299,13 +284,13 @@ mod tests {
 	use std::io::Write as _;
 	use std::process::{Command, Stdio};
 
-	use super::{Rules, could_expose, is_nibsecret, matcher};
+	use super::{Rules, could_expose, is_nibsecret, matcher, patterns};
 
 	/// The rules of `.nibsecret` files, each by its folder and its lines, the deepest first.
 	fn rules(files: &[(&str, &str)]) -> Rules {
 		Rules {
 			files: (files.iter())
-				.map(|(folder, lines)| ((*folder).to_owned(), matcher(lines.lines())))
+				.map(|(folder, lines)| ((*folder).to_owned(), matcher(patterns::lines(lines))))
 				.collect(),
 			..Rules::built_in()
 		}
@@ -316,7 +301,7 @@ mod tests {
 		let was = "# Ours\n!a.key2\n*.key2\n\nname\\ \n";
 		for becomes in [
 			was,
-			"!a.key2\r\n*.key2  \nname\\ ",
+			"\u{feff}!a.key2\r\n*.key2  \nname\\   ",
 			"*.pass\n!a.key2\n*.seed\n*.key2\nname\\ \n\\!odd\n #\n",
 		] {
 			assert!(!could_expose(was, becomes), "{becomes:?}");
@@ -324,6 +309,7 @@ mod tests {
 		for becomes in [
 			"",
 			"!a.key2\n*.key2\nname\\\n",
+			"!a.key2\n*.key2\t\nname\\ \n",
 			"*.key2\n!a.key2\nname\\ \n",
 			"!a.key2\n*.key2\nname\\ \n!b.key2\n",
 			"!a.key2\n!a.key2\n*.key2\nname\\ \n",
@@ -389,12 +375,12 @@ mod tests {
 	/// secret what the same lines make Git ignore.
 	#[test]
 	fn secret_is_what_git_would_ignore_by_the_same_lines() {
-		const LINES: [&str; 15] = [
+		const LINES: [&str; 19] = [
 			"*.a", "!*.a", "*", "!*", "in", "in/", "!in/", "in/*", "in/b.a", "!in/b.a", "!b.a",
-			"/b.a", "**/deep/", "in/**", "!in/deep",
+			"/b.a", "**/deep/", "in/**", "!in/deep", "!", "{c}", "{b.a,c}", "[{b]*",
 		];
 		const BELOW: [&str; 6] = ["", "!b.a", "*.a", "!deep/", "deep", "!*"];
-		const PATHS: [&str; 8] = [
+		const PATHS: [&str; 10] = [
 			"b.a",
 			"c.a",
 			"c",
@@ -403,9 +389,10 @@ mod tests {
 			"in/deep/b.a",
 			"in/deep/c",
 			"out/in/b.a",
+			"{c}",
+			"in/{b.a,c}",
 		];
-		if Command::new("git").arg("--version").output().is_err() {
-			eprintln!("Git is not installed: skipped");
+		if !nibkeep_testkit::has_git() {
 			return;
 		}
 		let name = format!("nibkeep-node-nibsecret-like-git-{}", std::process::id());

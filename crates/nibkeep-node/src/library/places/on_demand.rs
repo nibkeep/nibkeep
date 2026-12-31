@@ -646,7 +646,8 @@ mod tests {
 	#[cfg(windows)]
 	#[test]
 	fn a_change_noted_shortly_before_a_look_may_have_come_after_it() {
-		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), "changed since");
+		let name = format!("nibkeep-node-changed-since-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
 		std::fs::write(folder.join("a.txt"), "a").expect("writes");
 		let found = look(&folder.join("a.txt")).expect("is there");
 		let changed = nibkeep_drives::changed_at(&found.on_disk).expect("NTFS says when");
