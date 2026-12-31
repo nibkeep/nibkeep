@@ -1281,9 +1281,11 @@ impl<'a> Members<'a> {
 			.iter()
 			.filter(|lowering| !kept_by_first_anchors(lowering))
 			.collect();
-		// A person kept out by what the fact builds on has no path through a group.
+		// A person kept out by what the fact builds on has no path through a group. Whoever has
+		// none anyway waits for nothing that says whether they are.
 		let through = match self.kept_out(&person, at, labels) {
-			Some(false) => through.filter(|_| !person.members.is_empty()),
+			_ if person.members.is_empty() => None,
+			Some(false) => through,
 			Some(true) => None,
 			None => {
 				paths.push(Kept::Undecided);

@@ -311,3 +311,33 @@ fn what_lowers_a_group_does_not_come_before_what_its_member_does_as_an_admin() {
 	}
 	.first_ends_second(&groups::history(), (2, 0), &[3, 4, 5]);
 }
+
+/// An admin who was removed, and what they did without knowing it: a change that says to keep
+/// them out through groups, and that waits for others, keeps nothing of theirs, as it ends
+/// only paths through a group, and theirs is their own record.
+#[test]
+fn what_keeps_somebody_out_through_groups_keeps_nothing_that_a_removal_ends() {
+	let (partner, sister) = (Person::Partner, Person::Sister);
+	let keeps_out = Act::Group(GroupAct::KeepOut(Key::Partners, true));
+	let added: Vec<(Key, Act, &'static [usize])> = vec![
+		(Key::SistersNew, Act::List(Key::Sisters, sister), &[]),
+		(Key::SistersNew, Act::List(Key::Sisters, sister), &[]),
+		(Key::Sisters, Act::Revoke(Key::SistersNew), &[0]),
+		(Key::Sisters, Act::Revoke(Key::SistersNew), &[1]),
+		(Key::Sisters, keeps_out, &[0]),
+		(Key::Desktop, Act::Give(partner, Role::None), &[4]),
+		(Key::Partners, Act::Give(sister, Role::Admin), &[4]),
+	];
+	let listed = (Key::Sisters, Act::List(Key::SistersNew, sister));
+	let mut alone = shared(Role::Admin, Role::Admin);
+	alone.push(listed);
+	let mut in_a_group = groups::beginning();
+	in_a_group.push((Key::Desktop, Act::Invite(Key::Partners, Role::Admin)));
+	in_a_group.push((Key::Desktop, Act::Invite(Key::Sisters, Role::Admin)));
+	in_a_group.push(listed);
+	for (name, beginning) in [("in a group", in_a_group), ("alone", alone)] {
+		println!("{name}");
+		let added = added.clone();
+		Tale { beginning, added }.first_ends_second(&groups::history(), (5, 6), &[0, 1, 2, 3, 4]);
+	}
+}
