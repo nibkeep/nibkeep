@@ -1095,9 +1095,11 @@ pub fn decide<E>(
 	};
 	// What each group's rules decide among the changes that the anchors name, found once.
 	let mut decided = BTreeMap::new();
+	// The anchors that count for nothing in a round, as their authors wrote many more.
+	let mut left_out = BTreeSet::new();
 	if let Some((reach, following)) = &mut reach {
 		let deciding = reach.could_decide();
-		reach.assume(deciding, following, &mut decided);
+		left_out = reach.take(deciding, following, &mut decided);
 	}
 	// Those that could never count, in a space with members.
 	let never = ancestors.map_or_default(|ancestors| {
@@ -1137,6 +1139,7 @@ pub fn decide<E>(
 		// Changes that would leave the space without a direct admin are set aside, one at a
 		// time, and the rest decided again.
 		let mut refused: BTreeSet<usize> = not_taken.union(&never).copied().collect();
+		refused.extend((0..facts.len()).filter(|&at| left_out.contains(&facts[at].id)));
 		let labels = loop {
 			let labels = label(
 				facts,
@@ -1163,7 +1166,7 @@ pub fn decide<E>(
 		if let Some((reach, following)) = &mut reach
 			&& let Some(taken) = next_deciding(facts, reach, &counting, round, &mut not_taken)
 		{
-			reach.assume(taken, following, &mut decided);
+			left_out = reach.take(taken, following, &mut decided);
 			continue;
 		}
 		return Ok(counting);

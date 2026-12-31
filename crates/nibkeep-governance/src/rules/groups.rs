@@ -461,7 +461,10 @@ pub struct Reach {
 	groups: Groups,
 	/// The same for each anchor that is not taken to count and that names a change that none of
 	/// those does, as if it alone were taken too: whether it counts hangs on what it names.
+	/// Only while the space's changes are decided ([`Reach::take`]).
 	apart: BTreeMap<ChangeId, Groups>,
+	/// The anchors of each author, in their order.
+	anchors_by: BTreeMap<KeyBytes, Vec<ChangeId>>,
 	/// The keys of the replicas of each group that a record in the space names, whose
 	/// changes the space takes: those its governing changes list, counting or not, but AI
 	/// agents'.
@@ -482,6 +485,34 @@ type Records = BTreeMap<EntityId, Vec<(GroupRef, StatementId, ChangeId)>>;
 /// What each group's rules decide among the changes that anchors name, by the group and those
 /// changes, kept while a space's changes are decided.
 pub(super) type DecidedGroups = BTreeMap<(SpaceId, BTreeSet<ChangeId>), Arc<Decided>>;
+
+/// Of the anchors of one author that do not count and that name more than those that do, how
+/// many are judged by what they name, the latest first.
+const MOST_APART: usize = 8;
+
+/// Adds what an anchor names to what others do.
+fn name(named: &mut Named, knows: &Named) {
+	for (group, changes) in knows {
+		named.entry(*group).or_default().extend(changes);
+	}
+}
+
+/// What each group's rules decide among the changes `named`, which `decided` keeps.
+fn decide_named(
+	named: Named,
+	following: &BTreeMap<SpaceId, Followed>,
+	decided: &mut DecidedGroups,
+) -> Groups {
+	(named.into_iter())
+		.filter_map(|(group, known)| {
+			let followed = following.get(&group)?;
+			let found = decided
+				.entry((group, known.clone()))
+				.or_insert_with(|| Arc::new(followed.decide_among(&known)));
+			Some((group, (known, Arc::clone(found))))
+		})
+		.collect()
+}
 
 impl Reach {
 	/// What the space's governing changes `facts`, each building on those `ancestors` names,
@@ -509,6 +540,7 @@ impl Reach {
 			in_groups: InGroups::new(),
 			groups: Groups::new(),
 			apart: BTreeMap::new(),
+			anchors_by: BTreeMap::new(),
 			known_keys: BTreeSet::new(),
 			roots: following
 				.iter()
@@ -547,6 +579,7 @@ impl Reach {
 				}
 			}
 			reach.knows.insert(fact.id, knows);
+			(reach.anchors_by.entry(fact.author).or_default()).push(fact.id);
 		}
 		reach.follow_inner(following);
 		Some(reach)
@@ -668,40 +701,55 @@ impl Reach {
 		let mut named = Named::new();
 		for anchor in &counting {
 			if let Some(Some(knows)) = self.knows.get(anchor) {
-				for (group, changes) in knows {
-					named.entry(*group).or_default().extend(changes);
-				}
+				name(&mut named, knows);
 			}
 		}
-		let mut decide = |named: Named| -> Groups {
-			(named.into_iter())
-				.filter_map(|(group, known)| {
-					let followed = following.get(&group)?;
-					let found = decided
-						.entry((group, known.clone()))
-						.or_insert_with(|| Arc::new(followed.decide_among(&known)));
-					Some((group, (known, Arc::clone(found))))
-				})
-				.collect()
-		};
-		self.apart = (self.knows.iter())
-			.filter(|(anchor, _)| !counting.contains(anchor))
-			.filter_map(|(anchor, knows)| {
-				let names_more = |(group, changes): (&SpaceId, &BTreeSet<ChangeId>)| {
-					!(named.get(group)).is_some_and(|named| changes.is_subset(named))
-				};
-				let knows = knows
-					.as_ref()
-					.filter(|knows| knows.iter().any(names_more))?;
-				let mut named = named.clone();
-				for (group, changes) in knows {
-					named.entry(*group).or_default().extend(changes);
-				}
-				Some((*anchor, decide(named)))
-			})
-			.collect();
-		self.groups = decide(named);
+		self.groups = decide_named(named, following, decided);
 		self.counting = counting;
+		self.apart.clear();
+	}
+
+	/// Takes `counting` to count, as [`Reach::assume`] does, to decide the space's changes by:
+	/// so it decides the groups' changes also for each anchor that is not among them and names
+	/// more, as if it alone counted too. Returns the anchors that it does not decide them for,
+	/// which count for nothing then: of one author's, all but the last [`MOST_APART`]. Each
+	/// takes a decision of the whole group, so nobody makes others decide more often by
+	/// writing more of them.
+	pub(super) fn take(
+		&mut self,
+		counting: BTreeSet<ChangeId>,
+		following: &BTreeMap<SpaceId, Followed>,
+		decided: &mut DecidedGroups,
+	) -> BTreeSet<ChangeId> {
+		self.assume(counting, following, decided);
+		let names_more = |knows: &&Named| {
+			(knows.iter()).any(|(group, changes)| {
+				!(self.groups.get(group)).is_some_and(|(named, _)| changes.is_subset(named))
+			})
+		};
+		let mut apart = BTreeMap::new();
+		let mut left_out = BTreeSet::new();
+		for anchors in self.anchors_by.values() {
+			let more = (anchors.iter().rev())
+				.filter(|anchor| !self.counting.contains(anchor))
+				.filter_map(|anchor| {
+					let knows = self.knows.get(anchor)?.as_ref();
+					Some((*anchor, knows.filter(names_more)?))
+				});
+			for (place, (anchor, knows)) in more.enumerate() {
+				if place >= MOST_APART {
+					left_out.insert(anchor);
+					continue;
+				}
+				let mut named: Named = (self.groups.iter())
+					.map(|(group, (known, _))| (*group, known.clone()))
+					.collect();
+				name(&mut named, knows);
+				apart.insert(anchor, decide_named(named, following, decided));
+			}
+		}
+		self.apart = apart;
+		left_out
 	}
 
 	/// Whether it gives what `other` gives: the same anchors count, naming the same changes of
@@ -1376,9 +1424,86 @@ pub(super) fn person_of(
 #[cfg(test)]
 mod tests {
 	use nibkeep_base::Hash;
+	use nibkeep_crypto::KeyId;
 	use nibkeep_testkit::TestRng;
+	use nibkeep_time::Timestamp;
 
 	use super::*;
+	use crate::Anchor;
+	use crate::rules::Header;
+
+	/// The header of a governing change of a space or a group, by its place there.
+	struct Governing {
+		space: SpaceId,
+		place: usize,
+		author: KeyId,
+	}
+
+	impl Header for Governing {
+		fn id(&self) -> ChangeId {
+			let name = format!("change {} of {}", self.place, self.space);
+			ChangeId::from_hash(Hash::of(name.as_bytes()))
+		}
+		fn author(&self) -> KeyId {
+			self.author
+		}
+		fn timestamp(&self) -> Timestamp {
+			Timestamp::new(self.place as u64, 0)
+		}
+		fn is_root(&self) -> bool {
+			self.place == 0
+		}
+		fn space(&self) -> SpaceId {
+			self.space
+		}
+		fn purges_or_seals(&self) -> bool {
+			false
+		}
+	}
+
+	#[test]
+	fn anchors_that_do_not_count_have_a_group_decided_a_few_times_for_each_author() {
+		const ANCHORS: usize = 100;
+		let mut rng = TestRng::new("anchors that do not count");
+		let (space, group) = (rng.space_id(), rng.space_id());
+		let authors = [rng.signing_key().id(), rng.signing_key().id()];
+		let fact = |space, place: usize| {
+			let author = authors[place % 2];
+			Fact::of_change(&Governing {
+				space,
+				place,
+				author,
+			})
+		};
+		// Each change of the group builds on the first alone, and each anchor names one.
+		let below = |count: usize| -> Vec<BTreeSet<usize>> {
+			(0..count).map(|at| (0..at.min(1)).collect()).collect()
+		};
+		let of_group: Vec<Fact> = (0..ANCHORS).map(|at| fact(group, at)).collect();
+		let anchors: Vec<Fact> = (0..ANCHORS)
+			.map(|at| {
+				let mut anchor = fact(space, at);
+				let changes = vec![of_group[at].id];
+				anchor.anchors.push(Anchor { group, changes });
+				anchor
+			})
+			.collect();
+		let followed = Followed::new(group, of_group, below(ANCHORS));
+		let following = BTreeMap::from([(group, followed)]);
+		let mut reach =
+			Reach::new(space, &anchors, &below(ANCHORS), &following).expect("it follows a group");
+		let mut decided = DecidedGroups::new();
+		let left_out = reach.take(BTreeSet::new(), &following, &mut decided);
+		let last: BTreeSet<ChangeId> = (anchors[ANCHORS - 2 * MOST_APART..].iter())
+			.map(|fact| fact.id)
+			.collect();
+		assert_eq!(decided.len(), last.len());
+		assert!(last.is_disjoint(&left_out));
+		assert_eq!(left_out.len(), ANCHORS - last.len());
+		// Those that count name what the others do: none of these is judged apart.
+		let all = reach.could_decide();
+		assert!(reach.take(all, &following, &mut decided).is_empty());
+	}
 
 	const ROLES: [Role; 4] = [Role::None, Role::Viewer, Role::Editor, Role::Admin];
 
