@@ -3,7 +3,9 @@
 //! Windows its list of access does, which it takes from its folder unless it has its own.
 //!
 //! Who runs the computer opens them all the same: root on Unix, and on Windows the system and
-//! its administrators.
+//! its administrators. A file that another account owns is no private one on Windows, as its
+//! owner may always open it and let others; on Unix a private one of another account does not
+//! open.
 
 use std::fs::File;
 use std::io;
@@ -116,8 +118,9 @@ mod system {
 	};
 	use windows_sys::Win32::Storage::FileSystem::{
 		CREATE_NEW, CreateDirectoryW, CreateFileW, FILE_ALL_ACCESS, FILE_APPEND_DATA,
-		FILE_ATTRIBUTE_NORMAL, FILE_READ_DATA, FILE_SHARE_DELETE, FILE_SHARE_READ,
-		FILE_SHARE_WRITE, FILE_WRITE_DATA, GetVolumeInformationByHandleW, WRITE_DAC, WRITE_OWNER,
+		FILE_ATTRIBUTE_NORMAL, FILE_READ_DATA, FILE_REMOTE_PROTOCOL_INFO, FILE_SHARE_DELETE,
+		FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_DATA, FileRemoteProtocolInfo,
+		GetFileInformationByHandleEx, GetVolumeInformationByHandleW, WRITE_DAC, WRITE_OWNER,
 	};
 	use windows_sys::Win32::System::SystemServices::{
 		ACCESS_ALLOWED_ACE_TYPE, ACCESS_ALLOWED_CALLBACK_ACE_TYPE, ACCESS_DENIED_ACE_TYPE,
@@ -178,14 +181,32 @@ mod system {
 	}
 
 	pub(super) fn others_may_open(file: &File) -> io::Result<bool> {
-		Ok(!keeps_rights(file)? || !others_of(file)?.is_empty())
+		if !keeps_rights(file)? {
+			return Ok(true);
+		}
+		let others = others_of(file)?;
+		Ok(others.own_it || !others.listed.is_empty())
 	}
 
-	/// The accounts, but for the owner's and those that run the computer, that may read, write
-	/// or open to others an open file: everybody where it has no list, or one that nobody can
+	/// Who but the one that runs this program and those that run the computer may read, write or
+	/// open to others an open file.
+	#[derive(Default)]
+	struct Others {
+		/// Whether another account owns it, which may open it whatever its list says.
+		own_it: bool,
+		/// The accounts that its list lets.
+		listed: Vec<Vec<u64>>,
+	}
+
+	/// Who else may open an open file: everybody where it has no list, or one that nobody can
 	/// read whole.
-	fn others_of(file: &File) -> io::Result<Vec<Vec<u64>>> {
-		let everybody = || Ok(vec![well_known(WinWorldSid)?]);
+	fn others_of(file: &File) -> io::Result<Others> {
+		let everybody = || {
+			Ok(Others {
+				own_it: false,
+				listed: vec![well_known(WinWorldSid)?],
+			})
+		};
 		let rights = rights_of(file)?;
 		let descriptor = rights.as_ptr().cast_mut().cast::<c_void>();
 		let (mut owner, mut list) = (ptr::null_mut(), ptr::null_mut());
@@ -205,11 +226,13 @@ mod system {
 			return Err(io::Error::last_os_error());
 		}
 		// Without a list, everybody has every right.
-		if given == 0 || list.is_null() {
+		if given == 0 || list.is_null() || owner.is_null() {
 			return everybody();
 		}
 		let mut others = Vec::new();
 		let own = own_sid()?;
+		let is_ours = (written(&copy_of(owner)?).zip(written(&own)))
+			.is_some_and(|(owner, own)| is_ours(&owner, &own, is_elsewhere(file)));
 		let own: PSID = own.as_ptr().cast_mut().cast();
 		// SAFETY: `list` points to the list in `rights`, which starts with its header.
 		let entries = unsafe { (*list).AceCount };
@@ -246,16 +269,56 @@ mod system {
 				others.push(copy_of(who)?);
 			}
 		}
-		Ok(others)
+		Ok(Others {
+			own_it: !is_ours,
+			listed: others,
+		})
 	}
 
-	/// Whether `who` is the file's `owner`, who runs this program, `own`, or who runs the
-	/// computer.
-	fn is_the_owner_or_runs_it(who: PSID, owner: PSID, own: PSID) -> bool {
-		// SAFETY: the three point to valid names of accounts, or `owner` is null, which is asked
-		// first; the calls only read them.
+	/// Whether the account `owner`, of a file, is the one that runs this program, `own`, or may
+	/// open it all the same, all as Windows writes them: one that runs the computer, or, on
+	/// another computer, `is_elsewhere`, a person's account there, as it knows whoever runs this
+	/// program by an account of its own. A program of the system's reads any person's files, as
+	/// one of root's does on Unix.
+	fn is_ours(owner: &str, own: &str, is_elsewhere: bool) -> bool {
+		const SYSTEM: &str = "S-1-5-18";
+		const ADMINISTRATORS: &str = "S-1-5-32-544";
+		// Of a computer or a domain, of Microsoft's cloud, and of Unix as Samba writes them;
+		// not a group that every computer has, such as its users.
+		let is_a_person = |sid: &str| {
+			(["S-1-5-21-", "S-1-12-1-", "S-1-22-1-"].iter()).any(|of| sid.starts_with(of))
+		};
+		owner == own
+			|| owner == SYSTEM
+			|| owner == ADMINISTRATORS
+			|| ((is_elsewhere || own == SYSTEM) && is_a_person(owner))
+	}
+
+	/// Whether an open file is on another computer, reached by its network.
+	fn is_elsewhere(file: &File) -> bool {
+		let mut info = FILE_REMOTE_PROTOCOL_INFO::default();
+		let Ok(length) = u32::try_from(size_of::<FILE_REMOTE_PROTOCOL_INFO>()) else {
+			return false;
+		};
+		// SAFETY: the handle is `file`'s, open while it lives; `info` holds `length` bytes, of
+		// which the call writes no more, and is of numbers alone; the call keeps no pointer. It
+		// fails for a file of this computer.
 		unsafe {
-			(!owner.is_null() && EqualSid(who, owner) != 0)
+			GetFileInformationByHandleEx(
+				file.as_raw_handle(),
+				FileRemoteProtocolInfo,
+				(&raw mut info).cast(),
+				length,
+			) != 0
+		}
+	}
+
+	/// Whether `who` is the file's `owner`, of whom [`others_of`] tells by itself, who runs this
+	/// program, `own`, or who runs the computer.
+	fn is_the_owner_or_runs_it(who: PSID, owner: PSID, own: PSID) -> bool {
+		// SAFETY: the three point to valid names of accounts; the calls only read them.
+		unsafe {
+			EqualSid(who, owner) != 0
 				|| EqualSid(who, own) != 0
 				|| IsWellKnownSid(who, WinCreatorOwnerRightsSid) != 0
 				|| RUNS_IT.iter().any(|kind| IsWellKnownSid(who, *kind) != 0)
@@ -427,15 +490,17 @@ mod system {
 		if (file.as_ref()).is_ok_and(|file| keeps_rights(file).is_ok_and(|keeps| !keeps)) {
 			return "move it to another drive, as this one keeps no rights of files".to_owned();
 		}
-		// By their numbers, as the names of accounts differ by the language of Windows. Whoever
-		// runs this program keeps the file, also where another account owns it.
+		let others = file.and_then(|file| others_of(&file)).unwrap_or_default();
+		if others.own_it {
+			return "copy it to a new file of your own, as another account owns it".to_owned();
+		}
+		// By their numbers, as the names of accounts differ by the language of Windows.
 		let own = own_sid().ok().and_then(|sid| written(&sid));
 		let mut keep = String::new();
 		for sid in (own.iter().map(String::as_str)).chain(["S-1-3-4", "S-1-5-18", "S-1-5-32-544"]) {
 			let _ = write!(keep, " *{sid}:F");
 		}
-		let others: BTreeSet<String> = (file.and_then(|file| others_of(&file)).unwrap_or_default())
-			.iter()
+		let others: BTreeSet<String> = (others.listed.iter())
 			.filter_map(|sid| written(sid))
 			.collect();
 		let mut remove = String::new();
@@ -487,6 +552,36 @@ mod system {
 			let _ = write!(text, "-{}", u32::from_le_bytes(*part));
 		}
 		Some(text)
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::is_ours;
+
+		#[test]
+		fn a_file_of_another_account_is_no_private_one() {
+			let own = "S-1-5-21-1-2-3-1001";
+			let other = "S-1-5-21-1-2-3-1002";
+			let users = "S-1-5-32-545";
+			let system = "S-1-5-18";
+			for (owner, runs, is_elsewhere, is) in [
+				(own, own, false, true),
+				(system, own, false, true),
+				("S-1-5-32-544", own, false, true),
+				(other, own, false, false),
+				(users, own, false, false),
+				// On another computer, by its account there, but not by a group's.
+				(other, own, true, true),
+				("S-1-22-1-1000", own, true, true),
+				(users, own, true, false),
+				("S-1-1-0", own, true, false),
+				// A program of the system's, such as a service, reads a person's file.
+				(own, system, false, true),
+				(users, system, false, false),
+			] {
+				assert_eq!(is_ours(owner, runs, is_elsewhere), is, "{owner} by {runs}");
+			}
+		}
 	}
 }
 
