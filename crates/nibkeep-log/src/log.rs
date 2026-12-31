@@ -586,18 +586,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		// one retraction of secret statements, which takes away no ordinary statement, for
 		// those this replica knows to be of the entity named: opened, or sealed in this
 		// change.
-		let mut taking = TakingSecrets {
-			sealing: operations
-				.iter()
-				.filter_map(|operation| match operation {
-					Operation::Assert { statement, .. } if is_secret(statement) => {
-						Some((statement.id, statement.entity))
-					}
-					_ => None,
-				})
-				.collect(),
-			taken: BTreeSet::new(),
-		};
+		let mut taking = TakingSecrets::beside(&operations, is_secret);
 		for operation in operations {
 			match operation {
 				Operation::Assert {
@@ -650,26 +639,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				.operations
 				.push(Operation::retract_secret(taking.taken));
 		}
-		let mut record_keys = BTreeMap::new();
-		let mut wrapped = Vec::new();
 		// It would tell of a secret content to whoever can read the change.
 		let recipe = recipe.filter(|_| {
 			!(secret.iter()).any(|(statement, _)| statement.value.as_content().is_some())
 		});
-		if !secret.is_empty() {
-			let secrets_key = keys.newest_secrets().ok_or(LogError::SecretsLocked)?;
-			for (statement, superseded) in secret {
-				let record_key = Key::generate(rng);
-				let id = statement.id;
-				payload.sealed.insert(
-					id,
-					seal(self.space, &statement, &superseded, &record_key, rng),
-				);
-				record_keys.insert(id, key_hash(&record_key));
-				let key = WrappedKey::wrap(self.space, id, &record_key, secrets_key, rng);
-				wrapped.push((id, key));
-			}
-		}
+		let made = self.seal_into(&mut payload, secret, keys, rng)?;
 		let timestamp = self.clock.now(wall_millis)?;
 		let parents = if kind == Kind::Governing && builds_on_what_is_read(&payload.operations) {
 			let author = author.verifying_key().id();
@@ -680,9 +654,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let mut draft = Draft::new(parents, timestamp, payload);
 		draft.recipe = recipe;
 		draft.kind = kind;
-		draft.record_keys = record_keys;
+		draft.record_keys = made.hashes;
 		let parcel = Change::create(self.space, keys, author, &draft, rng);
-		for (id, key) in wrapped {
+		for (id, key) in made.wrapped {
 			let kept = self.history.set_record_keys(id, &[key]);
 			self.read(kept)?;
 		}
@@ -690,6 +664,34 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.accept(held(parcel.clone()), keys)?;
 		self.check_storage()?;
 		Ok(parcel)
+	}
+
+	/// Seals each secret statement, with what it supersedes, into a payload, under a record key
+	/// of its own, wrapped with the newest secrets key.
+	fn seal_into(
+		&self,
+		payload: &mut Payload,
+		secret: Vec<(Statement, BTreeSet<StatementId>)>,
+		keys: &SpaceKeys,
+		rng: &mut impl CryptoRng,
+	) -> Result<RecordKeys, LogError> {
+		let mut made = RecordKeys::default();
+		if secret.is_empty() {
+			return Ok(made);
+		}
+		let secrets_key = keys.newest_secrets().ok_or(LogError::SecretsLocked)?;
+		for (statement, superseded) in secret {
+			let record_key = Key::generate(rng);
+			let id = statement.id;
+			payload.sealed.insert(
+				id,
+				seal(self.space, &statement, &superseded, &record_key, rng),
+			);
+			made.hashes.insert(id, key_hash(&record_key));
+			let key = WrappedKey::wrap(self.space, id, &record_key, secrets_key, rng);
+			made.wrapped.push((id, key));
+		}
+		Ok(made)
 	}
 
 	/// The kind of the change that these operations make: a governing one if they set fields
@@ -723,15 +725,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let storage = self.state.storage();
 		let mut others = BTreeSet::new();
 		for id in statements {
-			let secret = match taking.sealing.get(&id) {
-				Some(&of) => of == entity,
-				None => {
-					let id = storage.goes_by(id, entity)?;
-					storage.is_secret(id)?
-						&& storage
-							.get(id)?
-							.is_some_and(|recorded| recorded.statement.entity == entity)
-				}
+			let secret = if let Some(&of) = taking.sealing.get(&id) {
+				of == entity
+			} else {
+				let id = storage.goes_by(id, entity)?;
+				storage.is_secret(id)?
+					&& storage
+						.get(id)?
+						.is_some_and(|recorded| recorded.statement.entity == entity)
 			};
 			let named = storage.named_by(id)?;
 			if secret {
@@ -3371,11 +3372,38 @@ fn without(operation: Operation, purged: &BTreeSet<(StatementId, EntityId)>) -> 
 	}
 }
 
+/// The record keys of the secret statements that a change seals.
+#[derive(Default)]
+struct RecordKeys {
+	/// Their hashes, for its header.
+	hashes: BTreeMap<StatementId, Hash>,
+	/// The keys, wrapped with the newest secrets key.
+	wrapped: Vec<(StatementId, WrappedKey)>,
+}
+
 /// The secret statements that a change being made takes away: the secret statements it seals,
 /// with their entities, and those it takes away so far.
 struct TakingSecrets {
 	sealing: BTreeMap<StatementId, EntityId>,
 	taken: BTreeSet<StatementId>,
+}
+
+impl TakingSecrets {
+	/// For a change that seals the statements of `operations` that `is_secret` picks.
+	fn beside(operations: &[Operation], is_secret: impl Fn(&Statement) -> bool) -> Self {
+		let sealing = (operations.iter())
+			.filter_map(|operation| match operation {
+				Operation::Assert { statement, .. } if is_secret(statement) => {
+					Some((statement.id, statement.entity))
+				}
+				_ => None,
+			})
+			.collect();
+		Self {
+			sealing,
+			taken: BTreeSet::new(),
+		}
+	}
 }
 
 /// The statements that a purge takes, by the IDs that the changes which wrote them give them:

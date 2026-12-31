@@ -384,11 +384,8 @@ impl Reckoning {
 
 	/// Adds the act of this number, and returns whether there is anything for it to do.
 	fn add(&mut self, number: usize, act: &Act) -> bool {
-		let known = act
-			.knows
-			.iter()
-			.flat_map(|&known| &self.acts[known].changes);
-		let knows: BTreeSet<usize> = (0..self.first).chain(known.copied()).collect();
+		let earlier = act.knows.iter().flat_map(|&act| &self.acts[act].changes);
+		let knows: BTreeSet<usize> = (0..self.first).chain(earlier.copied()).collect();
 		let change = self.changes.len();
 		let right = self.right(&knows);
 		let mut doing = Doing {

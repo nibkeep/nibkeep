@@ -1638,6 +1638,7 @@ fn a_viewer_who_names_a_secret_hides_it_from_nobody_and_keeps_nobody_from_purgin
 #[test]
 fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
 	const PASSWORD: &str = "org.example.password";
+	const NAME: &str = "org.nibkeep.name";
 	let mut family = Family::new("a viewer's IDs", &[FOUNDER, PARTNER, SISTER, FOUNDER]);
 	let secrets = family.rng.key();
 	family.keys.insert_secrets(0, secrets);
@@ -1659,11 +1660,10 @@ fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
 	let (_, caption) = family.caption(1, "Grandma at the lake");
 	family.commit(1, vec![Operation::assert(password)]);
 	family.sync(1, 2);
-	let named = [caption, secret].map(|id| {
+	let viewers = [caption, secret].map(|id| {
 		let name = Statement::new(id, sister, fields::NAME, text("the sister"));
-		Operation::assert(name)
+		family.commit(2, vec![Operation::assert(name)])
 	});
-	let viewers = named.map(|operation| family.commit(2, vec![operation]));
 	// The founder's second device gets the viewer's before the partner's, by itself.
 	let wall = family.tick();
 	let keys = family.keys.clone();
@@ -1678,8 +1678,7 @@ fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
 			["Grandma at the lake"]
 		);
 		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
-		let names = texts(&device.log, sister, "org.nibkeep.name");
-		assert_eq!(names, ["the sister"; 2]);
+		assert_eq!(texts(&device.log, sister, NAME), ["the sister"; 2]);
 	}
 
 	// The partner corrects the caption, and the founder purges the sister's two names, which
@@ -1693,35 +1692,26 @@ fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
 	family.commit(1, vec![Operation::replace(corrected, [caption])]);
 	family.sync_all();
 	let state = family.devices[0].log.state();
-	let names = state.current(sister, &fields::NAME).infallible();
-	let names: Vec<StatementId> = names.iter().map(|name| name.id).collect();
-	assert_eq!(names.len(), 2);
+	let hers = state.current(sister, &fields::NAME).infallible();
+	let hers: Vec<StatementId> = hers.iter().map(|name| name.id).collect();
+	assert_eq!(hers.len(), 2);
 	let wall = family.tick();
 	let founder = &mut family.devices[0];
 	(founder.log)
-		.purge(&founder.key, &keys, names, wall, &mut family.rng)
+		.purge(&founder.key, &keys, hers, wall, &mut family.rng)
 		.expect("purges");
 	family.sync_all();
 	for device in &family.devices {
-		assert_eq!(
-			texts(&device.log, sister, "org.nibkeep.name"),
-			Vec::<String>::new()
-		);
+		assert_eq!(texts(&device.log, sister, NAME), Vec::<String>::new());
 		assert_eq!(
 			texts(&device.log, family.photo, CAPTION),
 			["Grandma at the sea"]
 		);
 		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
-		let first = device.log.state().storage().goes_by(caption, family.photo);
-		let first = device
-			.log
-			.state()
-			.statement(first.infallible())
-			.infallible();
-		assert_eq!(
-			first.expect("in the history").value,
-			text("Grandma at the lake")
-		);
+		let state = device.log.state();
+		let first = state.storage().goes_by(caption, family.photo).infallible();
+		let first = state.statement(first).infallible().expect("in the history");
+		assert_eq!(first.value, text("Grandma at the lake"));
 	}
 
 	// Purging the password leaves everything else.
