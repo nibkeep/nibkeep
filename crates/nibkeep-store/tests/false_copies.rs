@@ -444,7 +444,7 @@ fn a_false_pack_that_an_earlier_version_believed_is_forgotten() {
 	);
 	assert!(packed.received.is_outdated().expect("reads"));
 	(packed.received)
-		.decide_again(&packed.phone.keys)
+		.forget_packs(&packed.phone.keys)
 		.expect("decides");
 	packed.comes();
 }

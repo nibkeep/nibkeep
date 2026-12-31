@@ -997,9 +997,21 @@ impl StoredLog {
 		Ok(self.file().rules()? != RULES)
 	}
 
+	/// Forgets what was found of the space's packs, so that it is found again
+	/// ([`StoredLog::take_in_packs`]): before anything goes by it after an update from a version
+	/// that went by a pack before it read all of it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the log file cannot be written.
+	pub fn forget_packs(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+		self.check_not_in_batch()?;
+		self.changing(keys, |stored| stored.file().forget_packs())
+	}
+
 	/// Decides again which of all the changes count, by the rules of today, and saves it, with
 	/// what it changed: once after an update that changed the rules, when the space follows its
-	/// groups. What was found of its packs is found again too ([`StoredLog::take_in_packs`]).
+	/// groups.
 	///
 	/// # Errors
 	///
@@ -1012,8 +1024,6 @@ impl StoredLog {
 			let applied = stored.log.take_applied();
 			decided?;
 			stored.file().set_rules(RULES)?;
-			// An earlier version went by a pack before it read all of it.
-			stored.file().forget_packs()?;
 			let purged_blobs = stored.save_destroyed(&mut Writes::default(), &applied, keys)?;
 			stored.remove_blob_files(&purged_blobs);
 			Ok(())

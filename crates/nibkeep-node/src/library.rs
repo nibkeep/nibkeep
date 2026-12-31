@@ -740,6 +740,10 @@ impl Library {
 		// tries again. Then the groups say which first change each space that lacks one takes.
 		let outdated = self.outdated_spaces();
 		for &space in &outdated {
+			if let Some(open) = self.spaces.get_mut(&space) {
+				let keys = open.keys.clone();
+				let _ = open.stored.forget_packs(&keys);
+			}
 			self.ready_for_set_aside_purges(
 				space,
 				now,
