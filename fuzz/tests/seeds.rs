@@ -30,30 +30,66 @@ const MOST_TIME: Duration = Duration::from_secs(20);
 /// message takes 430.
 const MOST_MEMORY: u64 = 768;
 
-/// Runs a target with an input, within the limits of time and memory.
+/// Runs a target with an input, within the limits of time and memory. Only Linux, where the
+/// fuzz targets run, tells what it took.
 fn run((name, target): Target, input: &str, data: &[u8]) {
-	let before = taken();
+	let before = worked();
 	target(data);
-	let (Some((start, _)), Some((end, memory))) = (before, taken()) else {
-		return;
-	};
-	let time = end.saturating_sub(start);
-	assert!(time < MOST_TIME, "{name}, {input}: took {time:?}");
-	assert!(memory < MOST_MEMORY, "{name}, {input}: took {memory} MiB");
+	if let (Some(start), Some(end)) = (before, worked()) {
+		let time = end.saturating_sub(start);
+		assert!(time < MOST_TIME, "{name}, {input}: took {time:?}");
+	}
+	if let Some(memory) = taken() {
+		assert!(memory < MOST_MEMORY, "{name}, {input}: took {memory} MiB");
+	}
+}
+
+/// What a file of `/proc` says, which every Linux has: a limit that cannot be checked there
+/// fails the test. `None` on another system.
+fn told(file: &str) -> Option<String> {
+	cfg!(target_os = "linux").then(|| {
+		fs::read_to_string(file).unwrap_or_else(|error| panic!("Linux tells no {file}: {error}"))
+	})
 }
 
 /// The time that the processor worked for this thread, which other programs do not make
-/// longer, and the most memory that the process has taken for itself, in MiB. Only Linux tells
-/// both.
-fn taken() -> Option<(Duration, u64)> {
-	let times = fs::read_to_string("/proc/thread-self/schedstat").ok()?;
-	let worked = times.split(' ').next()?.parse().ok()?;
-	let status = fs::read_to_string("/proc/self/status").ok()?;
-	let peak = status
-		.lines()
-		.find_map(|line| line.strip_prefix("VmPeak:"))?;
-	let kib: u64 = peak.trim().strip_suffix(" kB")?.parse().ok()?;
-	Some((Duration::from_nanos(worked), kib / 1024))
+/// longer.
+fn worked() -> Option<Duration> {
+	told("/proc/thread-self/stat").map(|stat| worked_in(&stat))
+}
+
+/// The times that a thread worked for the program and in the kernel, as its `stat` says: its
+/// 14th and 15th items, in hundredths of a second. The second item, the thread's name in
+/// brackets, may hold spaces and brackets, so the items are counted from its end.
+fn worked_in(stat: &str) -> Duration {
+	let (_, items) = stat.rsplit_once(')').expect("the thread's name");
+	let times: Vec<u64> = (items.split_ascii_whitespace().skip(11).take(2))
+		.map(|time| time.parse().expect("a number"))
+		.collect();
+	assert_eq!(times.len(), 2, "the times in {stat}");
+	Duration::from_millis(10 * times.iter().sum::<u64>())
+}
+
+/// The most memory that the process has taken for itself, in MiB.
+fn taken() -> Option<u64> {
+	told("/proc/self/status").map(|status| taken_in(&status))
+}
+
+/// The most memory that a process has taken for itself, in MiB, as its `status` says.
+fn taken_in(status: &str) -> u64 {
+	let peak = (status.lines())
+		.find_map(|line| line.strip_prefix("VmPeak:")?.trim().strip_suffix(" kB"))
+		.expect("the most memory");
+	peak.parse::<u64>().expect("a number") / 1024
+}
+
+#[test]
+fn what_a_run_took_is_read_from_what_linux_says() {
+	// The thread's name holds a space and brackets.
+	let stat = "4242 (a) (b c) R 1 4242 4242 0 -1 4194304 1 2 3 4 1234 56 7 8 20 0 1 0 99\n";
+	assert_eq!(worked_in(stat), Duration::from_millis(12_900));
+	let status = "Name:\tseeds\nVmPeak:\t  440320 kB\nVmSize:\t  1024 kB\n";
+	assert_eq!(taken_in(status), 430);
 }
 
 #[test]
@@ -82,6 +118,8 @@ fn every_seed_passes() {
 			run(target, input, &made());
 		}
 	}
+	// A clock that stands still would let every input pass.
+	assert_ne!(worked(), Some(Duration::ZERO), "the time is told");
 }
 
 /// Writes the large inputs that are no longer than the fuzzer makes one to `corpus/`, which is
@@ -195,7 +233,7 @@ fn write_seeds() {
 	];
 	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/model");
 	fs::create_dir_all(&directory).expect("makes the directory");
-	for (choice, name, bytes) in seeds {
+	for (choice, name, bytes) in seeds.into_iter().chain(map_seeds(statement)) {
 		let mut seed = vec![choice];
 		seed.extend(bytes);
 		fs::write(directory.join(name), seed).expect("writes the seed");
@@ -203,6 +241,27 @@ fn write_seeds() {
 	write_crypto_seeds();
 	write_account_seeds();
 	write_drafts_seeds();
+}
+
+/// The seeds of the model target whose maps have entries, which are made long: a name, and
+/// qualifiers, alone and of `statement`.
+fn map_seeds(statement: nibkeep_model::Statement) -> [(u8, &'static str, Vec<u8>); 3] {
+	use nibkeep_base::cbor;
+	use nibkeep_model::{Name, Qualifiers, Value, fields};
+
+	let name = Value::Name(Name::new("Ada Lovelace"));
+	let date = Value::Date("2011-06".parse().expect("a date"));
+	let qualifiers = Qualifiers::new()
+		.with(fields::VALID_TIME, date)
+		.with(fields::LANGUAGE, Value::Text("en".to_owned()))
+		.with(fields::CONFIDENCE, Value::Integer(90));
+	let some = cbor::to_vec(&qualifiers);
+	let qualified = statement.with_qualifiers(qualifiers);
+	[
+		(0, "name", cbor::to_vec(&name)),
+		(3, "qualifiers-some", some),
+		(1, "statement-qualified", cbor::to_vec(&qualified)),
+	]
 }
 
 /// Records of drafts, one of a file and a link, and an empty one, sealed with the space key that
@@ -477,7 +536,8 @@ fn log_seed_parcels() -> (
 	let mut edited = fresh();
 	parcels.push(edited.commit(&author, &keys, vec![title, tag], wall, &mut rng));
 	// A purge that states the title again.
-	parcels.push(edited.purge(&author, &keys, [tagged], wall + 1_000, &mut rng));
+	let purge = edited.purge(&author, &keys, [tagged], wall + 1_000, &mut rng);
+	parcels.extend(purge.expect("purges").into_iter().map(Ok));
 	let signing = statement(&mut rng, "org.nibkeep.signing-key", "a key");
 	parcels.push(fresh().commit(&author, &keys, vec![signing], wall, &mut rng));
 	let mut secrets = fresh();
@@ -497,7 +557,8 @@ fn log_seed_parcels() -> (
 		.keys()
 		.next()
 		.expect("a sealed statement");
-	parcels.push(secrets.purge(&author, &keys, [purged], wall + 1_000, &mut rng));
+	let purge = secrets.purge(&author, &keys, [purged], wall + 1_000, &mut rng);
+	parcels.extend(purge.expect("purges").into_iter().map(Ok));
 	let mut blobs = fresh();
 	let content = Hash::of(b"a photo");
 	blobs

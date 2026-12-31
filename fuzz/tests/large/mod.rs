@@ -4,7 +4,7 @@
 
 use std::io::{Cursor, Read};
 
-use nibkeep_base::cbor::{self, FREE_ITEMS, MAX_DEPTH, ToCbor, Value};
+use nibkeep_base::cbor::{self, FREE_ITEMS, MAX_DEPTH, Map, MapKey, ToCbor, Value};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::{BlobBlocks, Key, SigningKey, seal_compressed_blob};
 use nibkeep_testkit::TestRng;
@@ -353,14 +353,14 @@ fn rows() -> Vec<u8> {
 	[&[1], &std::fs::read(&path).expect("reads")[..]].concat()
 }
 
-/// The inputs that a seed becomes when each list, text and run of bytes in it is made as long
-/// as the fuzzer makes one, a list by its own items again and again. A seed that holds no CBOR
-/// becomes none.
+/// The inputs that a seed becomes when each list, map, text and run of bytes in it is made as
+/// long as the fuzzer makes one, a list by its own items again and again, and a map by its own
+/// entries under more keys. A seed that holds no CBOR becomes none.
 pub fn grown(seed: &[u8]) -> Vec<Vec<u8>> {
 	// The value may come after a byte or two that choose what the target reads.
 	let Some((start, value)) = (0..=2.min(seed.len()))
 		.find_map(|start| Some((start, cbor::decode(&seed[start..]).ok()?)))
-		.filter(|(_, value)| matches!(value, Value::Array(_)))
+		.filter(|(_, value)| matches!(value, Value::Array(_) | Value::Map(_)))
 	else {
 		return Vec::new();
 	};
@@ -385,6 +385,16 @@ fn grow(value: &Value, give: &mut dyn FnMut(Value)) {
 				});
 			}
 		}
+		Value::Map(map) if !map.is_empty() => {
+			give(Value::Map(with_more_keys(map)));
+			for (key, item) in map {
+				grow(item, &mut |item| {
+					let mut map = map.clone();
+					map.insert(key.clone(), item);
+					give(Value::Map(map));
+				});
+			}
+		}
 		Value::Text(text) if !text.is_empty() => {
 			give(Value::Text(text.repeat(FUZZED / text.len())));
 		}
@@ -393,4 +403,24 @@ fn grow(value: &Value, give: &mut dyn FnMut(Value)) {
 		}
 		_ => {}
 	}
+}
+
+/// The entries of a map, and each again and again under a key of its own, which reads where the
+/// first does: a field's name stays one with a number at its end. A map keeps its keys in the
+/// order in which canonical CBOR writes them.
+fn with_more_keys(map: &Map) -> Map {
+	/// The most bytes that a number at its end adds to a key, whose length may take one more.
+	const NUMBER: usize = "-000000".len() + 1;
+	let times = FUZZED / (cbor::encoded_len(&Value::Map(map.clone())) + map.len() * NUMBER);
+	let mut more = map.clone();
+	for time in 1..times {
+		for (key, item) in map {
+			let key = match key {
+				MapKey::Text(text) => MapKey::from(format!("{text}-{time:06}")),
+				MapKey::Integer(_) => MapKey::from((1_u64 << 24) + more.len() as u64),
+			};
+			more.insert(key, item.clone());
+		}
+	}
+	more
 }
