@@ -467,9 +467,18 @@ impl<'a> Members<'a> {
 		let Who::Person(person) = self.who(&self.facts[at].author, at, labels) else {
 			return Vec::new();
 		};
-		(person.direct.iter())
+		let mut lowering: Vec<usize> = (person.direct.iter())
 			.flat_map(|&record| self.lowering_of(at, record, need, labels, true))
-			.collect()
+			.collect();
+		if let Some(through) = self.through_groups(at) {
+			let routes = &through.routes;
+			for (top, best) in routes.tops.iter().zip(routes.best(&person.members, &[])) {
+				if best.is_some() {
+					lowering.extend(self.lowering_through(at, (&person, top.record), need, labels));
+				}
+			}
+		}
+		lowering
 	}
 
 	/// Forgets the people found for facts, as the labels they were decided by are to be

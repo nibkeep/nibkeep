@@ -179,3 +179,26 @@ fn what_revokes_a_code_ends_what_hangs_on_it_alone() {
 	}
 	.check();
 }
+
+/// An admin's device that keeps a member of a group out, by what waits for others: twice
+/// another device of theirs lists that one again, and each time it revokes the other, not
+/// knowing of the other time.
+#[test]
+fn who_is_kept_out_does_not_come_before_what_keeps_them_out() {
+	let founder = Person::Founder;
+	let mut beginning = groups::beginning();
+	beginning.push((Key::Desktop, Act::List(Key::Laptop, founder)));
+	let keeps_out = Act::Group(GroupAct::KeepOut(Key::Sisters, true));
+	Tale {
+		beginning,
+		added: vec![
+			(Key::Laptop, Act::List(Key::Desktop, founder), &[]),
+			(Key::Laptop, Act::List(Key::Desktop, founder), &[]),
+			(Key::Desktop, Act::Revoke(Key::Laptop), &[0]),
+			(Key::Desktop, Act::Revoke(Key::Laptop), &[1]),
+			(Key::Desktop, keeps_out, &[0]),
+			(Key::Sisters, Act::Pass, &[]),
+		],
+	}
+	.first_ends_second(&groups::history(), (4, 5), &[]);
+}
