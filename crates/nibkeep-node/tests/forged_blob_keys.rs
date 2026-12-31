@@ -9,9 +9,12 @@ use std::fs;
 use std::path::PathBuf;
 
 use crate::common::devices::{ACCOUNTS_AGAIN, Devices, MARKS_STAND, bytes};
+use crate::packs::edit;
+use crate::versions::File;
 use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_node::{
-	Behind, Commit, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError, Problem,
+	Behind, Commit, DeviceRole, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NodeError,
+	Problem,
 };
 use nibkeep_std::CONTENT;
 
@@ -540,4 +543,80 @@ fn a_photo_that_a_key_calls_a_secret_reads_until_a_check_shows_the_key_wrong() {
 	}
 	assert_eq!(found, [vec![Problem::WrongBlobKey(photo.content)], vec![]]);
 	assert_eq!(purge(&mut devices, 0, photo.file).expect("purges"), 1);
+}
+
+/// A device that holds a photo is brought garbage that a key calls the photo: the photo reads
+/// there all the same. One that comes later asks for one of the two alone, by their sealed
+/// hashes, and where that is the garbage, a check there brings it the photo.
+#[test]
+fn a_photo_reads_on_a_device_that_garbage_comes_to_under_its_name() {
+	for smaller in [true, false] {
+		let mut devices = Devices::new(&format!("photo beside garbage {smaller}"), false);
+		let laptop = devices.pair("laptop", None);
+		let infected = devices.pair("infected", None);
+		let personal = devices.personal();
+		let photo = add_stored(&mut devices, 0, "photo.jpg", &bytes(7, 3_000));
+		for device in [laptop, infected] {
+			settle(&mut devices, device);
+		}
+		let than = smaller.then_some(photo.sealed);
+		plant_garbage(&mut devices, infected, (personal, photo.content), than);
+		for _ in 0..2 {
+			devices.advance(ACCOUNTS_AGAIN);
+			devices.sync(infected, laptop);
+			settle(&mut devices, laptop);
+			for device in [0, laptop] {
+				assert!(
+					reads(&devices, device, (personal, photo.content)),
+					"{device}"
+				);
+			}
+		}
+		let phone = devices.pair("phone", None);
+		devices.sync(infected, 0);
+		devices.sync(infected, phone);
+		settle(&mut devices, phone);
+		assert_eq!(reads(&devices, phone, (personal, photo.content)), !smaller);
+		let at = devices.tick();
+		devices.libraries[phone].verify(at).expect("verifies");
+		settle(&mut devices, phone);
+		assert!(reads(&devices, phone, (personal, photo.content)));
+	}
+}
+
+/// A key that an infected device makes for a sealed blob of others', and which calls it an old
+/// version of a file, hides none on the devices that read that version from a pack.
+#[test]
+fn every_version_reads_on_devices_that_a_wrong_key_comes_to() {
+	const VERSIONS: usize = 100;
+	let mut devices = Devices::new("versions beside a wrong key", true);
+	let laptop = devices.pair("laptop", None);
+	devices.mark(laptop, DeviceRole::Archive, None);
+	let infected = devices.pair("infected", None);
+	let personal = devices.personal();
+	let mut file = File::new(&mut devices, 0, "versions.bin", bytes(1, 4_500));
+	edit(&mut devices, &mut file, VERSIONS);
+	assert_eq!(devices.tend(0).made.len(), 1);
+	for device in [laptop, infected] {
+		settle(&mut devices, device);
+	}
+	devices.tend(laptop);
+	let all: Vec<usize> = (0..VERSIONS).collect();
+	assert_eq!(file.held_on(&devices, laptop), all);
+
+	let known = devices.sealed(laptop);
+	let held = *(known.intersection(&devices.sealed(0)).next()).expect("both hold one");
+	for version in [2, 8, 20, 50] {
+		let claimed = Hash::of(&file.versions[version]);
+		let key = devices.rng.key();
+		devices.while_closed(infected, |folder, unlocker, rng| {
+			let claim = (claimed, key);
+			common::plant_blob_key(folder, unlocker, personal, (held, None), claim, rng);
+		});
+	}
+	devices.sync(infected, laptop);
+	settle(&mut devices, laptop);
+	for device in [0, laptop] {
+		assert_eq!(file.held_on(&devices, device), all, "{device}");
+	}
 }

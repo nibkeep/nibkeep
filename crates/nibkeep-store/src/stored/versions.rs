@@ -446,9 +446,9 @@ impl StoredLog {
 	/// content in order.
 	///
 	/// Any device that may edit the space can state this content beside a recipe, or a pack,
-	/// that gives something else. So where several recipes may give it, or packs that were not
-	/// read back yet, each is read whole first, until one gives it, as far as `MOST_PROVEN`
-	/// goes.
+	/// that gives something else, and any device of it can say that a sealed blob holds it. So
+	/// where several of these may give it, each is read whole first, until one does, as far as
+	/// `MOST_PROVEN` goes.
 	///
 	/// # Errors
 	///
@@ -461,18 +461,20 @@ impl StoredLog {
 	) -> Result<ContentReader, StoreError> {
 		let own = self.held_as(content, false)?;
 		let holds = !own.is_empty();
-		if let Some((reader, _)) = self.open_copy(content, own)? {
+		let mut left = MOST_PROVEN;
+		let mut recipes = self.stated_recipes(content, None, keys)?;
+		let others = !recipes.is_empty() || (holds && self.is_in_packs(content)?);
+		if let Some((reader, _)) = self.open_copy(content, own, (others, &mut left))? {
 			return Ok(ContentReader::Blob(Box::new(reader)));
 		}
 		if let Some(reader) = self.open_from_packs(content, None)? {
 			return Ok(ContentReader::Pack(Box::new(reader)));
 		}
-		let mut recipes = self.stated_recipes(content, None, keys)?;
 		// One that says that the content is longer than it is costs nothing before the others.
 		recipes.sort_by_key(|(_, recipe)| recipe.length());
 		let unread = self.packs_unread(content)?;
 		let is_only = recipes.len() == 1 && unread.is_empty();
-		let (mut left, mut unproven) = (MOST_PROVEN, None);
+		let mut unproven = None;
 		for (_, recipe) in recipes {
 			let of = (*content, recipe.length());
 			let Some(mut reader) = self.put_together(recipe, of, None, (None, &mut left))? else {
@@ -589,30 +591,67 @@ impl StoredLog {
 		Ok(sources)
 	}
 
-	/// Opens one of these sealed copies of a content, with the size of the copy: the one found
-	/// intact last of those that its key opens. `None` if none does.
+	/// Opens one of these sealed copies of a content, with the size of the copy: as
+	/// [`StoredLog::open_first`] says, the one found intact last before the rest. `None` if none
+	/// gives it.
 	pub(super) fn open_copy(
 		&self,
 		content: &Hash,
 		mut copies: Vec<(Hash, BlobKey)>,
+		others: (bool, &mut u64),
 	) -> Result<Option<(BlobReader<HeldBlob>, u64)>, StoreError> {
-		let several = copies.len() > 1;
-		if several {
+		if copies.len() > 1 {
 			let mut checked = BTreeMap::new();
 			for (sealed, _) in &copies {
 				checked.insert(*sealed, self.file().verified(sealed)?);
 			}
 			copies.sort_by_key(|(sealed, _)| std::cmp::Reverse(checked.get(sealed).copied()));
 		}
-		Ok(copies.iter().find_map(|(sealed, BlobKey { key, .. })| {
-			let blob = self.blobs.open(sealed).ok()?;
-			let size = blob.size().ok()?;
-			let mut reader = BlobReader::new(key, *content, blob).ok()?;
-			if several {
-				opens(&mut reader).ok()?;
+		let copies: Vec<(Hash, &Key)> = (copies.iter())
+			.map(|(sealed, key)| (*sealed, &key.key))
+			.collect();
+		Ok(self.open_first(content, &copies, others).ok())
+	}
+
+	/// Opens the first of these sealed copies that gives a content, with the size of the copy.
+	/// Only the word of its key says that one is of this content, so with several, or where
+	/// `others` may give it too, each is read whole first, which may take no more than `left`
+	/// bytes and lowers that. One that is too long for that is taken if no other gives the
+	/// content and its key opens its start.
+	///
+	/// # Errors
+	///
+	/// Returns why the first that failed did, if there is any and none gives the content.
+	pub(super) fn open_first(
+		&self,
+		content: &Hash,
+		copies: &[(Hash, &Key)],
+		(others, left): (bool, &mut u64),
+	) -> Result<(BlobReader<HeldBlob>, u64), Option<io::Error>> {
+		let is_only = copies.len() == 1 && !others;
+		let (mut failed, mut unproven) = (None, None);
+		for (sealed, key) in copies {
+			let opened = self.blobs.open(sealed).and_then(|blob| {
+				let size = blob.size()?;
+				let mut reader = BlobReader::new(key, *content, blob)?;
+				if is_only {
+					return Ok((reader, size, Some(true)));
+				}
+				opens(&mut reader)?;
+				let length = reader.len();
+				let gives = proves(&mut reader, length, left);
+				Ok((reader, size, gives))
+			});
+			match opened {
+				Ok((reader, size, Some(true))) => return Ok((reader, size)),
+				Ok((_, _, Some(false))) => {
+					failed = failed.or(Some(io::ErrorKind::InvalidData.into()));
+				}
+				Ok((reader, size, None)) => unproven = unproven.or(Some((reader, size))),
+				Err(error) => failed = failed.or(Some(error)),
 			}
-			Some((reader, size))
-		}))
+		}
+		unproven.ok_or(failed)
 	}
 
 	/// Whether a recipe gives a content once a purge took what it takes, as reading it whole
@@ -648,7 +687,9 @@ impl StoredLog {
 			} else {
 				let mut copies = self.sources(named)?;
 				copies.retain(|(sealed, _)| going.is_none_or(|going| !going.takes(sealed)));
-				self.open_copy(named, copies)?.map(|(reader, _)| reader)
+				let others = copies.len() == 1 && self.is_in_packs(named)?;
+				let copy = self.open_copy(named, copies, (others, &mut *left))?;
+				copy.map(|(reader, _)| reader)
 			};
 			sources.push(if let Some(blob) = source {
 				Source::Blob(Box::new(blob))
@@ -831,7 +872,9 @@ impl StoredLog {
 		};
 		let mut bases = Vec::with_capacity(contents.len());
 		for content in contents {
-			let Some((reader, sealed)) = self.open_copy(&content, self.sources(&content)?)? else {
+			let (copies, mut left) = (self.sources(&content)?, MOST_PROVEN);
+			let Some((reader, sealed)) = self.open_copy(&content, copies, (false, &mut left))?
+			else {
 				return Ok(None);
 			};
 			bases.push(Compare {

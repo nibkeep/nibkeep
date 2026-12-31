@@ -81,7 +81,7 @@ impl Device {
 }
 
 /// A file with this many versions, each with a line edited: their contents and statements.
-fn edited(
+pub(crate) fn edited(
 	device: &mut Device,
 	stored: &mut StoredLog,
 	versions: usize,
@@ -111,14 +111,14 @@ fn hash(content: &str) -> Hash {
 }
 
 /// The numbers of the versions that a device reads.
-fn read(device: &Device, stored: &StoredLog, versions: &[String]) -> Vec<usize> {
+pub(crate) fn read(device: &Device, stored: &StoredLog, versions: &[String]) -> Vec<usize> {
 	(versions.iter().enumerate())
 		.filter(|(_, version)| device.read(stored, version.as_bytes()).is_ok())
 		.map(|(number, _)| number)
 		.collect()
 }
 
-fn all_but(versions: usize, purged: &[usize]) -> Vec<usize> {
+pub(crate) fn all_but(versions: usize, purged: &[usize]) -> Vec<usize> {
 	(0..versions).filter(|at| !purged.contains(at)).collect()
 }
 

@@ -18,7 +18,7 @@ use nibkeep_versions::{Added, Base, Pack, Packing, Recipe, RecipeReader};
 
 use super::StoredLog;
 use super::purges::Going;
-use super::versions::{ContentReader, Text, With, stated_length};
+use super::versions::{ContentReader, MOST_PROVEN, Text, With, stated_length};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::file::{PackRow, Settled, Writes};
@@ -947,7 +947,11 @@ impl StoredLog {
 		content: &Hash,
 		keys: &SpaceKeys,
 	) -> Result<Option<ContentReader>, StoreError> {
-		if let Some((reader, _)) = self.open_copy(content, self.sources(content)?)? {
+		let (copies, mut left) = (self.sources(content)?, MOST_PROVEN);
+		let others = copies.len() == 1
+			&& (self.is_in_packs(content)?
+				|| !self.stated_recipes(content, None, keys)?.is_empty());
+		if let Some((reader, _)) = self.open_copy(content, copies, (others, &mut left))? {
 			return Ok(Some(ContentReader::Blob(Box::new(reader))));
 		}
 		match self.open_content(content, keys) {
@@ -976,8 +980,8 @@ impl StoredLog {
 		(pack, read_back): (&Hash, Option<Hash>),
 		(content, length): (&Hash, Option<u64>),
 	) -> Result<Option<RecipeReader<BlobReader<HeldBlob>>>, StoreError> {
-		let copies = self.copies_of_pack(pack, read_back)?;
-		let Some((mut reader, _)) = self.open_copy(pack, copies)? else {
+		let (copies, mut left) = (self.copies_of_pack(pack, read_back)?, MOST_PROVEN);
+		let Some((mut reader, _)) = self.open_copy(pack, copies, (false, &mut left))? else {
 			return Ok(None);
 		};
 		let Ok(Some(read)) = Pack::read(&mut reader) else {
@@ -1199,6 +1203,35 @@ impl StoredLog {
 		Ok(read)
 	}
 
+	/// Which of these sealed copies of a pack the replica is to read versions from: the one that
+	/// it read versions from before, or the first that holds the pack, as reading each whole
+	/// shows, since only their keys say so. `None` if there is no copy, or it was stopped.
+	fn copy_to_read_back(
+		&self,
+		pack: &Hash,
+		copies: &[(Hash, BlobKey)],
+		before: Option<&PackRow>,
+		stop: &dyn Fn() -> bool,
+	) -> Option<Hash> {
+		if let [] | [_] = copies {
+			return copies.first().map(|(sealed, _)| *sealed);
+		}
+		let read_back = (before.filter(|row| !row.versions.is_empty())).and_then(|row| row.sealed);
+		if copies.iter().any(|(sealed, _)| Some(*sealed) == read_back) {
+			return read_back;
+		}
+		for (sealed, BlobKey { key, .. }) in copies {
+			let opened = self.blobs.open(sealed);
+			let Ok(reader) = opened.and_then(|blob| BlobReader::new(key, *pack, blob)) else {
+				continue;
+			};
+			if reads_whole(reader, stop)? {
+				return Some(*sealed);
+			}
+		}
+		copies.last().map(|(sealed, _)| *sealed)
+	}
+
 	/// What the replica finds of a pack now, `before` being what it found last. `None` if it
 	/// was stopped.
 	fn taken_in(
@@ -1209,10 +1242,11 @@ impl StoredLog {
 		keeps: &dyn Fn(Option<u64>) -> bool,
 		(most, stop): (u64, &dyn Fn() -> bool),
 	) -> Result<Option<TakenIn>, StoreError> {
-		let read_back = before.and_then(|row| row.sealed);
-		let copy = (self.copies_of_pack(&pack.content, None)?.into_iter())
-			.map(|(sealed, _)| sealed)
-			.max_by_key(|sealed| Some(*sealed) == read_back);
+		let copies = self.copies_of_pack(&pack.content, None)?;
+		let copy = self.copy_to_read_back(&pack.content, &copies, before, stop);
+		if copy.is_none() && !copies.is_empty() {
+			return Ok(None);
+		}
 		// What was found of the same copy, or of its absence, stands unless the pack covers a
 		// version now that it did not then.
 		let is_same = |row: &&PackRow| row.sealed == copy && row.held == copy.is_some();
@@ -1245,7 +1279,7 @@ impl StoredLog {
 			Some(sealed) => {
 				let read = || {
 					let copies = self.copies_of_pack(&pack.content, Some(sealed))?;
-					self.open_copy(&pack.content, copies)
+					self.open_copy(&pack.content, copies, (false, &mut 0))
 				};
 				let (Some((one, size)), Some((other, _))) = (read()?, read()?) else {
 					return Ok(Some(TakenIn::AsBefore));

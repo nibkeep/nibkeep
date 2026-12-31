@@ -1822,7 +1822,7 @@ fn the_rest_of_a_small_part_makes_a_row() {
 
 /// A wrapped key, as an infected replica that holds the secrets makes one, that says that `key`
 /// opens the sealed blob `sealed` of the device's space to `content`, which is a secret.
-fn forged_secret_key(
+pub(crate) fn forged_secret_key(
 	device: &Device,
 	(sealed, content): (Hash, Hash),
 	key: nibkeep_crypto::Key,

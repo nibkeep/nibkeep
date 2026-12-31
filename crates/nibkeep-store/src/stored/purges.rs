@@ -759,8 +759,9 @@ impl StoredLog {
 	/// Whether a pack that the replica holds holds a content that is neither one of a version
 	/// that it covers nor new text made for one.
 	fn holds_more(&self, pack: &PackOf) -> Result<bool, StoreError> {
-		let copies = self.copies_of_pack(&pack.content, None)?;
-		let Some((mut reader, _)) = self.open_copy(&pack.content, copies)? else {
+		let (copies, mut left) = (self.copies_of_pack(&pack.content, None)?, MOST_PROVEN);
+		let Some((mut reader, _)) = self.open_copy(&pack.content, copies, (false, &mut left))?
+		else {
 			return Ok(false);
 		};
 		let Ok(Some(held)) = Pack::read(&mut reader) else {

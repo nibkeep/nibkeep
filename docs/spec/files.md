@@ -148,7 +148,7 @@ A replica reads a content from any of these that it holds:
 
 Whichever it reads, it checks the whole content against the hash that the version states. Only a reader that reads a part of a blob relies on the blob's own tags ([Cryptography](crypto.md#6-sealed-blobs)). A source that does not give the content counts as holding nothing.
 
-Any device that may edit the space can state a content beside a recipe, or in a pack, that gives something else. So a replica goes by a pack that it read back before it goes by a recipe. Where several recipes may give the content, or packs that it did not read back yet, it reads each whole and takes the first that gives the content. It may bound that work. Then it takes one that it did not check, and a reader of the whole content finds out.
+Any device of the space can make a key that says that some sealed blob holds a content, and any that may edit the space can state a content beside a recipe, or in a pack, that gives something else. So where a replica has several sources of a content by their word, it reads each whole and takes the first that gives the content: blobs of its own first, then a pack, then a recipe. A pack that it read back needs no such reading, nor does the only source. It may bound that work. Then it takes one that it did not check, and a reader of the whole content finds out.
 
 **Recipes.** A recipe says how a content is put together. It is the CBOR array `[contents, pieces]`:
 
@@ -201,7 +201,7 @@ A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](cryp
 
 But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. What an origin or a checkout says that a plain copy held, or a thumbnail that it was made of, only names a content, and needs none. Nor is one whose keys disagree on what it holds. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
 
-A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back.
+A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back. Of several sealed blobs whose keys say that they hold one pack, it reads back the one that does.
 
 **Who makes one, and of what.** Any replica that may edit the file. It leaves out the current versions and the blobs that they are read from, versions that another pack covers, and purged ones. When it does so is the engine's choice ([technical design](../Technical-design.md#153-packing)). A pack is never written again: later versions get a pack of their own. It counts by any statement of it, current or replaced, so only a purge takes it away.
 

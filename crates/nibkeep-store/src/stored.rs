@@ -39,7 +39,7 @@ use purges::Naming;
 pub use purges::{Going, Left, StalePack};
 pub use releases::PackReadBack;
 pub use versions::{Before, ContentReader};
-use versions::{Prepared, Text, Version, With};
+use versions::{MOST_PROVEN, Prepared, Text, Version, With};
 
 mod packs;
 mod purges;
@@ -2410,7 +2410,8 @@ impl StoredLog {
 	}
 
 	/// Opens the content with the hash `content` for reading, from a sealed copy that the
-	/// replica holds: with several, or several keys that say to be of it, the first that opens.
+	/// replica holds: with several, or several keys that say to be of it, the first that gives
+	/// it, as reading each whole shows, as far as [`StoredLog::open_content`] reads them so.
 	/// The reader can start anywhere, and checks the content hash when it reads all of the
 	/// content in order.
 	///
@@ -2419,21 +2420,12 @@ impl StoredLog {
 	/// Returns an error if the replica holds no copy, or the copy is damaged.
 	pub fn open_blob(&self, content: &Hash) -> Result<BlobReader<HeldBlob>, StoreError> {
 		let copies = self.checked_last(content)?;
-		let mut failed = None;
-		for copy in &copies {
-			let opened = self.blobs.open(&copy.sealed).and_then(|file| {
-				let mut reader = BlobReader::new(&copy.key, *content, file)?;
-				if copies.len() > 1 {
-					opens(&mut reader)?;
-				}
-				Ok(reader)
-			});
-			match opened {
-				Ok(reader) => return Ok(reader),
-				Err(error) => failed = failed.or(Some(error)),
-			}
-		}
-		Err(failed.map_or(StoreError::MissingBlob, blob_error))
+		let copies: Vec<(Hash, &Key)> = (copies.iter())
+			.map(|copy| (copy.sealed, &copy.key))
+			.collect();
+		let opened = self.open_first(content, &copies, (false, &mut { MOST_PROVEN }));
+		let opened = opened.map(|(reader, _)| reader);
+		opened.map_err(|failed| failed.map_or(StoreError::MissingBlob, blob_error))
 	}
 
 	/// Reads every sealed copy of the content that the replica holds in full, also if it is
