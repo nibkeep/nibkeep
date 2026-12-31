@@ -16,6 +16,8 @@ use nibkeep_node::{Library, NewLibrary, NewProtection, NodeError, Unlocker};
 use nibkeep_store::StoreError;
 use nibkeep_testkit::{TestRng, child, millis_at};
 
+use crate::common::{self, changes_of, keys_since, own_key, pair_device, sync_rounds};
+
 const PASSPHRASE: &str = "correct horse";
 
 /// Set in a child, to the directory of its test.
@@ -132,6 +134,36 @@ fn two_libraries_of_one_replica_open_at_once_write_each_on_what_the_other_wrote(
 	assert_eq!(found(&reopened, "Hedy"), ["Hedy Lamarr"]);
 	let report = reopened.verify(now()).expect("verifies");
 	assert!(report.is_sound(), "{report:?}");
+}
+
+/// One of them revokes a device, which gives the space a new key.
+#[test]
+fn what_one_writes_after_another_revoked_a_device_is_closed_to_that_device() {
+	let mut rng = TestRng::new("revoked elsewhere");
+	let (directory, mut one) = common::library("revoked elsewhere", &mut rng);
+	let mut phone = pair_device(&mut one, "revoked elsewhere", "phone", &mut rng);
+	sync_rounds(&mut one, &mut phone, common::now(), 1);
+	let mut other = open(&directory);
+	let lost = own_key(&phone).id();
+	let lost = (other.replicas().expect("lists").into_iter())
+		.find(|replica| (replica.signing.as_ref()).is_some_and(|key| key.id() == lost))
+		.expect("lists it")
+		.id;
+	let (personal, own) = (one.personal_space(), own_key(&one).id());
+	let before = changes_of(&mut one, personal, common::now());
+	other
+		.revoke(&[lost], common::now(), &mut rng)
+		.expect("revokes");
+	add_person(&mut one, "Grace Hopper", &mut rng);
+	add_person(&mut other, "Ada Lovelace", &mut rng);
+	let holds = changes_of(&mut one, personal, common::now());
+	let keys = keys_since(&before, &holds, own);
+	assert_eq!(keys.len(), 2);
+	assert_ne!(keys[0], 0, "the phone holds the first key");
+	assert_eq!(keys[0], keys[1]);
+	// Each reads what the other wrote with the new key.
+	assert_eq!(found(&one, "Lovelace"), ["Ada Lovelace"]);
+	assert_eq!(found(&other, "Hopper"), ["Grace Hopper"]);
 }
 
 #[test]

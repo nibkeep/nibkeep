@@ -150,6 +150,9 @@ pub struct Library {
 	/// For each space, the state mark and the wall clock at which this replica last brought
 	/// its account of the space up to date ([`accounts`]).
 	pub(crate) accounts_refreshed: std::cell::RefCell<BTreeMap<SpaceId, (StateMark, u64)>>,
+	/// When the key file was written last, and its length, as this library last read it for
+	/// the keys that another program saved there ([`Library::take_saved_keys`]).
+	pub(crate) keys_read: Option<(std::time::SystemTime, u64)>,
 	/// What reads pictures to make thumbnails, if the program brought it
 	/// ([`Library::make_thumbnails_with`]).
 	pub(crate) thumbnailer: Option<std::sync::Arc<dyn thumbnails::Thumbnailer>>,
@@ -428,6 +431,7 @@ impl Library {
 				in_use,
 				wall: std::cell::Cell::new(wall_clock()),
 				accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+				keys_read: None,
 				noting: std::cell::RefCell::default(),
 				acting: None,
 				migrations: nibkeep_std::migrations(),
@@ -713,6 +717,7 @@ impl Library {
 			in_use,
 			wall: std::cell::Cell::new(wall_clock()),
 			accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+			keys_read: None,
 			noting: std::cell::RefCell::default(),
 			acting: None,
 			migrations: nibkeep_std::migrations(),
@@ -1574,6 +1579,7 @@ impl Library {
 
 	/// Catches up with what others wrote to a space, as [`Library::catch_up`] does.
 	fn catch_up_space(&mut self, space: SpaceId) -> Result<bool, NodeError> {
+		let given = self.take_saved_keys();
 		let open = self
 			.spaces
 			.get_mut(&space)
@@ -1581,6 +1587,12 @@ impl Library {
 		let caught_up = open.stored.catch_up(&open.keys)?;
 		if caught_up {
 			self.read_again(space)?;
+		}
+		// The other may have ended a replica that holds the key this one wrote with.
+		if given {
+			self.choose_writing_keys()?;
+		} else if caught_up {
+			self.writes_with_a_safe_key(space)?;
 		}
 		Ok(caught_up)
 	}

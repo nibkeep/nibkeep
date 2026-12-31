@@ -1024,6 +1024,39 @@ impl Library {
 		Ok(())
 	}
 
+	/// Takes the keys of the spaces that another program of this replica saved since this one
+	/// last read the key file, and returns whether it lacked one. A key file that cannot be
+	/// read now is read at the next change.
+	pub(crate) fn take_saved_keys(&mut self) -> bool {
+		let path = self.directory.join(super::KEYS);
+		let Ok(written) =
+			std::fs::metadata(&path).and_then(|file| Ok((file.modified()?, file.len())))
+		else {
+			return false;
+		};
+		if self.keys_read == Some(written) {
+			return false;
+		}
+		let key_file = nibkeep_keys::KeyFile::read(&path);
+		let Ok(replica) = key_file.and_then(|file| file.replica(&self.compartment)) else {
+			return false;
+		};
+		self.keys_read = Some(written);
+		let mut given = false;
+		for (space, keys) in &replica.spaces {
+			let Some(open) = self.spaces.get_mut(space) else {
+				continue;
+			};
+			let held: BTreeSet<u64> = open.keys.epochs().collect();
+			for (epoch, key) in keys.iter().filter(|(epoch, _)| !held.contains(epoch)) {
+				open.keys.insert(*epoch, key.clone());
+				given = true;
+			}
+		}
+		self.replica.spaces = replica.spaces;
+		given
+	}
+
 	/// Saves keys of a space with the replica's other keys, in the key file as it is on the
 	/// disk, and gives them to the space.
 	fn save_space_keys(

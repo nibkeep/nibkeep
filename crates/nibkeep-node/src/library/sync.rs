@@ -2526,6 +2526,7 @@ impl<'a> Joining<'a> {
 					in_use,
 					wall: std::cell::Cell::new(super::wall_clock()),
 					accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+					keys_read: None,
 					noting: std::cell::RefCell::default(),
 					acting: None,
 					migrations: nibkeep_std::migrations(),
