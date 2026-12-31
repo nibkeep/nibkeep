@@ -738,12 +738,12 @@ impl Library {
 		// Each space follows its groups before it takes or makes a change; one that cannot keeps
 		// the library from opening no more than any unreadable space does, and the next sync
 		// tries again. Then the groups say which first change each space that lacks one takes.
-		let outdated = self.outdated_spaces();
+		let mut outdated = self.outdated_spaces();
+		// One that cannot forget its packs now stays outdated, and the next opening tries again.
+		outdated.retain(|space| {
+			(self.spaces.get_mut(space)).is_some_and(|open| open.stored.forget_packs().is_ok())
+		});
 		for &space in &outdated {
-			if let Some(open) = self.spaces.get_mut(&space) {
-				let keys = open.keys.clone();
-				let _ = open.stored.forget_packs(&keys);
-			}
 			self.ready_for_set_aside_purges(
 				space,
 				now,

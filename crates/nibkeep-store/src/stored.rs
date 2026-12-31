@@ -1003,10 +1003,20 @@ impl StoredLog {
 	///
 	/// # Errors
 	///
-	/// Returns an error if the log file cannot be written.
-	pub fn forget_packs(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+	/// Returns an error if the log file cannot be read or written.
+	pub fn forget_packs(&mut self) -> Result<(), StoreError> {
+		self.check_usable()?;
 		self.check_not_in_batch()?;
-		self.changing(keys, |stored| stored.file().forget_packs())
+		let rows = self.file().pack_rows()?;
+		let writes = Writes {
+			unknown_packs: rows.into_iter().map(|row| row.statement).collect(),
+			..Writes::default()
+		};
+		if !writes.is_empty() {
+			self.commit_pending();
+			self.save_records(&writes)?;
+		}
+		Ok(())
 	}
 
 	/// Decides again which of all the changes count, by the rules of today, and saves it, with
@@ -3552,6 +3562,7 @@ impl StoredLog {
 			let _ = self.file_mut().rollback();
 			return Err(error);
 		}
+		let rows_before = self.file().rows_written();
 		let result = change(self);
 		// The log's own account of a storage failure, taken before anything builds the log
 		// again, which forgets it.
@@ -3565,6 +3576,10 @@ impl StoredLog {
 		if storage_failed {
 			self.reload(keys);
 		} else if result.is_err() || self.file().in_transaction() {
+			debug_assert!(
+				result.is_err() || self.file().rows_written() == rows_before,
+				"a change wrote to the log file and did not save it"
+			);
 			// A change that saved left no transaction of the log file open; what else is open
 			// is left out, and the state file's transaction of the burst, if any, stays.
 			self.roll_back_change(keys);

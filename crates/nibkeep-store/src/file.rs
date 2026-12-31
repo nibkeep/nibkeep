@@ -739,6 +739,11 @@ impl LogFile {
 		!self.connection().is_autocommit()
 	}
 
+	/// How many rows it wrote since it was opened.
+	pub(crate) fn rows_written(&self) -> u64 {
+		self.connection().total_changes()
+	}
+
 	/// Commits the transaction.
 	pub(crate) fn commit(&mut self) -> Result<(), StoreError> {
 		self.run("COMMIT")
@@ -792,11 +797,6 @@ impl LogFile {
 			[version],
 		)
 		.map(drop)
-	}
-
-	/// Forgets what the replica found of each pack, in the transaction that has begun.
-	pub(crate) fn forget_packs(&self) -> Result<(), StoreError> {
-		self.write("DELETE FROM packs", []).map(drop)
 	}
 
 	/// Writes anew which changes hold each sealed statement, from the changes' headers, in the
