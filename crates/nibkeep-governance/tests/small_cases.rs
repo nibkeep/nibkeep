@@ -3,6 +3,7 @@
 //! rules ([log](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#13-what-always-holds)).
 
 mod groups;
+mod longer;
 mod reckoning;
 mod tales;
 mod world;
@@ -250,8 +251,13 @@ fn check(world: &mut World, case: &Case) -> Result<(), Broken> {
 		let Some((theirs, first)) = reckoning.ended_by(at) else {
 			continue;
 		};
-		let theirs = theirs & !case.changes[at].below & !(1 << at);
-		if theirs == 0 || first {
+		// Somebody else who may end its author may have done so without knowing of it.
+		let by_another = each(counting & !theirs).any(|by| reckoning.ends(by, at));
+		// Of what they wrote, it ends what they need the role for that it takes.
+		let theirs = each(theirs)
+			.filter(|&other| reckoning.ends(at, other))
+			.fold(0, |set: Set, other| set | (1 << other));
+		if theirs == 0 || first || by_another {
 			continue;
 		}
 		let without = world.decide(case, all & !theirs);

@@ -556,7 +556,8 @@ impl<'a> Members<'a> {
 
 	/// The person whose key `key` is at fact `at`, as [`Members::who`] finds it, without
 	/// what it found before. It is undecided only where that makes them somebody else. Only the
-	/// owners of the key and of those that a group lists matter, as a key that the space alone lists is on one record, and joins none.
+	/// owners of the key and of those that a group lists matter, as a key that the space alone
+	/// lists is on one record, and joins none.
 	fn find_who(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Who {
 		let Some(through) = self.through_groups(at) else {
 			let owners = self.owners(key, at, labels);

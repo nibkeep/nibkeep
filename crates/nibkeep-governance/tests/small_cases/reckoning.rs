@@ -6,6 +6,7 @@
 
 use nibkeep_governance::Role;
 
+use super::groups::GroupAct;
 use super::world::{Act, Case, KEYS, Key, PEOPLE, Person, Set, each, holds};
 
 /// 30 days in milliseconds, which a claim to the admin role waits.
@@ -192,6 +193,8 @@ impl<'a> Reckoning<'a> {
 			let could = !self.agents[change.author as usize]
 				&& !records.is_empty()
 				&& match change.act {
+					Act::Group(GroupAct::KeepOut(key, true)) if own_key(key) => true,
+					Act::Group(GroupAct::KeepOut(..) | GroupAct::Give(_)) => could_be(Role::Admin),
 					Act::Found { .. } | Act::Group(_) => false,
 					Act::Pass | Act::Choose(..) | Act::Withdraw(..) => true,
 					Act::List(_, person)
@@ -342,6 +345,13 @@ impl<'a> Reckoning<'a> {
 				.any(|(listed, of)| listed == key && of == person)
 		};
 		match change.act {
+			// Each member keeps themselves out through groups, by the record of a key of theirs.
+			Act::Group(GroupAct::KeepOut(key, true))
+				if key == change.author || self.owner(key, at) == Some(person) =>
+			{
+				Some(Role::Viewer)
+			}
+			Act::Group(GroupAct::KeepOut(..) | GroupAct::Give(_)) => Some(Role::Admin),
 			Act::Found { .. } | Act::Group(_) => None,
 			Act::Invite(key, _) => {
 				let new = self.is_new(key.owner(), at);
@@ -633,16 +643,64 @@ impl<'a> Reckoning<'a> {
 	}
 
 	/// Whether a change that does not count would have taken the last admin when it was refused:
-	/// from the counting changes, or those of them that it builds on, with any of the others
-	/// that could have counted then.
+	/// from the counting changes, or from those that counted then, as the rest is decided again
+	/// after each that is refused.
 	pub(super) fn would_leave_no_admin(&self, at: usize) -> bool {
-		let others = self.held & !self.counting & !self.never & !(1 << at);
-		let takes_the_last =
-			|before: Set| !self.leaves_no_admin(before) && self.leaves_no_admin(before | (1 << at));
-		self.given(at).is_some()
-			&& (0..=others).filter(|some| some & !others == 0).any(|some| {
-				let with = self.counting | some;
-				takes_the_last(with & self.case.changes[at].below) || takes_the_last(with)
+		self.given(at).is_some() && self.refused_after(at, 0)
+	}
+
+	/// Of some changes that count, the one that is refused, if they leave members and no admin:
+	/// the first that does by those that it builds on and itself, or else the latest that took
+	/// the role from an admin.
+	fn refused_of(&self, then: Set) -> Option<usize> {
+		let below = |at: usize| self.case.changes[at].below & then;
+		let mut givers = each(then & !1).filter(|&at| self.given(at).is_some());
+		givers
+			.find(|&at| self.leaves_no_admin(below(at) | (1 << at)))
+			.or_else(|| {
+				let takes = |at: usize| {
+					self.given(at).is_some_and(|(person, role)| {
+						role < Role::Admin
+							&& self.lowest_of_latest(person, below(at)) == Role::Admin
+					})
+				};
+				let latest = each(then & !1).rev().find(|&at| takes(at));
+				latest.filter(|_| self.leaves_no_admin(then))
 			})
+	}
+
+	/// Whether a change could have been refused once some were, or once more of those that do
+	/// not count were.
+	fn refused_after(&self, at: usize, refused: Set) -> bool {
+		let could: Set = self.held & !self.never & !refused;
+		let next = (0..=could)
+			.filter(|then| then & !could == 0)
+			.filter_map(|then| self.refused_of(then).map(|next| (next, then)))
+			.filter(|&(next, _)| !holds(self.counting, next))
+			.filter(|&(_, then)| self.could_have_counted(then, refused))
+			.fold(0, |set: Set, (next, _)| set | (1 << next));
+		holds(next, at) || each(next).any(|next| self.refused_after(at, refused | (1 << next)))
+	}
+
+	/// Whether some changes could have been those that count, once some others were refused:
+	/// their authors had the right to them, and each that is missing had something against it.
+	/// Its author had no right to it, or somebody who had the right to ended them, and the
+	/// missing one did not know of what undid that.
+	fn could_have_counted(&self, then: Set, refused: Set) -> bool {
+		let reckoning = Self::new(self.case, self.held, then);
+		let could = self.held & !self.never & !refused;
+		each(could & !1).all(|at| {
+			let has_right = reckoning.has_right(at);
+			if holds(then, at) || !has_right {
+				return holds(then, at) == has_right;
+			}
+			each(could).any(|by| {
+				let undone = || {
+					each(self.case.changes[at].below & then)
+						.any(|undoing| reckoning.ends(undoing, by))
+				};
+				reckoning.ends(by, at) && reckoning.has_right(by) && !undone()
+			})
+		})
 	}
 }

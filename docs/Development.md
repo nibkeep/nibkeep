@@ -131,7 +131,7 @@ NIBKEEP_LAZYFS=~/Work/lazyfs/lazyfs/build/lazyfs cargo test -p nibkeep-store --t
 
 ## Small cases
 
-Some tests try every small case of a rule: all that a few devices may write or do, up to a number of steps and in every order. The usual tests take a part of the cases, or fewer steps. The rest takes about half an hour and is run by hand after a change to which changes count, to purges, secrets or keys, or to a relay's mailboxes:
+Some tests try every small case of a rule: all that a few devices may write or do, up to a number of steps and in every order. Others write longer cases at random, the same ones each time. The usual tests take a part of the cases, or fewer steps. The rest takes about half an hour and is run by hand after a change to which changes count, to purges, secrets or keys, or to a relay's mailboxes:
 
 ```sh
 cargo test --release -p nibkeep-governance --test tests -- --ignored small_cases::
