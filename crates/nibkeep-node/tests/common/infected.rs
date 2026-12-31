@@ -4,6 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::sync::Mutex;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::ShortKey;
@@ -13,6 +14,7 @@ use nibkeep_node::{Library, NodeError, SyncError, Synced, Syncing};
 use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer};
 
 use super::in_process::pipes;
+use super::kinds::{HOLDING, ITEM, Kinds, MESSAGE, of_holding, sent_as};
 
 /// What an infected device sends beside what its library holds.
 #[derive(Default)]
@@ -33,6 +35,22 @@ pub(crate) struct MadeUp<'a> {
 	pub(crate) withheld: Option<&'a BTreeSet<ChangeId>>,
 	/// The spaces that it syncs though its library holds nothing of them.
 	pub(crate) asks: BTreeSet<SpaceId>,
+	/// The kinds of what it made up that it sent so far, each named as [`sent_as`] names it.
+	pub(crate) sent: Mutex<Kinds>,
+}
+
+impl MadeUp<'_> {
+	/// Notes that it sent something of this kind.
+	fn note(&self, what: &str, kind: &str) {
+		let mut sent = self.sent.lock().expect("no other holder panicked");
+		sent.insert(sent_as(what, kind));
+	}
+
+	/// Notes that it sent an item of this kind, in a message of its own.
+	fn note_item(&self, item: &str) {
+		self.note(MESSAGE, "Item");
+		self.note(ITEM, item);
+	}
 }
 
 /// What came to an infected device: the spaces that it was sent anything of, with the changes.
@@ -199,6 +217,15 @@ impl Holder for Infected<'_> {
 			}
 			Holding::Drafts { .. } => false,
 		} || (self.made.misstated.iter()).any(|(_, misstated)| *misstated == holding);
+		if made {
+			self.made.note(HOLDING, of_holding(holding));
+			// A key goes with what it says it holds of it, and is asked of it nowhere else.
+			match holding {
+				Holding::RecordKey { .. } => self.made.note_item("RecordKey"),
+				Holding::BlobKey { .. } => self.made.note_item("BlobKey"),
+				Holding::Change { .. } | Holding::Account { .. } | Holding::Drafts { .. } => {}
+			}
+		}
 		Ok(made || (!self.asks(space) && self.syncing.sends(space, peer, holding)?))
 	}
 
@@ -252,6 +279,7 @@ impl Holder for Infected<'_> {
 		id: ChangeId,
 	) -> Result<Option<Parcel>, NodeError> {
 		if let Some(parcel) = self.made_up(space, id) {
+			self.made.note_item("Change");
 			return Ok(Some(parcel.clone()));
 		}
 		if self.asks(space) {
@@ -275,7 +303,10 @@ impl Holder for Infected<'_> {
 		sealed: &Hash,
 	) -> Result<Option<(u64, BlobBytes<'_>)>, NodeError> {
 		match self.made.blobs.get(&(space, *sealed)) {
-			Some(bytes) => Ok(Some((bytes.len() as u64, Box::new(*bytes)))),
+			Some(bytes) => {
+				self.made.note_item("Blob");
+				Ok(Some((bytes.len() as u64, Box::new(*bytes))))
+			}
 			None if self.asks(space) => Ok(None),
 			None => self.syncing.blob(space, sealed),
 		}
@@ -339,7 +370,10 @@ impl Holder for Infected<'_> {
 			.find(|(of, _, page)| *of == space && Hash::of(page) == *id)
 			.map(|(_, _, page)| page.to_vec());
 		match made {
-			Some(page) => Ok(Some(page)),
+			Some(page) => {
+				self.made.note_item("Account");
+				Ok(Some(page))
+			}
 			None if self.asks(space) => Ok(None),
 			None => self.syncing.account(space, id),
 		}

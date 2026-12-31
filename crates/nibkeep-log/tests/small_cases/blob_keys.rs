@@ -55,7 +55,7 @@ enum Wrapped {
 impl Claim {
 	/// What reading the blob with it shows.
 	const fn is_true(self) -> bool {
-		self.right_content && self.key.is_none()
+		self.right_content && self.key.is_none() && !matches!(self.wrapped, Wrapped::Badly)
 	}
 
 	/// Whether two say the same content and hold the same key.

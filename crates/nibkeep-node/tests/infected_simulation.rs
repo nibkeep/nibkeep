@@ -53,7 +53,7 @@ use std::path::PathBuf;
 
 use crate::common::in_process::{Pipe, settle};
 use crate::common::infected::{Infected, MadeUp, sync_infected};
-use crate::common::kinds::{self, Kinds};
+use crate::common::kinds::{self, Kinds, TO_MAILBOX, sent_as};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
 use nibkeep_base::cbor::{self, ToCbor as _};
@@ -327,6 +327,8 @@ struct Run {
 	seen: BTreeMap<&'static str, usize>,
 	/// The kinds of what the infected device's changes hold.
 	wrote: Kinds,
+	/// The kinds of what it sent of its own making, each named as [`sent_as`] names it.
+	sent: Kinds,
 	/// What came of each forged change, as counted in `seen` once.
 	fates: BTreeSet<(ChangeId, &'static str)>,
 	mail: Mail,
@@ -500,6 +502,7 @@ impl Run {
 			log: vec![format!("the infected device is {infection:?}")],
 			seen: BTreeMap::new(),
 			wrote: Kinds::new(),
+			sent: Kinds::new(),
 			fates: BTreeSet::new(),
 			mail,
 			mailbox_moves: TestRng::new(&format!("{name}, mailbox moves")),
@@ -1969,11 +1972,13 @@ impl Run {
 			forged,
 			honest,
 			withheld,
+			sent,
 			..
 		} = self;
 		let honest = &mut honest[device].library;
 		let made = made_up(space, forged, &withheld[device]);
 		let (_, by_infected, by_honest) = sync_infected((infected, &made), honest, initiates, at);
+		sent.append(&mut made.sent.into_inner().expect("no holder panicked"));
 		let settled = by_honest
 			.as_ref()
 			.map(|(synced, known)| settle(honest, synced, known, (at, device)));
@@ -2132,6 +2137,9 @@ impl Run {
 		}
 		if step == STEPS / 6 {
 			self.infected_takes_over();
+		}
+		if step == STEPS / 5 {
+			self.infected_asks_the_rest();
 		}
 		if step == STEPS / 4 {
 			self.infected_cleans_up();
@@ -2836,6 +2844,47 @@ impl Run {
 		self.mailbox_round();
 	}
 
+	/// Once a run, a fifth in: the infected device asks the person's mailbox, in turn, what its
+	/// draws seldom come to, so that a few runs ask everything that a device may.
+	fn infected_asks_the_rest(&mut self) {
+		let own = self.infected_key_id();
+		let known = self.known(true);
+		let (blobs, recipes) = (self.release(), self.release_recipes(&known));
+		for asked in [
+			Request::State,
+			Request::AddKey(own),
+			Request::List(vec![own]),
+			Request::Order(blobs),
+			Request::Order(recipes),
+		] {
+			self.infected_mailbox_asking(Some(asked));
+		}
+	}
+
+	/// An order to let go of the blobs whose keys the infected device holds, or of one that
+	/// nobody does.
+	fn release(&mut self) -> Order {
+		let mut blobs = sealed_blobs_of(&mut self.infected);
+		if blobs.is_empty() {
+			blobs.push(Hash::of(&self.rng.bytes::<32>()));
+		}
+		Order::Release {
+			log: self.personal(),
+			blobs,
+		}
+	}
+
+	/// An order to let go of the recipes of what the infected device knows.
+	fn release_recipes(&self, known: &[Known]) -> Order {
+		Order::ReleaseRecipes {
+			log: self.personal(),
+			changes: (known.iter())
+				.map(|(id, _, _)| *id)
+				.take(MOST_IN_ORDER)
+				.collect(),
+		}
+	}
+
 	/// Once a run, a quarter in: the infected device orders the person's mailbox to carry out
 	/// a purge that counts, of a note that it made and purged by the engine, which the
 	/// honest devices let stand, unless it is an AI agent's replica, which may not purge; and
@@ -2940,23 +2989,8 @@ impl Run {
 					items,
 				}
 			}
-			5 => {
-				let mut blobs = sealed_blobs_of(&mut self.infected);
-				if blobs.is_empty() {
-					blobs.push(Hash::of(&self.rng.bytes::<32>()));
-				}
-				Order::Release {
-					log: personal,
-					blobs,
-				}
-			}
-			6 => Order::ReleaseRecipes {
-				log: personal,
-				changes: (known.iter())
-					.map(|(id, _, _)| *id)
-					.take(MOST_IN_ORDER)
-					.collect(),
-			},
+			5 => self.release(),
+			6 => self.release_recipes(known),
 			7 => Order::RemoveLog { log: personal },
 			_ => Order::Close,
 		}
@@ -3038,6 +3072,7 @@ impl Run {
 			infected,
 			forged,
 			mail,
+			sent,
 			..
 		} = self;
 		let connector = InProcess::new(
@@ -3067,8 +3102,13 @@ impl Run {
 		drop(holder);
 		drop(pipe);
 		drop(connector.answered());
+		sent.append(&mut made.sent.into_inner().expect("no holder panicked"));
 		match outcome {
 			Ok((made, synced)) => {
+				self.sent.extend(messages(
+					&request,
+					(token.is_some(), opening, first.is_some()),
+				));
 				if opening {
 					self.mail.rogue_open = true;
 					self.saw("the infected device opened a mailbox of its own");
@@ -3237,6 +3277,7 @@ impl Run {
 #[derive(Debug)]
 enum Request {
 	None,
+	State,
 	Wait(u32),
 	Order(Order),
 	Cancel(u64),
@@ -3403,6 +3444,10 @@ fn ask<T: nibkeep_sync::Transport>(
 ) -> Result<Option<u64>, nibkeep_node::SyncError> {
 	Ok(match request {
 		Request::None | Request::Fill | Request::Renew => None,
+		Request::State => {
+			session.state()?;
+			None
+		}
 		Request::Wait(days) => {
 			session.set_wait(*days)?;
 			None
@@ -3448,6 +3493,48 @@ fn ask<T: nibkeep_sync::Transport>(
 			None
 		}
 	})
+}
+
+/// The messages to a mailbox by which the infected device made a request there and synced, as
+/// [`ask`] sends them, each named as [`sent_as`] names it: with a token or by the mailbox's ID,
+/// as it opened its own mailbox or not, and where the mailbox has a log to set or not.
+fn messages(request: &Request, (token, opening, has_log): (bool, bool, bool)) -> Kinds {
+	let asked = match request {
+		Request::None | Request::Fill | Request::Renew => None,
+		Request::State => Some("Request::State"),
+		Request::Wait(_) => Some("Request::SetWait"),
+		Request::Order(_) => Some("Request::Order"),
+		Request::Cancel(_) => Some("Request::Cancel"),
+		Request::Lift(_) => Some("Request::Lift"),
+		Request::Object(_) => Some("Request::Object"),
+		Request::AddKey(_) => Some("Request::AddKey"),
+		Request::Owners(_) => Some("Request::SetOwners"),
+		Request::List(_) => has_log.then_some("Request::SetLog"),
+		Request::Recovery(_) => Some("Request::SetRecovery"),
+		Request::Pass => Some("Request::GuestPass"),
+	};
+	let order = match request {
+		Request::Order(order) => Some(match order {
+			Order::Purge { .. } => "Order::Purge",
+			Order::BadItems { .. } => "Order::BadItems",
+			Order::Release { .. } => "Order::Release",
+			Order::RemoveLog { .. } => "Order::RemoveLog",
+			Order::Close => "Order::Close",
+			Order::ReleaseRecipes { .. } => "Order::ReleaseRecipes",
+		}),
+		_ => None,
+	};
+	let hello = if token {
+		"Hello::Open"
+	} else {
+		"Hello::Mailbox"
+	};
+	[Some(hello), asked, order, Some("Request::Sync")]
+		.into_iter()
+		.flatten()
+		.chain(opening.then_some("Request::SetOwners"))
+		.map(|kind| sent_as(TO_MAILBOX, kind))
+		.collect()
 }
 
 /// What a change purges, as the log says it.
@@ -3567,9 +3654,13 @@ fn governing_field(operation: &Operation) -> Option<String> {
 	}
 }
 
+/// What came of a run: the situations that it came to, and the kinds of what the infected device
+/// wrote and sent.
+type Report = (BTreeMap<&'static str, usize>, Kinds, Kinds);
+
 /// Runs one simulation: how often it came to each situation, and the kinds that the infected
 /// device wrote.
-fn simulate(seed: u64, steps: usize) -> (BTreeMap<&'static str, usize>, Kinds) {
+fn simulate(seed: u64, steps: usize) -> Report {
 	// A panic that does not go through the run's report, such as the engine's, still names
 	// the seed.
 	eprintln!("infected simulation seed {seed}");
@@ -3580,12 +3671,15 @@ fn simulate(seed: u64, steps: usize) -> (BTreeMap<&'static str, usize>, Kinds) {
 	run.finish();
 	let folders = run.folders();
 	let situations = std::mem::take(&mut run.seen);
-	let wrote = std::mem::take(&mut run.wrote);
+	let (wrote, sent) = (
+		std::mem::take(&mut run.wrote),
+		std::mem::take(&mut run.sent),
+	);
 	drop(run);
 	for folder in folders {
 		let _ = std::fs::remove_dir_all(folder);
 	}
-	(situations, wrote)
+	(situations, wrote, sent)
 }
 
 #[test]
@@ -3609,7 +3703,7 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 	let workers = std::thread::available_parallelism()
 		.map_or(1, usize::from)
 		.min(8);
-	let reports: Vec<Vec<(BTreeMap<&str, usize>, Kinds)>> = std::thread::scope(|scope| {
+	let reports: Vec<Vec<Report>> = std::thread::scope(|scope| {
 		let handles: Vec<_> = (0..workers)
 			.map(|_| {
 				scope.spawn(|| {
@@ -3633,12 +3727,13 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 			})
 			.collect()
 	});
-	let mut wrote = Kinds::new();
-	for (seen, by_run) in reports.into_iter().flatten() {
+	let (mut wrote, mut sent) = (Kinds::new(), Kinds::new());
+	for (seen, by_run, sent_by_run) in reports.into_iter().flatten() {
 		for (situation, count) in seen {
 			*situations.entry(situation).or_default() += count;
 		}
 		wrote.extend(by_run);
+		sent.extend(sent_by_run);
 	}
 	println!("situations: {situations:#?}");
 	let missed: Vec<&str> = SITUATIONS
@@ -3654,5 +3749,10 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 	assert!(
 		unwritten.is_empty(),
 		"the infected device never wrote: {unwritten:?}"
+	);
+	assert_eq!(
+		sent,
+		crate::infected_kinds::sent(),
+		"what the infected device sent on the left, and what its kinds name as sent on the right"
 	);
 }

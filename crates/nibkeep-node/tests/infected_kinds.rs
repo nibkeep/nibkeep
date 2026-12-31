@@ -6,17 +6,20 @@
 //! - **By the engine's own lists and types:** the governing fields, the operations, the parts
 //!   of a change, the keys of blobs, and what a device says it holds. The simulation notes
 //!   what its changes hold, and its ordinary runs fail if they miss one of [`WRITTEN`].
-//! - **By the engine's source:** the names of the messages of a sync and of a mailbox, whose
-//!   types are the sync crate's own. Which of these messages, and which keys and holdings, the
-//!   simulation sends is kept by hand here: nothing notes them as they are sent.
+//! - **By the engine's source:** the names of the messages of a sync, of a mailbox, of blobs, of
+//!   a pairing and of an invitation, whose types are the sync crate's own. The simulation notes
+//!   which of them it sends of its own making, and what it says it holds, and its ordinary runs
+//!   fail if that is not what is named here ([`sent`]).
 
 use nibkeep_base::Hash;
 use nibkeep_log::KeyOf;
 use nibkeep_sync::Holding;
 
 use crate::common::kinds::{
-	BLOB_KEYS, HOLDINGS, Kinds, OPERATIONS, PARTS, governing_fields, kinds, mailbox_messages,
-	of_blob_key, of_holding, sync_items, sync_messages,
+	BLOB_KEY, BLOB_KEYS, HOLDING, HOLDINGS, ITEM, Kinds, MESSAGE, OF_BLOBS, OF_INVITATION,
+	OF_PAIRING, OPERATIONS, PARTS, TO_MAILBOX, blob_messages, governing_fields, invite_messages,
+	kinds, mailbox_messages, of_blob_key, of_holding, pair_messages, sent_as, sync_items,
+	sync_messages,
 };
 use crate::infected_simulation::WRITTEN;
 
@@ -40,6 +43,7 @@ const DRAFTS: &str = "the runs have no drafts";
 const PROOFS: &str = "only a pass of removals asks for proofs, and the runs have none";
 const TURNS: &str = "it says only whose turn it is, or that something is over";
 const HONEST: &str = "the infected device sends the one that its library makes, never a false one";
+const PAIRED: &str = "the infected device pairs before it turns, and with nobody after";
 
 /// What the simulation leaves out of what the engine's lists name, and why.
 const LEFT_OUT: [(&str, &str); 34] = [
@@ -165,6 +169,65 @@ const MAILBOX: [(&str, Runs); 24] = [
 	("Order::ReleaseRecipes", Write),
 ];
 
+/// The messages of an exchange of blobs.
+const BLOBS_SENT: [(&str, Runs); 10] = [
+	("End", LeaveOut(TURNS)),
+	(
+		"Hello",
+		LeaveOut("only a connection for blobs alone begins so, and the runs have none"),
+	),
+	("Read", LeaveOut(HONEST)),
+	("Follows", LeaveOut(HONEST)),
+	("Ended", LeaveOut(TURNS)),
+	("Offer", LeaveOut(HONEST)),
+	("Offsets", LeaveOut(HONEST)),
+	("Bytes", LeaveOut(HONEST)),
+	("Kept", LeaveOut(HONEST)),
+	("Done", LeaveOut(TURNS)),
+];
+
+/// The messages of a pairing.
+const PAIRING: [(&str, Runs); 5] = [
+	("End", LeaveOut(TURNS)),
+	("Pake", LeaveOut(PAIRED)),
+	("Request", LeaveOut(PAIRED)),
+	("Grant", LeaveOut(PAIRED)),
+	("Joined", LeaveOut(PAIRED)),
+];
+
+/// The messages of an invitation to a space.
+const INVITATION: [(&str, Runs); 7] = [
+	("End", LeaveOut(TURNS)),
+	("Pake", LeaveOut(MEMBERS)),
+	("Request", LeaveOut(MEMBERS)),
+	("Offer", LeaveOut(MEMBERS)),
+	("Listing", LeaveOut(MEMBERS)),
+	("Grant", LeaveOut(MEMBERS)),
+	("Joined", LeaveOut(MEMBERS)),
+];
+
+/// The kinds of messages, and of what they bring and say, that the simulation sends of its own
+/// making, each named as [`sent_as`] names it.
+pub(crate) fn sent() -> Kinds {
+	let tables: [(&str, &[(&str, Runs)]); 8] = [
+		(BLOB_KEY, &KEYS),
+		(HOLDING, &HELD),
+		(MESSAGE, &SYNC),
+		(ITEM, &ITEMS),
+		(TO_MAILBOX, &MAILBOX),
+		(OF_BLOBS, &BLOBS_SENT),
+		(OF_PAIRING, &PAIRING),
+		(OF_INVITATION, &INVITATION),
+	];
+	(tables.into_iter())
+		.flat_map(|(what, table)| {
+			(table.iter())
+				.filter(|(_, runs)| matches!(runs, Write))
+				.map(move |(kind, _)| sent_as(what, kind))
+		})
+		.collect()
+}
+
 /// Checks that `engine`'s kinds are those of `table`, each there once.
 fn check(what: &str, engine: &Kinds, table: &[(&str, Runs)]) {
 	let named = kinds(table.iter().map(|(name, _)| *name));
@@ -205,18 +268,21 @@ fn every_kind_of_key_and_holding_is_sent_or_left_out_by_name() {
 	let text = KeyOf::Text(Hash::of(b"a version"));
 	let named = [KeyOf::Content, text, KeyOf::Secret].map(of_blob_key);
 	assert_eq!(named, BLOB_KEYS);
-	check("keys of blobs", &kinds(BLOB_KEYS), &KEYS);
+	check(BLOB_KEY, &kinds(BLOB_KEYS), &KEYS);
 	let page = Holding::Account {
 		id: Hash::of(b"a page"),
 		issued: 0,
 	};
 	assert_eq!(of_holding(&page), HOLDINGS[3]);
-	check("holdings", &kinds(HOLDINGS), &HELD);
+	check(HOLDING, &kinds(HOLDINGS), &HELD);
 }
 
 #[test]
-fn every_message_of_a_sync_and_a_mailbox_is_sent_or_left_out_by_name() {
-	check("messages of a sync", &sync_messages(), &SYNC);
-	check("items of a sync", &sync_items(), &ITEMS);
-	check("messages to a mailbox", &mailbox_messages(), &MAILBOX);
+fn every_message_between_devices_and_to_a_mailbox_is_sent_or_left_out_by_name() {
+	check(MESSAGE, &sync_messages(), &SYNC);
+	check(ITEM, &sync_items(), &ITEMS);
+	check(TO_MAILBOX, &mailbox_messages(), &MAILBOX);
+	check(OF_BLOBS, &blob_messages(), &BLOBS_SENT);
+	check(OF_PAIRING, &pair_messages(), &PAIRING);
+	check(OF_INVITATION, &invite_messages(), &INVITATION);
 }

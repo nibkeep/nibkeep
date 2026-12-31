@@ -3,9 +3,9 @@
 //! says which are left out and why.
 //!
 //! Where the engine has a list or a type that a test can use, the kinds come from it: a new
-//! one breaks the build, or the test of the kinds, by itself. The messages of a sync and of a
-//! mailbox have types of the sync crate's own, which no other crate can use, so their kinds are
-//! read from its source.
+//! one breaks the build, or the test of the kinds, by itself. The messages of a sync, of a
+//! mailbox, of blobs, of a pairing and of an invitation have types of the sync crate's own, which
+//! no other crate can use, so their kinds are read from its source.
 
 use std::collections::BTreeSet;
 
@@ -15,6 +15,21 @@ use nibkeep_sync::Holding;
 
 /// Kinds, each by its name.
 pub(crate) type Kinds = BTreeSet<String>;
+
+/// Of what the kinds of what a device sends are: types of messages name some alike.
+pub(crate) const HOLDING: &str = "holdings";
+pub(crate) const BLOB_KEY: &str = "keys of blobs";
+pub(crate) const MESSAGE: &str = "messages of a sync";
+pub(crate) const ITEM: &str = "items of a sync";
+pub(crate) const TO_MAILBOX: &str = "messages to a mailbox";
+pub(crate) const OF_BLOBS: &str = "messages of blobs";
+pub(crate) const OF_PAIRING: &str = "messages of a pairing";
+pub(crate) const OF_INVITATION: &str = "messages of an invitation";
+
+/// A kind of what a device sends, named with what it is a kind of, as one of those above.
+pub(crate) fn sent_as(what: &str, kind: &str) -> String {
+	format!("{what}: {kind}")
+}
 
 /// The kinds named so.
 pub(crate) fn kinds<'a>(names: impl IntoIterator<Item = &'a str>) -> Kinds {
@@ -185,9 +200,10 @@ pub(crate) fn of_holding(holding: &Holding) -> &'static str {
 	}
 }
 
-/// The source of the messages of a sync, and of those of a mailbox.
+/// The source of the messages of a sync, of those of a mailbox, and of those of blobs.
 const SYNC: &str = include_str!("../../../nibkeep-sync/src/message.rs");
 const MAILBOX: &str = include_str!("../../../nibkeep-sync/src/mailbox/message.rs");
+const BLOBS: &str = include_str!("../../../nibkeep-sync/src/blob.rs");
 
 /// The messages of a sync between two devices.
 pub(crate) fn sync_messages() -> Kinds {
@@ -207,6 +223,21 @@ pub(crate) fn mailbox_messages() -> Kinds {
 			(variants(MAILBOX, name).into_iter()).map(move |variant| format!("{name}::{variant}"))
 		})
 		.collect()
+}
+
+/// The messages of an exchange of blobs, with a device or a mailbox.
+pub(crate) fn blob_messages() -> Kinds {
+	variants(BLOBS, "BlobMessage")
+}
+
+/// The messages of a pairing.
+pub(crate) fn pair_messages() -> Kinds {
+	variants(SYNC, "PairMessage")
+}
+
+/// The messages of an invitation to a space.
+pub(crate) fn invite_messages() -> Kinds {
+	variants(SYNC, "InviteMessage")
 }
 
 /// The names of the variants of an enum, as its source has them: the words at one tab, up to
