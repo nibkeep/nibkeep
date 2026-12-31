@@ -191,7 +191,9 @@ impl Library {
 
 	/// Gives the versions that the purges which are set aside would take the source of another
 	/// one, before a change that governs the space, which waits for nothing, may have those
-	/// purges count. What this cannot do keeps no such change back, as a revocation is one.
+	/// purges count. What this cannot do keeps no such change back, as a revocation is one. It
+	/// writes nothing while no key is safe ([`Library::choose_writing_key_with`]), as when that
+	/// change gives the space its new key: the next one does.
 	pub(crate) fn ready_for_set_aside_purges(
 		&mut self,
 		space: SpaceId,
@@ -210,9 +212,10 @@ impl Library {
 	) -> Result<(), NodeError> {
 		let open = self.space(space)?;
 		let purges = open.stored.log().purges_set_aside()?;
-		if purges.is_empty() {
+		if purges.is_empty() || !self.writes_with_a_safe_key(space)? {
 			return Ok(());
 		}
+		let open = self.space(space)?;
 		let going = open.stored.going_by(&purges, &open.keys)?;
 		self.take_in_packs(space, (u64::MAX, &|| false))?;
 		self.give_sources(space, (&going, Unreadable::LeaveOut), now, rng)

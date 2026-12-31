@@ -492,8 +492,9 @@ impl Library {
 		self.choose_writing_key_with(space, &roster)
 	}
 
-	/// Settles one space's keys after a sync, as [`Library::settle_keys`] says.
-	fn settle_space(
+	/// Settles one space's keys after a sync, as [`Library::settle_keys`] says, or before the
+	/// sync ends, where this replica is to write something then.
+	pub(super) fn settle_space(
 		&mut self,
 		space: SpaceId,
 		wall_millis: u64,

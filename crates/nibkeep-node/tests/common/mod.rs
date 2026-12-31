@@ -13,6 +13,7 @@ pub(crate) mod mailboxes;
 pub(crate) mod place_rounds;
 pub(crate) mod place_turns;
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
 pub(crate) use in_process::{
@@ -569,6 +570,63 @@ pub(crate) fn own_key(library: &Library) -> nibkeep_crypto::VerifyingKey {
 		.find(|replica| replica.this)
 		.and_then(|replica| replica.signing)
 		.expect("its key")
+}
+
+/// The changes that a library holds of a space.
+pub(crate) fn changes_of(
+	library: &mut Library,
+	space: nibkeep_base::SpaceId,
+	at: u64,
+) -> BTreeMap<nibkeep_log::ChangeId, nibkeep_log::Change> {
+	use nibkeep_sync::{Holder as _, Holding, Peer};
+
+	let peer = Peer::Replica(own_key(library).short());
+	let now = move || at;
+	let syncing = nibkeep_node::Syncing::new(library, &now);
+	let holdings = syncing.holdings(space).expect("reads");
+	(holdings.into_iter())
+		.filter_map(|holding| match holding {
+			Holding::Change { id, .. } => Some(id),
+			_ => None,
+		})
+		.map(|id| {
+			let parcel = syncing.parcel(space, &peer, id).expect("reads");
+			(id, parcel.expect("holds it").change)
+		})
+		.collect()
+}
+
+/// The numbers of the space keys that wrap the ordinary changes which `author` made knowing of
+/// a governing change that came since `before`, among all that a library holds `now`.
+pub(crate) fn keys_since(
+	before: &BTreeMap<nibkeep_log::ChangeId, nibkeep_log::Change>,
+	now: &BTreeMap<nibkeep_log::ChangeId, nibkeep_log::Change>,
+	author: nibkeep_crypto::KeyId,
+) -> Vec<u64> {
+	let new = || now.iter().filter(|(id, _)| !before.contains_key(*id));
+	let governs = |change: &nibkeep_log::Change| change.kind() == nibkeep_log::Kind::Governing;
+	let mut knowing: BTreeSet<_> = (new().filter(|(_, change)| governs(change)))
+		.map(|(&id, _)| id)
+		.collect();
+	// Until no more is found: the changes are in no order.
+	loop {
+		let more: Vec<_> = new()
+			.filter(|(id, change)| {
+				!knowing.contains(*id) && change.parents().iter().any(|it| knowing.contains(it))
+			})
+			.map(|(&id, _)| id)
+			.collect();
+		if more.is_empty() {
+			break;
+		}
+		knowing.extend(more);
+	}
+	new()
+		.filter(|(id, change)| {
+			knowing.contains(*id) && !governs(change) && change.author() == author
+		})
+		.map(|(_, change)| change.epoch())
+		.collect()
 }
 
 /// Whether the replica whose key is `key` is listed in `space`, as `library` knows it, for

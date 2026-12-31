@@ -546,6 +546,9 @@ pub struct Syncing<'a> {
 	removals: Option<&'a mut Removals>,
 	/// The spaces that received changes, which migrate once received.
 	received: BTreeSet<SpaceId>,
+	/// Those of them that received governing ones, since their keys were settled: one of these
+	/// may have ended a replica that holds the key that this one writes with.
+	unsettled: BTreeSet<SpaceId>,
 	/// The sealed blobs offered through `nibkeep/blob/1` that it took, whose room on the
 	/// disk it counted as it took them.
 	room_taken: BTreeSet<Hash>,
@@ -687,6 +690,7 @@ impl<'a> Syncing<'a> {
 			packs_there: BTreeMap::new(),
 			removals: None,
 			received: BTreeSet::new(),
+			unsettled: BTreeSet::new(),
 			room_taken: BTreeSet::new(),
 			held_back: BTreeMap::new(),
 			came_into: BTreeMap::new(),
@@ -955,6 +959,7 @@ impl Syncing<'_> {
 			return Ok(None);
 		}
 		if parcel.change.kind() == nibkeep_log::Kind::Governing {
+			self.settle_before_writing(space);
 			let going = (&going, Unreadable::LeaveOut);
 			let _ = self.library.give_sources(space, going, now, &mut self.rng);
 			return Ok(None);
@@ -963,6 +968,17 @@ impl Syncing<'_> {
 		held_back.purges.push(parcel.clone());
 		held_back.going = std::mem::take(&mut held_back.going).and(going);
 		Ok(Some(true))
+	}
+
+	/// Settles a space's keys if a governing change came since they were settled: before this
+	/// replica writes anything there, so that nothing it writes is under a key that a replica
+	/// holds whose end this sync brought ([`Library::settle_space`]). Keys that cannot be
+	/// settled stop no sync: they are settled again after it, which tells why.
+	fn settle_before_writing(&mut self, space: SpaceId) {
+		if self.unsettled.remove(&space) {
+			let now = (self.now)();
+			let _ = self.library.settle_space(space, now, &mut self.rng);
+		}
 	}
 
 	/// The purges of a space that are held back, with those that wait in the records.
@@ -1077,6 +1093,7 @@ impl Syncing<'_> {
 		// Who the space ended may differ once a governing change came.
 		if (governs || alone) && received {
 			self.ended.borrow_mut().remove(&space);
+			self.unsettled.insert(space);
 		}
 		if received {
 			self.plan = None;
@@ -2018,7 +2035,10 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		self.save_blobs()?;
 		self.save_received_checks();
+		self.settle_before_writing(space);
 		self.take_in_held_back(space, blobs_follow)?;
+		// A governing change may have waited for one of those purges.
+		self.settle_before_writing(space);
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
 		// Packs that came, or what tells of them, say which recipes this replica needs from

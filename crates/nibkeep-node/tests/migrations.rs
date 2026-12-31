@@ -4,7 +4,9 @@
 //! while another device migrated follows the value to its new shape; and an AI agent's
 //! replica migrates nothing.
 
-use crate::common::{library, now, pair_device, sync_rounds, today};
+use crate::common::{
+	changes_of, keys_since, library, now, own_key, pair_device, sync_rounds, today,
+};
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_crypto::PassphraseParams;
 use nibkeep_model::migration::{self, Migrating, Migration, Write};
@@ -345,6 +347,45 @@ fn devices_that_migrate_at_once_write_one_statement() {
 	}
 	assert_eq!(shown(&laptop, ada, &GIVEN), shown(&desktop, ada, &GIVEN));
 	assert_eq!(shown(&laptop, ada, &FAMILY), shown(&desktop, ada, &FAMILY));
+}
+
+/// After two revocations at once no key is safe, and the change that gives the space another
+/// would migrate, as every write does, but with one that an ended device holds.
+#[test]
+fn a_migration_waits_for_a_key_that_no_ended_device_holds() {
+	let mut rng = TestRng::new("migrations, two ends");
+	let (_, mut laptop) = library("migrations, two ends", &mut rng);
+	define(&mut laptop, &mut rng);
+	let ada = person(&mut laptop, "Ada Lovelace", &mut rng);
+	let mut pair = |device| pair_device(&mut laptop, "migrations, two ends", device, &mut rng);
+	let [phone, tablet, mut desktop] = ["phone", "tablet", "desktop"].map(&mut pair);
+	let at = sync_rounds(&mut laptop, &mut desktop, now(), 1);
+	for (by, lost) in [(&mut laptop, &phone), (&mut desktop, &tablet)] {
+		let lost = own_key(lost).id();
+		let lost = (by.replicas().expect("lists").into_iter())
+			.find(|replica| (replica.signing.as_ref()).is_some_and(|key| key.id() == lost))
+			.expect("lists it")
+			.id;
+		by.revoke(&[lost], at, &mut rng).expect("revokes");
+	}
+	let personal = laptop.personal_space();
+	let before = changes_of(&mut laptop, personal, at);
+	laptop.set_migrations(vec![split_names()]);
+	let at = sync_rounds(&mut laptop, &mut desktop, at, 1);
+	assert_eq!(values(&laptop, ada, &GIVEN), [text("Ada")]);
+	let held = changes_of(&mut laptop, personal, at);
+	person(&mut laptop, "Grace", &mut rng);
+	let holds = changes_of(&mut laptop, personal, at);
+	let newest = (holds.iter().find(|(id, _)| !held.contains_key(*id)))
+		.expect("it wrote it")
+		.1
+		.epoch();
+	let migrated = keys_since(&before, &held, own_key(&laptop).id());
+	assert_ne!(migrated.len(), 0);
+	assert!(
+		migrated.iter().all(|key| *key == newest),
+		"{migrated:?}, not {newest}"
+	);
 }
 
 #[test]
