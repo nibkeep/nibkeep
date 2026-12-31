@@ -1,6 +1,9 @@
 //! Cases of more changes than [`super::Cases`] goes through, each a few that somebody chose to
 //! write together: in every order in time, and with any of them missing.
 
+use std::collections::BTreeSet;
+use std::time::{Duration, Instant};
+
 use nibkeep_governance::Role;
 
 use super::groups::{self, GroupAct};
@@ -85,24 +88,38 @@ impl Tale {
 	/// where both are there, the first counts and the second does not, wherever everything of
 	/// `with` is there.
 	fn first_ends_second(&self, group: &Case, (first, second): (usize, usize), with: &[usize]) {
+		let with = [&[first, second], with].concat();
+		self.each_with(group, &with, |counting, at| {
+			holds(counting, at[first]) && !holds(counting, at[second])
+		});
+	}
+
+	/// The same: that one of what is added counts, wherever everything of `with` is there.
+	fn it_counts(&self, group: &Case, it: usize, with: &[usize]) {
+		self.each_with(group, &[&[it], with].concat(), |counting, at| {
+			holds(counting, at[it])
+		});
+	}
+
+	/// Checks which count in every case where everything of `with` is there, by where each of
+	/// what is added is.
+	fn each_with(&self, group: &Case, with: &[usize], is_right: impl Fn(Set, &[usize]) -> bool) {
 		let mut world = World::new();
 		let mut count = 0;
 		self.each(&mut |case, places| {
-			let (Some(first), Some(second)) = (places[first], places[second]) else {
-				return;
-			};
-			if with.iter().any(|&other| places[other].is_none()) {
+			if with.iter().any(|&added| places[added].is_none()) {
 				return;
 			}
 			count += 1;
+			let at: Vec<usize> = places.iter().map(|at| at.unwrap_or(usize::MAX)).collect();
 			let counting = world.decide_with((case, case.all()), (group, group.all()));
 			assert!(
-				holds(counting, first) && !holds(counting, second),
-				"{first} ends {second}, and {:?} count:\n{case:?}",
+				is_right(counting, &at),
+				"of what is added, at {places:?}, {:?} count:\n{case:?}",
 				set(counting)
 			);
 		});
-		assert_ne!(count, 0, "no case has both");
+		assert_ne!(count, 0, "no case has all");
 	}
 }
 
@@ -400,4 +417,115 @@ fn a_key_listed_again_for_its_member_keeps_nothing_waiting() {
 		],
 	}
 	.first_ends_second(&groups::history(), (3, 0), &[1, 2]);
+}
+
+/// A person in the space by two records, one of them an admin's that was made for them, who
+/// lists a device from the one on the other: who comes first among the admins is told by the
+/// record that the device is on, and while that is undecided, nobody takes it for either. So
+/// a removal stands, whenever what the device writes was made.
+#[test]
+fn a_device_between_two_records_of_a_person_undoes_no_removal() {
+	let (founder, partner, sister) = (Person::Founder, Person::Partner, Person::Sister);
+	let mut group = groups::history();
+	group.changes.truncate(2);
+	for (author, act) in [
+		(Key::Sisters, Act::List(Key::SistersNew, sister)),
+		(Key::Sisters, Act::List(Key::Laptop, sister)),
+		(Key::Partners, Act::Group(GroupAct::Agree)),
+	] {
+		let below = group.all();
+		group.changes.push(Change { author, act, below });
+	}
+	Tale {
+		beginning: vec![
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::Group(GroupAct::Add(Role::Editor))),
+			(Key::Desktop, Act::Group(GroupAct::Anchor(4))),
+			(Key::Desktop, Act::Invite(Key::Partners, Role::Admin)),
+			(Key::Desktop, Act::Invite(Key::Sisters, Role::Viewer)),
+			(
+				Key::Desktop,
+				Act::Group(GroupAct::MakeFor(Key::Sisters, founder)),
+			),
+			(Key::Sisters, Act::List(Key::SistersNew, founder)),
+			(Key::Sisters, Act::List(Key::Laptop, founder)),
+		],
+		added: vec![
+			(Key::Partners, Act::Give(sister, Role::None), &[]),
+			(Key::Laptop, Act::List(Key::Laptop, sister), &[]),
+			(Key::Laptop, Act::Give(partner, Role::None), &[1]),
+		],
+	}
+	.it_counts(&group, 0, &[1, 2]);
+}
+
+/// A lost device of a member who is in a group in the space too, and which writes what leaves
+/// open whether the member's other device is in the group, or who else they are: that one may
+/// revoke it whoever they are, so its revocation waits for none of that.
+#[test]
+fn a_revocation_waits_for_nothing_that_only_tells_who_else_its_author_is() {
+	let sister = Person::Sister;
+	let revokes = Act::Revoke(Key::Sisters);
+	let promotes = Act::Give(Person::Partner, Role::Admin);
+	for (name, added) in [
+		(
+			"whether they are in the group",
+			vec![
+				(Key::Sisters, promotes, [].as_slice()),
+				(Key::Sisters, revokes, &[]),
+				(Key::Sisters, revokes, &[]),
+				(Key::SistersNew, revokes, &[1]),
+			],
+		),
+		(
+			"whether they are the partner too",
+			vec![
+				(Key::Sisters, promotes, &[]),
+				(Key::Sisters, revokes, &[]),
+				(Key::Sisters, Act::List(Key::Partners, sister), &[]),
+				(Key::SistersNew, revokes, &[2]),
+			],
+		),
+	] {
+		println!("{name}");
+		let mut beginning = groups::beginning();
+		beginning.push((Key::Desktop, Act::Invite(Key::Partners, Role::Viewer)));
+		beginning.push((Key::Desktop, Act::Invite(Key::Sisters, Role::Admin)));
+		beginning.push((Key::Sisters, Act::List(Key::SistersNew, sister)));
+		Tale { beginning, added }.first_ends_second(&groups::history(), (3, 0), &[1, 2]);
+	}
+}
+
+/// Three devices of a viewer that revoke each other, and what one of them wrote after about
+/// its member's own role, all undecided together: telling what they come to takes no longer
+/// than there are changes to go through for each, however many there are.
+#[test]
+fn many_changes_that_wait_together_are_decided_soon() {
+	let partner = Person::Partner;
+	let mut changes = vec![
+		(Key::Desktop, Act::Found { members: true }),
+		(Key::Desktop, Act::Invite(Key::Partners, Role::Viewer)),
+		(Key::Partners, Act::List(Key::PartnersNew, partner)),
+		(Key::Partners, Act::List(Key::Laptop, partner)),
+	];
+	let begun = changes.len();
+	changes.extend([
+		(Key::Partners, Act::Revoke(Key::PartnersNew)),
+		(Key::PartnersNew, Act::Revoke(Key::Laptop)),
+		(Key::Laptop, Act::Revoke(Key::Partners)),
+	]);
+	let ring = changes.len();
+	changes.extend([(Key::Partners, Act::Give(partner, Role::None)); 400]);
+	let below: Vec<BTreeSet<usize>> = (0..changes.len())
+		.map(|at| match at {
+			at if at < begun => (0..at).collect(),
+			at if at < ring => (0..begun).collect(),
+			at => (0..begun).chain(ring..at).collect(),
+		})
+		.collect();
+	let start = Instant::now();
+	let counting = World::new().decide_many(&changes, &below);
+	let took = start.elapsed();
+	println!("{} count, in {took:?}", counting.len());
+	assert!(took < Duration::from_secs(60), "it took {took:?}");
 }

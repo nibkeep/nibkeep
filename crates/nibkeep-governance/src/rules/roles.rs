@@ -194,26 +194,54 @@ impl Touch {
 	}
 }
 
-/// The person whose key signed a governing change, as far as decided.
+/// The person whose key signed a governing change, as far as decided. What is undecided of
+/// them keeps a question open only where the least and the most that they could be give it
+/// different answers ([`Who::has`]).
 #[derive(Clone, Debug)]
-enum Who {
-	/// Not decided yet, as a listing or a revocation that decides it is not.
-	Undecided,
-	/// No counting listing that the change builds on names the key, or it is revoked.
-	Nobody,
-	/// This person.
-	Person(Person),
+struct Who {
+	/// What is surely theirs; `None` if they may be nobody.
+	least: Option<Person>,
+	/// All that could be theirs; `None` if they are nobody.
+	most: Option<Person>,
+	/// Every record that could be their member.
+	members: BTreeSet<EntityId>,
+}
+
+impl Who {
+	/// Their member, once decided.
+	fn member(&self) -> Option<EntityId> {
+		let one = self.members.first().filter(|_| self.members.len() == 1);
+		one.copied().filter(|_| self.least.is_some())
+	}
+
+	/// Whether nothing of them is undecided.
+	fn is_decided(&self) -> bool {
+		self.least == self.most && (self.most.is_none() || self.member().is_some())
+	}
+
+	/// Whether they have what a person with more has too: surely if what is surely theirs has
+	/// it, and surely not if not even all that could be theirs has.
+	fn has(&self, asks: impl Fn(&Person) -> Option<bool>) -> Option<bool> {
+		let of = |person: &Option<Person>| person.as_ref().map_or(Some(false), &asks);
+		within(of(&self.least), || of(&self.most))
+	}
+
+	/// Whether a record is one of theirs in the space itself.
+	fn is_on(&self, record: EntityId) -> Option<bool> {
+		self.has(|person| Some(person.direct.contains(&record)))
+	}
 }
 
 /// Whether what lowers a governing change's author's role, without its knowing, leaves it
 /// as it was, as far as decided.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum Kept {
-	/// Not decided yet: for each path that may still allow it, the undecided facts of which
-	/// each would lower it. It is set aside only once every path is lowered.
+	/// Not decided yet: for each path that surely allowed it and is not lowered, the undecided
+	/// facts of which each could lower it. A path that itself hangs on what is undecided is not
+	/// among them, as nothing can be taken to count by it.
 	Undecided(Vec<Vec<usize>>),
-	/// Not decided yet: every path that surely allowed it is lowered, and what it builds on
-	/// leaves undecided whether another allows it.
+	/// Not decided yet: every path that surely allowed it is lowered, but for some of which
+	/// that, or whether they allowed it, hangs on what is undecided.
 	Unsure,
 	/// Some path still allows it.
 	Yes,
@@ -222,7 +250,8 @@ pub(super) enum Kept {
 }
 
 impl Kept {
-	/// For each path that may still allow the change, the undecided facts that would lower it.
+	/// For each path that surely allowed the change and is left, the undecided facts that could
+	/// lower it.
 	pub(super) fn lowering(self) -> Vec<Vec<usize>> {
 		match self {
 			Self::Undecided(paths) => paths,
@@ -231,14 +260,37 @@ impl Kept {
 	}
 }
 
-/// What a governing change needs of its author's member's role.
+/// What a governing change needs of its author's role, as far as decided.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Need {
-	/// Nobody's role allows it, such as listing another member's replica.
-	Never,
-	/// At least this role; or, if not `sure`, a higher one or none that would do, as changes
-	/// that it builds on are undecided.
-	At { least: Role, sure: bool },
+struct Need {
+	least: Role,
+	/// `None` where it may be that no role allows it, such as listing another member's replica.
+	most: Option<Role>,
+}
+
+impl Need {
+	/// Takes in that it needs this role too.
+	fn role(&mut self, role: Role) {
+		self.least = self.least.max(role);
+		self.most = self.most.map(|most| most.max(role));
+	}
+
+	/// Takes in that it needs an admin unless it is about what is the author's `own`.
+	fn admin_unless(&mut self, own: Option<bool>) {
+		match own {
+			Some(true) => {}
+			Some(false) => self.role(Role::Admin),
+			None => self.most = self.most.map(|_| Role::Admin),
+		}
+	}
+
+	/// Takes in that no role allows it unless `holds`; `None` where it surely does not.
+	fn only_if(&mut self, holds: Option<bool>) -> Option<()> {
+		if holds != Some(true) {
+			self.most = None;
+		}
+		(holds != Some(false)).then_some(())
+	}
 }
 
 /// Whether a governing change's author's role allows it, as far as decided.
@@ -248,13 +300,18 @@ pub(super) enum Verdict {
 	Undecided,
 	/// No role of the author's allows it.
 	Refused,
-	/// The role of the author's member allows it, which needs at least `need`.
-	Allowed {
-		/// The author's member.
-		member: EntityId,
-		/// What the change needs of the member's role.
-		need: Role,
-	},
+	/// The author's role allows it, which needs at least the first of these, and at most the
+	/// second.
+	Allowed { need: (Role, Role) },
+}
+
+/// A path by which a governing change's author may have a role: one of their records in the
+/// space itself, or the record of a group in it.
+struct Path {
+	record: EntityId,
+	by_group: bool,
+	/// Whether it gives the role that the change needs, `None` while that is undecided.
+	gives: Option<bool>,
 }
 
 /// What deciding the governing changes of a space with members needs besides their
@@ -279,8 +336,14 @@ pub(super) struct Members<'a> {
 	/// there, found once for each fact, as they depend on the anchors taken to count alone.
 	groups: RefCell<BTreeMap<usize, Rc<ThroughGroups>>>,
 	/// Each fact's author's person, once decided, while the labels being decided are the
-	/// same ([`Members::forget_decided`]).
-	people: RefCell<BTreeMap<usize, Who>>,
+	/// same ([`Members::forget_decided`]): whatever the undecided facts come to changes it no
+	/// more.
+	people: RefCell<BTreeMap<usize, Rc<Who>>>,
+	/// Each fact's verdict, once decided, likewise.
+	verdicts: RefCell<BTreeMap<usize, Verdict>>,
+	/// The facts taken to count though the recovery code by which each lists its author could
+	/// still be revoked ([`Members::settle`]).
+	settled: RefCell<BTreeSet<usize>>,
 	/// The facts that claim the admin role for each record.
 	claims: BTreeMap<EntityId, Vec<usize>>,
 	/// The keys whose choices of the space any fact states, so that deciding a fact by its
@@ -425,6 +488,8 @@ impl<'a> Members<'a> {
 				.collect(),
 			groups: RefCell::default(),
 			people: RefCell::default(),
+			verdicts: RefCell::default(),
+			settled: RefCell::default(),
 			codes,
 			chosen: facts
 				.iter()
@@ -453,18 +518,19 @@ impl<'a> Members<'a> {
 	/// that of the member whom it was listed for: so nobody puts somebody after them by listing
 	/// their key again.
 	pub(super) fn seniority_of_author(&self, at: usize, labels: &[Label]) -> Seniority {
-		let member = match self.who(&self.facts[at].author, at, labels) {
-			Who::Person(person) => Some(person.member),
-			Who::Undecided => self.authors[at],
-			Who::Nobody => None,
-		};
-		member.map_or((true, None), |member| self.seniority(member))
+		let who = self.who(at, labels);
+		let listed_for = self.authors[at].filter(|_| who.most.is_some());
+		who.member()
+			.or(listed_for)
+			.map_or((true, None), |member| self.seniority(member))
 	}
 
-	/// Forgets the people found for facts, as the labels they were decided by are to be
-	/// decided anew.
+	/// Forgets the people and verdicts found for facts, as the labels they were decided by are
+	/// to be decided anew.
 	pub(super) fn forget_decided(&self) {
 		self.people.borrow_mut().clear();
+		self.verdicts.borrow_mut().clear();
+		self.settled.borrow_mut().clear();
 	}
 
 	/// What fact `at` knows of the groups, and the keys that the groups in the space list
@@ -518,19 +584,19 @@ impl<'a> Members<'a> {
 		(!(joins && undecided)).then_some(joins)
 	}
 
-	/// The person whose key `key` is at fact `at`: by the space's own counting listings
-	/// among the facts it builds on, and, in a space that follows groups, by the groups'
-	/// listings that it knows through its anchors and its own, joined where a key that is
-	/// not revoked is listed on two records. A key that a group revokes, by what it knows,
-	/// is nobody's. Whoever a recovery code lists it for is said as soon as only undecided
+	/// Whose change fact `at` is: the person whose key its author's is there, by the space's own
+	/// counting listings among the facts it builds on, and, in a space that follows groups, by
+	/// the groups' listings that it knows through its anchors and its own, joined where a key
+	/// that is not revoked is listed on two records. A key that a group revokes, by what it
+	/// knows, is nobody's. Whoever a recovery code lists it for is said as soon as only undecided
 	/// revocations of the code could keep it from listing them.
-	fn who(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Who {
+	fn who(&self, at: usize, labels: &[Label]) -> Rc<Who> {
 		if let Some(found) = self.people.borrow().get(&at) {
-			return found.clone();
+			return Rc::clone(found);
 		}
-		let who = self.find_who(key, at, labels);
-		if !matches!(who, Who::Undecided) && !self.waits_for_code(at, labels) {
-			self.people.borrow_mut().insert(at, who.clone());
+		let who = Rc::new(self.find_who(at, labels));
+		if who.is_decided() && !self.waits_for_code(at, labels) {
+			self.people.borrow_mut().insert(at, Rc::clone(&who));
 		}
 		who
 	}
@@ -538,61 +604,64 @@ impl<'a> Members<'a> {
 	/// Whether whose change fact `at` is hangs on undecided revocations of the recovery code
 	/// by which it lists its author, as no counting fact that it builds on lists them.
 	pub(super) fn waits_for_code(&self, at: usize, labels: &[Label]) -> bool {
-		!self.people.borrow().contains_key(&at)
-			&& self.facts[at].by_code.is_some()
+		self.facts[at].by_code.is_some()
 			&& !(self.ancestors[at].iter()).any(|&listing| {
 				labels[listing] == Label::Counts
 					&& self.facts[listing].lists(&self.facts[at].author)
 			})
-			&& self.codes.holds(at, labels) == CodeHolds::Unless
+			&& self.code_holds(at, labels) == CodeHolds::Unless
+	}
+
+	/// Whether the recovery code by which fact `at` lists its author lists them: as
+	/// [`Codes::holds`] says, or as [`Members::settle`] took it to.
+	fn code_holds(&self, at: usize, labels: &[Label]) -> CodeHolds {
+		if self.settled.borrow().contains(&at) {
+			CodeHolds::Yes
+		} else {
+			self.codes.holds(at, labels)
+		}
 	}
 
 	/// Settles whose change fact `at` is, as it is taken to count: what is decided after of
 	/// the recovery code by which it lists its author changes it no more.
 	pub(super) fn settle(&self, at: usize, labels: &[Label]) {
-		let who = self.who(&self.facts[at].author, at, labels);
-		self.people.borrow_mut().insert(at, who);
+		if self.waits_for_code(at, labels) {
+			self.settled.borrow_mut().insert(at);
+		}
 	}
 
-	/// The person whose key `key` is at fact `at`, as [`Members::who`] finds it, without
-	/// what it found before. It is undecided only where that makes them somebody else. Only the
-	/// owners of the key and of those that a group lists matter, as a key that the space alone
-	/// lists is on one record, and joins none.
-	fn find_who(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> Who {
-		let Some(through) = self.through_groups(at) else {
-			let owners = self.owners(key, at, labels);
-			if owners.len() != 1 {
-				return Who::Undecided;
-			}
-			return match owners.first().copied().flatten() {
-				None => Who::Nobody,
-				Some(member) => Who::Person(Person {
-					member,
-					direct: BTreeSet::from([member]),
-					keys: BTreeSet::from([*key]),
-					members: Vec::new(),
-				}),
-			};
-		};
-		let knowledge = &through.knowledge;
-		if self
-			.reach
-			.is_some_and(|reach| reach.revoked(key, knowledge))
+	/// Whose change fact `at` is, as [`Members::who`] says, without what it found before.
+	/// Only the owners of the author's key and of those that a group lists matter, as a key
+	/// that the space alone lists is on one record, and joins none.
+	fn find_who(&self, at: usize, labels: &[Label]) -> Who {
+		let key = &self.facts[at].author;
+		let through = self.through_groups(at);
+		let knowledge = through.as_ref().map(|through| &through.knowledge);
+		if let (Some(reach), Some(knowledge)) = (self.reach, knowledge)
+			&& reach.revoked(key, knowledge)
 		{
-			return Who::Nobody;
+			return Who {
+				least: None,
+				most: None,
+				members: BTreeSet::new(),
+			};
 		}
-		// The least and the most that they could be, by whom each key could belong to and by
-		// whether it could join records: they are decided where both are the same.
+		let none = BTreeMap::new();
+		let in_groups = (through.as_ref()).map_or(&none, |through| &through.routes.listed);
+		// The least is by the keys of which it is decided whose they are and that they join
+		// records, and the most by all whose they could be and that could join records.
 		let mut least = (BTreeMap::new(), BTreeSet::new());
 		let mut most = (BTreeMap::new(), BTreeSet::new());
-		for listed in std::iter::once(key).chain(through.routes.listed.keys()) {
+		for listed in std::iter::once(key).chain(in_groups.keys()) {
 			let owners = self.owners(listed, at, labels);
 			let members: BTreeSet<EntityId> = owners.iter().copied().flatten().collect();
 			if owners.len() == 1 {
 				least.0.insert(*listed, members.clone());
 			}
 			most.0.insert(*listed, members);
-			let joins = self.joins(listed, at, labels, knowledge);
+			let joins = knowledge.map_or(Some(false), |knowledge| {
+				self.joins(listed, at, labels, knowledge)
+			});
 			if joins == Some(true) {
 				least.1.insert(*listed);
 			}
@@ -601,15 +670,29 @@ impl<'a> Members<'a> {
 			}
 		}
 		let person = |(direct, joining): &(BTreeMap<_, _>, BTreeSet<KeyBytes>)| {
-			person_of(key, direct, &through.routes.listed, |of| {
-				joining.contains(of)
-			})
+			person_of(key, direct, in_groups, |of| joining.contains(of))
 		};
-		let least_of_them = person(&least);
-		if least_of_them != person(&most) {
-			return Who::Undecided;
+		let (least, most) = (person(&least), person(&most));
+		let owners = self.owners(key, at, labels);
+		let members = if least == most && owners.len() == 1 {
+			most.iter().map(|person| person.member).collect()
+		} else {
+			// Whoever owns the key is their member, or else it is the smallest of their records, in
+			// the space or else in groups.
+			let smallest = (least.as_ref()).and_then(|person| person.direct.first().copied());
+			let records = (most.iter().filter(|_| owners.contains(&None))).flat_map(|person| {
+				let in_groups = person.members.iter().map(|member| member.member);
+				(person.direct.iter().copied())
+					.filter(move |record| smallest.is_none_or(|smallest| *record <= smallest))
+					.chain(in_groups.filter(move |_| smallest.is_none()))
+			});
+			owners.iter().copied().flatten().chain(records).collect()
+		};
+		Who {
+			least,
+			most,
+			members,
 		}
-		least_of_them.map_or(Who::Nobody, Who::Person)
 	}
 
 	/// Whether a group in the space lists fact `at`'s author's key, by what it knows of the
@@ -627,66 +710,126 @@ impl<'a> Members<'a> {
 				.any(|&earlier| self.facts[earlier].id == *change)
 	}
 
-	/// Whether a record is a person's at fact `at`: their member's, one of their keys', or that
-	/// of a replica, or of its device, that the counting facts it builds on, or `at` itself,
-	/// list for one of their records in the space. `None` while only an undecided one does.
-	fn is_theirs(
-		&self,
-		record: EntityId,
-		person: &Person,
-		at: usize,
-		labels: &[Label],
-	) -> Option<bool> {
-		if person.member == record
-			|| person.direct.contains(&record)
-			|| key_records(self.space, &person.keys).any(|of_key| of_key == record)
-		{
-			return Some(true);
-		}
-		any_of(self.ancestors[at].iter().chain([&at]).map(|&listing| {
-			let fact = &self.facts[listing];
-			let lists = (fact.lists.iter().zip(&fact.devices).zip(&fact.owners)).any(
-				|(((replica, _), device), owner)| {
-					[replica, device].contains(&&record)
-						&& owner.is_some_and(|owner| person.direct.contains(&owner))
-				},
-			);
-			both(
-				Some(lists),
-				if listing == at {
+	/// Whether a record is fact `at`'s author's: their member's, one of their keys', or that of a
+	/// replica, or of its device, that the counting facts it builds on, or `at` itself, list for
+	/// one of their records in the space. `None` while only an undecided one does.
+	fn is_theirs(&self, record: EntityId, who: &Who, at: usize, labels: &[Label]) -> Option<bool> {
+		let is_member = if who.members.contains(&record) {
+			who.member().map(|_| true)
+		} else {
+			Some(false)
+		};
+		let is_on = who.has(|person| {
+			let of_keys = || key_records(self.space, &person.keys).any(|of_key| of_key == record);
+			if person.direct.contains(&record) || of_keys() {
+				return Some(true);
+			}
+			any_of(self.ancestors[at].iter().chain([&at]).map(|&listing| {
+				let fact = &self.facts[listing];
+				let lists = (fact.lists.iter().zip(&fact.devices).zip(&fact.owners)).any(
+					|(((replica, _), device), owner)| {
+						[replica, device].contains(&&record)
+							&& owner.is_some_and(|owner| person.direct.contains(&owner))
+					},
+				);
+				let is_there = if listing == at {
 					Some(true)
 				} else {
 					counts(labels[listing])
-				},
-			)
-		}))
+				};
+				both(Some(lists), is_there)
+			}))
+		});
+		any_of([is_member, is_on])
 	}
 
-	/// Whether a person has the role `need` at fact `at`, by the facts it builds on and through
-	/// one path or another: by one of their records in the space, or through a group in the
-	/// space from which a route reaches one of their members. `None` while that hangs on what
-	/// is undecided.
-	fn has_role(
+	/// The paths by which fact `at`'s author could have a role that it needs, by the facts it
+	/// builds on: one of their records in the space, or a group in the space from which a route
+	/// reaches one of their members. With `lowered`, those that group changes which it does not
+	/// know lower give what these leave.
+	fn paths(
 		&self,
-		person: &Person,
-		(at, need): (usize, Role),
+		at: usize,
+		who: &Who,
+		(least, most): (Role, Role),
 		labels: &[Label],
-	) -> Option<bool> {
-		let direct = (person.direct.iter()).map(|&record| self.gives(record, (at, need), labels));
-		let Some(through) = (self.through_groups(at)).filter(|_| !person.members.is_empty()) else {
-			return any_of(direct);
+		lowered: bool,
+	) -> Vec<Path> {
+		let Some(could_be) = &who.most else {
+			return Vec::new();
 		};
-		// A person kept out of the space has no path through a group.
-		let let_in = self.kept_out(person, at, labels).map(|out| !out);
-		let routes = &through.routes;
-		let by_group =
-			(routes.tops.iter().zip(routes.best(&person.members, &[]))).map(|(top, best)| {
-				both(
-					let_in,
-					self.gives_through(top.record, best, (at, need), labels),
-				)
+		let direct = could_be.direct.iter().map(|&record| {
+			let gives = within(self.gives(record, (at, most), labels), || {
+				self.gives(record, (at, least), labels)
 			});
-		any_of(direct.chain(by_group))
+			Path {
+				record,
+				by_group: false,
+				gives: both(who.is_on(record), gives),
+			}
+		});
+		let mut paths: Vec<Path> = direct.collect();
+		let Some(through) = self.through_groups(at) else {
+			return paths;
+		};
+		let unkept = |person: &Person| {
+			if lowered {
+				self.unkept(at, person, &through)
+			} else {
+				Vec::new()
+			}
+		};
+		// A group change that revokes the key lowers every path.
+		let of_most = unkept(could_be);
+		if of_most.iter().any(|lowering| lowering.at.is_none()) {
+			return Vec::new();
+		}
+		// Whoever has no path through a group is not asked whether they are kept out of them.
+		if could_be.members.is_empty() {
+			return paths;
+		}
+		// A person kept out of the space has no path through a group.
+		let let_in = self.kept_out(who, at, labels).map(|out| !out);
+		let routes = &through.routes;
+		let best = |person: &Person, lowerings: &[Lowering]| {
+			routes.best(&person.members, &lowerings.iter().collect::<Vec<_>>())
+		};
+		let surely = (who.least.as_ref()).map_or_else(
+			|| vec![None; routes.tops.len()],
+			|least| best(least, &unkept(least)),
+		);
+		let could_be = best(could_be, &of_most);
+		for ((top, surely), could_be) in routes.tops.iter().zip(surely).zip(could_be) {
+			let gives = |best, need| self.gives_through(top.record, best, (at, need), labels);
+			let gives = within(gives(surely, most), || gives(could_be, least));
+			paths.push(Path {
+				record: top.record,
+				by_group: true,
+				gives: both(let_in, gives),
+			});
+		}
+		paths
+	}
+
+	/// The group changes that fact `at` does not know, and whose first anchors do not build on
+	/// it, that lower what its author has through groups as this person.
+	fn unkept(&self, at: usize, person: &Person, through: &ThroughGroups) -> Vec<Lowering> {
+		let Some(reach) = self.reach else {
+			return Vec::new();
+		};
+		let fact = &self.facts[at];
+		let mut lowerings = reach.lowerings(
+			(Some(&fact.id), &fact.author),
+			&through.routes,
+			&person.members,
+			&through.knowledge,
+		);
+		lowerings.retain(|lowering| {
+			!reach.keeps(lowering, |anchor| {
+				(self.index.get(anchor)).is_some_and(|&anchor| self.ancestors[anchor].contains(&at))
+			})
+		});
+		lowerings
 	}
 
 	/// Whether a direct record has the role `need` at fact `at`: by what the counting facts it
@@ -783,11 +926,17 @@ impl<'a> Members<'a> {
 			facts: self.facts,
 			ancestors: self.ancestors,
 			counts: |fact: usize| counts(labels[fact]),
-			person_of: |fact: usize| match self.who(&self.facts[fact].author, fact, labels) {
-				_ if self.waits_for_code(fact, labels) => None,
-				Who::Undecided => None,
-				Who::Nobody => Some(None),
-				Who::Person(person) => Some(Some(person_records(&person))),
+			person_of: |fact: usize| {
+				if self.waits_for_code(fact, labels) {
+					return None;
+				}
+				let who = self.who(fact, labels);
+				let Some(most) = &who.most else {
+					return Some(None);
+				};
+				let least = (who.least.as_ref()).filter(|least| least.direct == most.direct)?;
+				let records = least.direct.iter().copied().chain([who.member()?]);
+				Some(Some(records.collect()))
 			},
 		}
 	}
@@ -821,52 +970,61 @@ impl<'a> Members<'a> {
 		keep_out_records(self.space, &person.keys)
 	}
 
-	/// Whether a person is kept out of the space through groups at fact `at`: whether, for
+	/// Whether fact `at`'s author is kept out of the space through groups there: whether, for
 	/// the record of one of their keys, of the counting facts that `at` builds on and that say
 	/// whether it keeps them out, one of those that no other of them builds on does. `None`
 	/// while that hangs on what is undecided.
-	fn kept_out(&self, person: &Person, at: usize, labels: &[Label]) -> Option<bool> {
-		any_of(self.keep_out_records(person).iter().map(|of| {
-			let lets_in = self.said(at, labels, |fact| {
-				(fact.keeps_out.iter())
-					.filter(|(record, _)| record == of)
-					.map(|(_, keeps)| !keeps)
-			});
-			decided(self.answers(&lets_in, true, at, labels)).map(|lets_in| !lets_in)
-		}))
+	fn kept_out(&self, who: &Who, at: usize, labels: &[Label]) -> Option<bool> {
+		who.has(|person| {
+			any_of(self.keep_out_records(person).iter().map(|of| {
+				// One that says both keeps them out.
+				let lets_in = self.said(at, labels, |fact| {
+					(fact.keeps_out.iter())
+						.filter(|(record, _)| record == of)
+						.map(|(_, keeps)| !keeps)
+						.min()
+				});
+				decided(self.answers(&lets_in, true, at, labels)).map(|lets_in| !lets_in)
+			}))
+		})
 	}
 
-	/// The facts that keep a person out and that fact `at` neither builds on nor is built on
-	/// by: they set aside what `at` did through a group, as a removal does.
-	fn keeping_out(&self, person: &Person, at: usize) -> Vec<usize> {
-		let records = self.keep_out_records(person);
+	/// The facts that keep fact `at`'s author out, each with whether it surely does, and that
+	/// `at` neither builds on nor is built on by: they set aside what `at` did through a group,
+	/// as a removal does.
+	fn keeping_out(&self, at: usize, who: &Who) -> Vec<(usize, bool)> {
+		let records = |person: &Option<Person>| {
+			(person.as_ref()).map_or_default(|person| self.keep_out_records(person))
+		};
+		let (surely, could_be) = (records(&who.least), records(&who.most));
 		(0..self.facts.len())
-			.filter(|&other| {
-				other != at
-					&& !self.ancestors[at].contains(&other)
-					&& !self.ancestors[other].contains(&at)
-					&& self.facts[other]
-						.keeps_out
-						.iter()
-						.any(|(record, keeps)| *keeps && records.contains(record))
+			.filter(|&other| self.is_apart(at, other))
+			.filter_map(|other| {
+				let keeps_out = |of: &BTreeSet<EntityId>| {
+					(self.facts[other].keeps_out.iter())
+						.any(|(record, keeps)| *keeps && of.contains(record))
+				};
+				keeps_out(&could_be).then(|| (other, keeps_out(&surely)))
 			})
 			.collect()
+	}
+
+	/// Whether neither of two facts builds on the other. Whatever a fact builds on comes before
+	/// it.
+	fn is_apart(&self, at: usize, other: usize) -> bool {
+		at != other && !self.ancestors[at.max(other)].contains(&at.min(other))
 	}
 
 	/// Whether a counting fact that `at` builds on, by an admin, made `record` for a member
 	/// through a group whose keys include one it names: the person then lists their replicas
 	/// on it. `None` while one that would is undecided.
-	fn made_for(
-		&self,
-		record: EntityId,
-		person: &Person,
-		at: usize,
-		labels: &[Label],
-	) -> Option<bool> {
+	fn made_for(&self, record: EntityId, who: &Who, at: usize, labels: &[Label]) -> Option<bool> {
 		any_of(self.ancestors[at].iter().map(|&earlier| {
-			let made = (self.facts[earlier].made_for.iter())
-				.any(|(made, key)| *made == record && person.keys.contains(key));
-			both(Some(made), counts(labels[earlier]))
+			let made = &self.facts[earlier].made_for;
+			let for_them = who.has(|person| {
+				Some((made.iter()).any(|(made, key)| *made == record && person.keys.contains(key)))
+			});
+			both(for_them, counts(labels[earlier]))
 		}))
 	}
 
@@ -888,7 +1046,7 @@ impl<'a> Members<'a> {
 		}
 		let fact = &self.facts[at];
 		let by_code = fact.by_code.filter(|_| fact.author == *key);
-		let holds = by_code.map_or(CodeHolds::No, |_| self.codes.holds(at, labels));
+		let holds = by_code.map_or(CodeHolds::No, |_| self.code_holds(at, labels));
 		if holds != CodeHolds::No {
 			owners.insert(by_code.map(|by_code| by_code.owner));
 		}
@@ -925,7 +1083,8 @@ impl<'a> Members<'a> {
 	}
 
 	/// The lowest and the highest that what some facts say, that fact `at` builds on or is,
-	/// comes to, as [`Members::lowest_of_latest`] says, whichever of the undecided ones count.
+	/// comes to, whichever of the undecided ones count: the lowest of what those say that no other
+	/// of them builds on, or `none`.
 	fn answers<T: Copy + Ord>(
 		&self,
 		said: &[(usize, T)],
@@ -933,40 +1092,47 @@ impl<'a> Members<'a> {
 		at: usize,
 		labels: &[Label],
 	) -> (T, T) {
-		let (counting, undecided): (Vec<_>, Vec<_>) = (said.iter().copied())
-			.partition(|&(sayer, _)| sayer == at || labels[sayer] == Label::Counts);
-		let among = |others: &dyn Fn(T) -> bool| {
-			let others = undecided.iter().copied().filter(|(_, said)| others(*said));
-			self.lowest_of_latest(
-				&counting.iter().copied().chain(others).collect::<Vec<_>>(),
-				none,
-			)
+		let is_sure = |sayer: usize| sayer == at || labels[sayer] == Label::Counts;
+		let among = |takes: &dyn Fn(T) -> bool| -> Vec<(usize, T)> {
+			let some = said
+				.iter()
+				.filter(|(sayer, says)| is_sure(*sayer) || takes(*says));
+			some.copied().collect()
 		};
-		let decided = among(&|_| false);
+		let counting = among(&|_| false);
+		let decided = self.lowest_of_latest(&counting).unwrap_or(none);
+		let undecided = || said.iter().filter(|(sayer, _)| !is_sure(*sayer));
 		// The lowest is what one alone says that no counting one builds on.
-		let least = (undecided.iter())
-			.filter(|(sayer, _)| {
-				!(counting.iter()).any(|(other, _)| self.ancestors[*other].contains(sayer))
-			})
-			.map(|(_, said)| *said)
-			.fold(decided, Ord::min);
+		let mut least = decided;
+		for (sayer, says) in undecided() {
+			if *says < least && !self.is_built_on(*sayer, &counting) {
+				least = *says;
+			}
+		}
 		// To come to as much as one says, the others that say as much only help.
-		let most = (undecided.iter())
-			.map(|(_, as_much)| among(&|said| said >= *as_much))
+		let levels: BTreeSet<T> = undecided().map(|(_, says)| *says).collect();
+		let most = (levels.into_iter())
+			.filter_map(|level| self.lowest_of_latest(&among(&|says| says >= level)))
 			.fold(decided, Ord::max);
 		(least, most)
 	}
 
-	/// Of what some facts say, the lowest of those that no other of them builds on; `none` if
-	/// there are none.
-	fn lowest_of_latest<T: Copy + Ord>(&self, said: &[(usize, T)], none: T) -> T {
-		(said.iter())
-			.filter(|(sayer, _)| {
-				!(said.iter()).any(|(other, _)| self.ancestors[*other].contains(sayer))
-			})
-			.map(|(_, said)| *said)
-			.min()
-			.unwrap_or(none)
+	/// Of what some facts say, in their order, the lowest of what those say that no other of
+	/// them builds on; `None` if there are none.
+	fn lowest_of_latest<T: Copy + Ord>(&self, said: &[(usize, T)]) -> Option<T> {
+		let mut lowest = None;
+		for (at, &(sayer, says)) in said.iter().enumerate().rev() {
+			let is_lower = lowest.is_none_or(|lowest| says < lowest);
+			if is_lower && !self.is_built_on(sayer, &said[at + 1..]) {
+				lowest = Some(says);
+			}
+		}
+		lowest
+	}
+
+	/// Whether one of some facts, each with what it says, builds on fact `at`.
+	fn is_built_on<T>(&self, at: usize, by: &[(usize, T)]) -> bool {
+		(by.iter().rev()).any(|(other, _)| self.ancestors[*other].contains(&at))
 	}
 
 	/// Whether the space allows AI agents at fact `at`: whether, of the counting facts that it
@@ -1008,14 +1174,12 @@ impl<'a> Members<'a> {
 		}))
 	}
 
-	/// What fact `at` needs of its author's role, who is `person`.
-	fn needs(&self, at: usize, person: &Person, labels: &[Label]) -> Need {
+	/// What fact `at` needs of its author's role; `None` where no role allows it.
+	fn needs(&self, at: usize, who: &Who, labels: &[Label]) -> Option<Need> {
 		let fact = &self.facts[at];
-		let (mut need, mut sure, mut may_need_admin) = (Role::Viewer, true, false);
-		// What is undecided may allow it, but does not surely.
-		let mut may = |answer: Option<bool>| {
-			sure &= answer.is_some();
-			answer.unwrap_or(true)
+		let mut need = Need {
+			least: Role::Viewer,
+			most: Some(Role::Viewer),
 		};
 		// An anchor that names a change that the replica holds of no group it follows cannot
 		// count yet.
@@ -1023,124 +1187,124 @@ impl<'a> Members<'a> {
 			.reach
 			.is_some_and(|reach| reach.is_incomplete(&fact.id))
 		{
-			return Need::Never;
+			return None;
 		}
 		// Only a member's own replicas list its replicas, but for the one that an admin's
 		// invitation lists, on the record of the member it makes, which no change it builds on
 		// names as a member's.
 		for owner in &fact.owners {
-			match owner {
-				Some(owner) if person.direct.contains(owner) => {}
-				Some(owner)
-					if fact.users.contains(owner)
-						&& is_new(*owner, self.facts, &self.ancestors[at]) =>
-				{
-					need = Role::Admin;
-				}
-				// A member through a group lists their replicas on the record that an admin
-				// made for them, which makes them a direct member.
-				Some(owner) if may(self.made_for(*owner, person, at, labels)) => {}
-				_ => return Need::Never,
+			let owner = (*owner)?;
+			let own = who.is_on(owner);
+			if fact.users.contains(&owner) && is_new(owner, self.facts, &self.ancestors[at]) {
+				need.admin_unless(own);
+				continue;
 			}
+			// A member through a group lists their replicas on the record that an admin made for
+			// them, which makes them a direct member.
+			let may = any_of([own, self.made_for(owner, who, at, labels)]);
+			need.only_if(may)?;
 		}
 		// Only a person's own replicas revoke their replicas, whichever path lists them.
 		for key in &fact.revokes {
-			let owners = self.owners(key, at, labels);
-			let theirs = |owner: &Option<EntityId>| {
-				owner.is_some_and(|owner| person.direct.contains(&owner))
-			};
-			let is_theirs = (owners.iter().all(theirs) || !owners.iter().any(theirs))
-				.then(|| owners.iter().all(theirs));
-			if !person.keys.contains(key) && !may(is_theirs) {
-				return Need::Never;
-			}
+			let is_key = who.has(|person| Some(person.keys.contains(key)));
+			let mut owners = (self.owners(key, at, labels).into_iter())
+				.map(|owner| owner.map_or(Some(false), |owner| who.is_on(owner)));
+			let first = owners.next().flatten();
+			let is_owner = first.filter(|_| owners.all(|owner| owner == first));
+			need.only_if(any_of([is_key, is_owner]))?;
 		}
 		// A group is never an admin of a space.
 		for (given, role) in &fact.roles {
-			let is_group = || self.is_group_record(*given, at, labels);
-			if *role == Role::Admin
-				&& (fact.makes_group_record(*given) || !may(is_group().map(|is| !is)))
-			{
-				return Need::Never;
+			let is_group = || {
+				let is_made = Some(fact.makes_group_record(*given));
+				any_of([is_made, self.is_group_record(*given, at, labels)])
+			};
+			if *role == Role::Admin {
+				need.only_if(is_group().map(|is| !is))?;
 			}
 		}
 		// A group has a record of its own, never a member's.
 		for (record, ..) in &fact.group_records {
 			let new =
 				is_new(*record, self.facts, &self.ancestors[at]) && !fact.users.contains(record);
-			if !new && !may(self.is_group_record(*record, at, labels)) {
-				return Need::Never;
+			if !new {
+				need.only_if(self.is_group_record(*record, at, labels))?;
 			}
 		}
 		// An AI agent's replica is listed only where the space allows AI agents.
-		if !fact.marks.is_empty() && !may(self.allows_ai_agents(at, labels)) {
-			return Need::Never;
+		if !fact.marks.is_empty() {
+			need.only_if(self.allows_ai_agents(at, labels))?;
 		}
 		// Every member may leave; only admins give roles.
 		for (given, role) in &fact.roles {
-			if !(person.direct.contains(given) && *role == Role::None) {
-				need = Role::Admin;
-			}
+			need.admin_unless(both(Some(*role == Role::None), who.is_on(*given)));
 		}
 		for touch in &fact.touches {
 			match touch {
 				Touch::Record(entity) | Touch::Retraction(Some(entity)) => {
-					match self.is_theirs(*entity, person, at, labels) {
-						None => may_need_admin = true,
-						Some(true) => {}
-						Some(false) => need = Role::Admin,
-					}
+					need.admin_unless(self.is_theirs(*entity, who, at, labels));
 				}
 				Touch::Gift => {}
 				// Only a direct member claims, on their own record, as an editor.
-				Touch::Claim(entity) if person.direct.contains(entity) => {
-					need = need.max(Role::Editor);
+				Touch::Claim(entity) => {
+					need.only_if(who.is_on(*entity))?;
+					need.role(Role::Editor);
 				}
 				// A device's choice is carried only by its member's replicas.
-				Touch::Choice(entity) if may(self.is_theirs(*entity, person, at, labels)) => {}
-				Touch::Claim(_) | Touch::Choice(_) => return Need::Never,
+				Touch::Choice(entity) => {
+					need.only_if(self.is_theirs(*entity, who, at, labels))?;
+				}
 				// A code is its member's own: nobody states or revokes another member's, an
 				// admin included. A member through a group alone has their record in the
 				// group, which the code's record in the space is derived from.
 				Touch::Code(record, key) => {
-					let derived = |member: &EntityId| {
-						crate::recovery_record(self.space, *member, key) == *record
-					};
-					let own = person.direct.iter().any(derived)
-						|| person.members.iter().any(|member| derived(&member.member));
-					if !own {
-						return Need::Never;
-					}
+					let own = who.has(|person| {
+						let members = person.members.iter().map(|member| &member.member);
+						Some(person.direct.iter().chain(members).any(|member| {
+							crate::recovery_record(self.space, *member, key) == *record
+						}))
+					});
+					need.only_if(own)?;
 				}
-				_ => need = Role::Admin,
+				_ => need.role(Role::Admin),
 			}
 		}
-		// What it needs also says what lowers it, so it waits while that is undecided.
-		sure &= !may_need_admin || need == Role::Admin;
-		Need::At { least: need, sure }
+		Some(need)
 	}
 
 	/// Whether fact `at`'s author's role, by the facts it builds on, allows it. The first
 	/// change of the space is decided by its listing alone.
 	pub(super) fn verdict(&self, at: usize, labels: &[Label]) -> Verdict {
-		let fact = &self.facts[at];
-		let person = match self.who(&fact.author, at, labels) {
-			Who::Undecided => return Verdict::Undecided,
-			Who::Nobody => return Verdict::Refused,
-			Who::Person(person) => person,
+		if let Some(&found) = self.verdicts.borrow().get(&at) {
+			return found;
+		}
+		let verdict = self.find_verdict(at, labels);
+		let is_decided = match verdict {
+			Verdict::Undecided => false,
+			Verdict::Refused => true,
+			Verdict::Allowed {
+				need: (least, most),
+			} => least == most,
 		};
-		let Need::At { least, sure } = self.needs(at, &person, labels) else {
+		if is_decided && !self.waits_for_code(at, labels) {
+			self.verdicts.borrow_mut().insert(at, verdict);
+		}
+		verdict
+	}
+
+	/// The same without what it found before.
+	fn find_verdict(&self, at: usize, labels: &[Label]) -> Verdict {
+		let who = self.who(at, labels);
+		let Some(Need { least, most }) = self.needs(at, &who, labels) else {
 			return Verdict::Refused;
 		};
 		// A device that dropped the space, by the facts it builds on, governs nothing there.
-		let holds = self.holds_at(&fact.author, at, labels);
-		let has_role = self.has_role(&person, (at, least), labels);
-		match both(holds, has_role) {
+		let holds = self.holds_at(&self.facts[at].author, at, labels);
+		let need = (least, most.unwrap_or(Role::Admin));
+		let paths = self.paths(at, &who, need, labels, false);
+		match both(holds, any_of(paths.iter().map(|path| path.gives))) {
 			Some(false) => Verdict::Refused,
-			Some(true) if sure => Verdict::Allowed {
-				member: person.member,
-				need: least,
-			},
+			Some(true) if most.is_some() => Verdict::Allowed { need },
 			_ => Verdict::Undecided,
 		}
 	}
@@ -1152,23 +1316,36 @@ impl<'a> Members<'a> {
 	/// not build on it. Of two admins who lower each other so, the one who became an admin
 	/// later sets nothing aside.
 	pub(super) fn kept(&self, at: usize, labels: &[Label]) -> Kept {
-		let Verdict::Allowed { need, .. } = self.verdict(at, labels) else {
+		let Verdict::Allowed { need } = self.verdict(at, labels) else {
 			return Kept::Yes;
 		};
+		let who = self.who(at, labels);
 		let (mut open, mut unsure) = (Vec::new(), false);
-		for (gives, mut lowering) in self.paths_left(at, need, labels) {
-			if (lowering.iter()).any(|&other| labels[other] == Label::Counts) {
+		for path in self.paths(at, &who, need, labels, true) {
+			if path.gives == Some(false) {
 				continue;
 			}
-			if gives.is_none() {
-				unsure = true;
-				continue;
+			let mut lowering = self.lowering_of(at, &path, need, labels);
+			if path.by_group {
+				lowering.extend(self.keeping_out(at, &who));
 			}
-			lowering.retain(|&other| labels[other] == Label::Undecided);
-			if lowering.is_empty() {
+			let counting = (lowering.iter()).filter(|(other, _)| labels[*other] == Label::Counts);
+			let is_lowered = any_of(counting.map(|(_, surely)| surely.then_some(true)));
+			match both(path.gives, is_lowered.map(|is| !is)) {
+				Some(true) => {}
+				Some(false) => continue,
+				None => {
+					unsure = true;
+					continue;
+				}
+			}
+			let undecided = (lowering.iter().map(|(other, _)| *other))
+				.filter(|&other| labels[other] == Label::Undecided);
+			let undecided: Vec<usize> = undecided.collect();
+			if undecided.is_empty() {
 				return Kept::Yes;
 			}
-			open.push(lowering);
+			open.push(undecided);
 		}
 		if !open.is_empty() {
 			Kept::Undecided(open)
@@ -1179,115 +1356,48 @@ impl<'a> Members<'a> {
 		}
 	}
 
-	/// The paths that give fact `at`'s author the role `need` there, or could, and that no
-	/// group change lowers: for each, whether it surely does, or `None`, and the facts of the
-	/// space that would lower it, whether they count or not.
-	fn paths_left(
-		&self,
-		at: usize,
-		need: Role,
-		labels: &[Label],
-	) -> Vec<(Option<bool>, Vec<usize>)> {
-		let fact = &self.facts[at];
-		let Who::Person(person) = self.who(&fact.author, at, labels) else {
-			return Vec::new();
-		};
-		let mut paths: Vec<(Option<bool>, Vec<usize>)> = (person.direct.iter())
-			.map(|&record| (self.gives(record, (at, need), labels), record))
-			.filter(|(gives, _)| *gives != Some(false))
-			.map(|(gives, record)| (gives, self.lowering_of(at, record, need, labels, true)))
-			.collect();
-		let (Some(reach), Some(through)) = (self.reach, self.through_groups(at)) else {
-			return paths;
-		};
-		let routes = &through.routes;
-		let lowerings = reach.lowerings(
-			(Some(&fact.id), &fact.author),
-			routes,
-			&person.members,
-			&through.knowledge,
-		);
-		let unkept: Vec<&Lowering> = (lowerings.iter())
-			.filter(|lowering| {
-				!reach.keeps(lowering, |anchor| {
-					(self.index.get(anchor))
-						.is_some_and(|&anchor| self.ancestors[anchor].contains(&at))
-				})
-			})
-			.collect();
-		// A group change that revokes the key lowers every path.
-		if unkept.iter().any(|lowering| lowering.at.is_none()) {
-			return Vec::new();
-		}
-		// Whoever has no path through a group is not asked whether they are kept out of them.
-		if person.members.is_empty() {
-			return paths;
-		}
-		let let_in = self.kept_out(&person, at, labels).map(|out| !out);
-		for (top, best) in (routes.tops.iter()).zip(routes.best(&person.members, &unkept)) {
-			let gives = both(
-				let_in,
-				self.gives_through(top.record, best, (at, need), labels),
-			);
-			if gives != Some(false) {
-				let lowering = self.lowering_through(at, (&person, top.record), need, labels);
-				paths.push((gives, lowering));
-			}
-		}
-		paths
-	}
-
-	/// The facts that would set fact `at` aside by lowering a record's role, which its author's
-	/// path through it needs, below `need`: those that give the record a lower role, and that
-	/// `at` neither builds on nor is built on by. With `senior`, of two admins who lower each
-	/// other so, the one who became an admin later sets nothing aside.
+	/// The facts that would lower the role that a path of fact `at`'s author gives below what
+	/// it needs, each with whether it surely would: those that give the path's record a lower
+	/// role, and that `at` neither builds on nor is built on by. Of two admins who lower each
+	/// other's own records so, the one who became an admin later sets nothing aside.
 	fn lowering_of(
 		&self,
 		at: usize,
-		member: EntityId,
-		need: Role,
+		path: &Path,
+		(least, most): (Role, Role),
 		labels: &[Label],
-		senior: bool,
-	) -> Vec<usize> {
+	) -> Vec<(usize, bool)> {
 		let mut lowering = Vec::new();
 		for (other, fact) in self.facts.iter().enumerate() {
-			if other == at
-				|| self.ancestors[at].contains(&other)
-				|| self.ancestors[other].contains(&at)
-				|| fact.role_of(member).is_none_or(|role| role >= need)
-			{
+			if labels[other] == Label::SetAside {
 				continue;
 			}
+			let lower = fact.role_of(path.record).filter(|role| *role < most);
+			let Some(role) = lower.filter(|_| self.is_apart(at, other)) else {
+				continue;
+			};
+			let mut surely = role < least;
 			// Of two that lower each other's authors, the junior admin's sets nothing aside.
-			if senior
-				&& let Verdict::Allowed {
-					member: theirs,
-					need: they_need,
-				} = self.verdict(other, labels)
-				&& self.facts[at]
-					.role_of(theirs)
-					.is_some_and(|role| role < they_need)
-				&& self.seniority(theirs) > self.seniority(member)
-			{
-				continue;
+			let need = match self.verdict(other, labels) {
+				Verdict::Allowed { need } => Some(need),
+				Verdict::Undecided => Some((Role::None, Role::Admin)),
+				Verdict::Refused => None,
+			};
+			if let Some((less, more)) = need.filter(|_| !path.by_group) {
+				let who = self.who(other, labels);
+				let is_junior = |need: Role| {
+					move |theirs: &EntityId| {
+						(self.facts[at].role_of(*theirs)).is_some_and(|role| role < need)
+							&& self.seniority(*theirs) > self.seniority(path.record)
+					}
+				};
+				if who.members.iter().all(is_junior(less)) {
+					continue;
+				}
+				surely &= !who.members.iter().any(is_junior(more));
 			}
-			lowering.push(other);
+			lowering.push((other, surely));
 		}
-		lowering
-	}
-
-	/// The facts that would set fact `at` aside by ending its author's path through a group in
-	/// the space with the record `group`: those that lower the record's role, and those that
-	/// keep the person out.
-	fn lowering_through(
-		&self,
-		at: usize,
-		(person, group): (&Person, EntityId),
-		need: Role,
-		labels: &[Label],
-	) -> Vec<usize> {
-		let mut lowering = self.lowering_of(at, group, need, labels, false);
-		lowering.extend(self.keeping_out(person, at));
 		lowering
 	}
 
@@ -1330,7 +1440,7 @@ impl<'a> Members<'a> {
 			for (member, _) in &self.facts[giver].roles {
 				if let Some(role) = self.facts[giver].role_of(*member) {
 					let of_member = givers.entry(*member).or_default();
-					if !of_member.contains(&(giver, role)) {
+					if of_member.last() != Some(&(giver, role)) {
 						of_member.push((giver, role));
 					}
 				}
@@ -1338,7 +1448,7 @@ impl<'a> Members<'a> {
 		}
 		givers
 			.into_iter()
-			.map(|(member, givers)| (member, self.lowest_of_latest(&givers, Role::None)))
+			.map(|(member, givers)| (member, self.lowest_of_latest(&givers).unwrap_or(Role::None)))
 			.collect()
 	}
 }
@@ -1363,6 +1473,16 @@ fn both(one: Option<bool>, other: Option<bool>) -> Option<bool> {
 		(Some(false), _) | (_, Some(false)) => Some(false),
 		(Some(true), Some(true)) => Some(true),
 		_ => None,
+	}
+}
+
+/// Whether something holds that lies between two answers: `surely`, which it does wherever that
+/// does, and `could_be`, without which it does not; each `None` while undecided.
+fn within(surely: Option<bool>, could_be: impl FnOnce() -> Option<bool>) -> Option<bool> {
+	if surely == Some(true) {
+		surely
+	} else {
+		could_be().filter(|could_be| !could_be)
 	}
 }
 
@@ -2436,14 +2556,3 @@ pub(super) type Moment = (Timestamp, bool);
 /// The moment for what holds by the records alone, which purges nothing: before any claim to
 /// the admin role takes effect, so that no claim keeps a member who was removed.
 pub(super) const NOW: Moment = (Timestamp::new(0, 0), false);
-
-/// The records of a person, for telling whether a change is another member's: their member's
-/// record, and their records in the space.
-fn person_records(person: &Person) -> Records {
-	person
-		.direct
-		.iter()
-		.copied()
-		.chain([person.member])
-		.collect()
-}

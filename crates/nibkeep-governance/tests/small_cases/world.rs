@@ -125,7 +125,7 @@ impl Case {
 	}
 
 	pub(super) fn time(&self, at: usize) -> u64 {
-		1_000_000 + self.step * at as u64
+		time_of(at, self.step)
 	}
 
 	pub(super) fn builds_on(&self, at: usize, earlier: usize) -> bool {
@@ -209,6 +209,11 @@ impl Header for Head {
 	fn purges_or_seals(&self) -> bool {
 		false
 	}
+}
+
+/// When the change at a place among others was made, with `step` milliseconds between them.
+fn time_of(at: usize, step: u64) -> u64 {
+	1_000_000 + step * at as u64
 }
 
 /// The ID of a change of the space or the group, by when it comes there.
@@ -301,6 +306,27 @@ impl World {
 		counting
 	}
 
+	/// Which of some changes count, by their places, where each knows those that `below` says
+	/// of it: for more of them than a [`Set`] holds.
+	pub(super) fn decide_many(
+		&mut self,
+		changes: &[(Key, Act)],
+		below: &[BTreeSet<usize>],
+	) -> BTreeSet<usize> {
+		let facts: Vec<Fact> = (changes.iter().enumerate())
+			.map(|(at, &(author, act))| self.make_fact(Place::Space, at, (author, act), 1_000))
+			.collect();
+		let of_id: BTreeMap<ChangeId, usize> = (0..changes.len())
+			.map(|at| (change_id(Place::Space, at), at))
+			.collect();
+		let Ok(counting) =
+			decide::<Infallible>(&facts, Some(below), (self.space, None), |earlier, of| {
+				let (earlier, of) = (of_id[&earlier], of_id[&of]);
+				Ok(earlier == of || below[of].contains(&earlier))
+			});
+		counting.iter().map(|id| of_id[id]).collect()
+	}
+
 	fn decide_at(
 		&mut self,
 		place: Place,
@@ -341,18 +367,24 @@ impl World {
 		let Change { author, act, .. } = case.changes[at];
 		let known = (place, at, author, act, case.step);
 		if !self.facts.contains_key(&known) {
-			let head = Head {
-				id: change_id(place, at),
-				author: self.keys[author as usize].0.id(),
-				at: Timestamp::new(case.time(at), 0),
-				root: at == 0,
-				space: self.space_at(place),
-			};
-			let mut fact = Fact::read(&head, &self.operations(place, at, author, act));
-			fact.keep_signed();
+			let fact = self.make_fact(place, at, (author, act), case.step);
 			self.facts.insert(known, fact);
 		}
 		&self.facts[&known]
+	}
+
+	/// What the change at a place among others says, with `step` milliseconds between them.
+	fn make_fact(&self, place: Place, at: usize, (author, act): (Key, Act), step: u64) -> Fact {
+		let head = Head {
+			id: change_id(place, at),
+			author: self.keys[author as usize].0.id(),
+			at: Timestamp::new(time_of(at, step), 0),
+			root: at == 0,
+			space: self.space_at(place),
+		};
+		let mut fact = Fact::read(&head, &self.operations(place, at, author, act));
+		fact.keep_signed();
+		fact
 	}
 
 	fn record(&self, place: Place, person: Person) -> EntityId {
