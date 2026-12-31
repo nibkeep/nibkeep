@@ -7,10 +7,12 @@ use nibkeep_model::storage::Infallibly;
 use std::collections::BTreeSet;
 
 use crate::common::{DRIFT, Device, add, field, items, set, text, texts};
-use nibkeep_base::Hash;
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::small::SmallSet;
-use nibkeep_log::{Change, Draft, Kind, LogError, Parcel, Payload, Purges, Received, SpaceKeys};
+use nibkeep_base::{EntityId, Hash};
+use nibkeep_log::{
+	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Received, SpaceKeys,
+};
 use nibkeep_model::{Operation, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::{ClockError, Timestamp};
@@ -237,6 +239,61 @@ fn a_change_with_a_bad_signature_is_rejected() {
 		);
 	}
 	nibkeep_testkit::assert_empty!(laptop.log.changes().infallible());
+}
+
+/// Each part of a header taken from another change's, in an ordinary change and in one that
+/// governs its space, whose signatures are of different kinds.
+#[test]
+fn a_changes_signature_is_of_every_part_of_its_header() {
+	let mut rng = TestRng::new("every part of a header");
+	for kind in [Kind::Ordinary, Kind::Governing] {
+		let mut made = |minute: u64| {
+			let (space, author) = (rng.space_id(), rng.signing_key());
+			let ordinary = kind == Kind::Ordinary;
+			let keys = SpaceKeys::new(if ordinary { minute } else { 0 }, rng.key());
+			let operation = add(
+				&mut rng,
+				EntityId::from_bytes([7; 16]),
+				"org.nibkeep.name",
+				text("Ada"),
+			);
+			let at = Timestamp::new(start() + minute * 60_000, 0);
+			let parent = ChangeId::from_hash(Hash::of(&minute.to_le_bytes()));
+			let mut draft = Draft::new([parent], at, Payload::from(vec![operation]));
+			draft.kind = kind;
+			if ordinary {
+				draft.purges.statements.insert(rng.statement_id());
+			}
+			Change::create(space, &keys, &author, &draft, &mut rng).change
+		};
+		let (change, other) = (made(1), made(2));
+		assert_eq!(change.verify(), Ok(()));
+		let (whole, others) = (items(&change), items(&other));
+		let (Cbor::Array(header), Cbor::Array(others)) = (&whole[1], &others[1]) else {
+			panic!("the headers are arrays");
+		};
+		let mut same = Vec::new();
+		for (part, other) in others.iter().enumerate() {
+			if header[part] == *other {
+				same.push(part);
+				continue;
+			}
+			let mut header = header.clone();
+			header[part] = other.clone();
+			let mut forged = whole.clone();
+			forged[1] = Cbor::Array(header);
+			let forged: Change = cbor::from_slice(&cbor::encode(&Cbor::Array(forged)))
+				.expect("a change, but for its signature");
+			assert!(forged.verify().is_err(), "{kind:?}, part {part}");
+		}
+		// The kind, and what these two do not differ in.
+		let alike: &[usize] = if kind == Kind::Ordinary {
+			&[5, 8]
+		} else {
+			&[1, 5, 8, 9]
+		};
+		assert_eq!(same, alike);
+	}
 }
 
 #[test]

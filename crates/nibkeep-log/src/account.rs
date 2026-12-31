@@ -672,19 +672,27 @@ mod tests {
 		let space = SpaceId::random(&mut rng);
 		let body = PageBody::Blobs(7, Vec::new());
 		let page = AccountPage::issue(space, &keys, &signing, (5, &body), &mut rng);
-		// Another author named, or another time, breaks the signature.
-		let mut forged = page.clone();
-		forged.author = SigningKey::generate(&mut rng).short_key();
-		assert!(matches!(
-			AccountPage::from_bytes(&forged.to_bytes()),
-			Err(LogError::InvalidSignature)
-		));
-		let mut later = page;
-		later.issued = 6;
-		assert!(matches!(
-			AccountPage::from_bytes(&later.to_bytes()),
-			Err(LogError::InvalidSignature)
-		));
+		// Another author, space, key of the space, backup, page, time or body breaks the
+		// signature.
+		let about = Some(EntityId::from_bytes([9; 16]));
+		let body = PageBody::Blobs(8, Vec::new());
+		let other = AccountPage::issue(space, &keys, &signing, (5, &body), &mut rng).body;
+		let changes: [&dyn Fn(&mut AccountPage); 7] = [
+			&|page| page.author = SigningKey::from_bytes(&[1; 32]).short_key(),
+			&|page| page.space = SpaceId::from_bytes([2; 16]),
+			&|page| page.epoch = 1,
+			&|page| page.about = about,
+			&|page| page.kind = PageKind::Blobs(8),
+			&|page| page.issued = 6,
+			&|page| page.body = other.clone(),
+		];
+		for (which, change) in changes.iter().enumerate() {
+			let mut forged = page.clone();
+			change(&mut forged);
+			let read = AccountPage::from_bytes(&forged.to_bytes());
+			let refused = matches!(read, Err(LogError::InvalidSignature));
+			assert!(refused, "{which}: {read:?}");
+		}
 	}
 
 	#[test]

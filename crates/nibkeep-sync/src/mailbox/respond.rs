@@ -1229,3 +1229,175 @@ fn mailbox_offer(offer: &Offered) -> MailboxOffer {
 		kept: offer.kept.unwrap_or(false),
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_crypto::SigningKey;
+
+	use super::*;
+	use crate::TransportError;
+	use crate::blob::{BlobMessage, receive_hello};
+	use crate::mailbox::MemoryMailboxes;
+	use crate::session::hello_of;
+
+	/// A side of a connection, as the side that a hello comes to sees it, and that hello.
+	#[derive(Clone, PartialEq, Eq)]
+	struct Connection {
+		binding: [u8; 32],
+		peer: [u8; 32],
+		own: [u8; 32],
+		hello: Vec<u8>,
+	}
+
+	impl Transport for Connection {
+		fn send(&mut self, _: &[u8]) -> Result<(), TransportError> {
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
+			Ok(self.hello.clone())
+		}
+
+		fn binding(&self) -> [u8; 32] {
+			self.binding
+		}
+
+		fn own_endpoint(&self) -> [u8; 32] {
+			self.own
+		}
+
+		fn peer_endpoint(&self) -> [u8; 32] {
+			self.peer
+		}
+	}
+
+	/// What a signature is made for, and as what.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum As {
+		Hello,
+		RecoveryHello,
+		RecoveryJoin,
+	}
+
+	impl As {
+		fn sign(
+			self,
+			key: &SigningKey,
+			on: &Connection,
+			(new, mailbox): (KeyId, MailboxId),
+		) -> Ed25519Signature {
+			let hello = hello_message(&on.binding, &on.peer, &on.own);
+			match self {
+				Self::Hello => key.sign_ed25519(HELLO, &hello),
+				Self::RecoveryHello => key.sign_ed25519(RECOVERY_HELLO, &hello),
+				Self::RecoveryJoin => key.sign_ed25519(
+					RECOVERY_JOIN,
+					&recovery_join_message(&on.binding, &on.peer, &on.own, &new, mailbox),
+				),
+			}
+		}
+	}
+
+	/// Every hello, signed for one connection and sent on each that differs from it in the
+	/// binding, in an endpoint or in which side is which, and signed as each other hello: it
+	/// checks only as what it was signed as, where it was signed for.
+	#[test]
+	fn a_hello_checks_only_in_its_connection_and_as_what_it_is() {
+		let key = SigningKey::from_bytes(&[1; 32]);
+		let new = SigningKey::from_bytes(&[2; 32]);
+		let mailbox = MailboxId::from_random_bytes([3; 16]);
+		let named = (new.id(), mailbox);
+		let here = Connection {
+			binding: [4; 32],
+			peer: [5; 32],
+			own: [6; 32],
+			hello: Vec::new(),
+		};
+		let mut elsewhere = vec![Connection {
+			peer: here.own,
+			own: here.peer,
+			..here.clone()
+		}];
+		for changed in 0..8_u8 {
+			let other = |bit: u8, is: [u8; 32]| if changed & bit == 0 { is } else { [7; 32] };
+			elsewhere.push(Connection {
+				binding: other(1, here.binding),
+				peer: other(2, here.peer),
+				own: other(4, here.own),
+				hello: Vec::new(),
+			});
+		}
+		for on in elsewhere {
+			for signed_as in [As::Hello, As::RecoveryHello, As::RecoveryJoin] {
+				let signature = || signed_as.sign(&key, &here, named);
+				let checks = |kind: As| on == here && signed_as == kind;
+				let short = key.short_key();
+				let sync = SyncMessage::Hello(Box::new(short), signature(), Vec::new()).encode();
+				assert_eq!(hello_of(&sync, &on).is_ok(), checks(As::Hello), "sync");
+				let mut blobs = Connection {
+					hello: BlobMessage::Hello(Box::new(short), signature()).encode(),
+					..on.clone()
+				};
+				assert_eq!(
+					receive_hello(&mut blobs).is_ok(),
+					checks(As::Hello),
+					"blobs"
+				);
+				let to_mailbox = checked(&on, &short, &signature(), mailbox);
+				assert_eq!(to_mailbox.is_ok(), checks(As::Hello), "mailbox");
+				// A recovery key that opens no mailbox is refused only once it checked.
+				let mut mailboxes = MemoryMailboxes::new();
+				let found = find(&on, &mut mailboxes, &short, &signature());
+				let of_a_hello = matches!(
+					found,
+					Err(SyncError::NotAllowed(
+						"a recovery key that opens no mailbox"
+					))
+				);
+				assert_eq!(of_a_hello, checks(As::RecoveryHello), "recovery hello");
+				// The new device's own signature is for the connection that it comes on.
+				let joining = RecoveryHello {
+					key: new.short_key(),
+					signature: As::Hello.sign(&new, &on, named),
+					recovery: short,
+					recovery_signature: signature(),
+					mailbox,
+				};
+				let joins = recovering(&on, &joining).is_ok();
+				assert_eq!(joins, checks(As::RecoveryJoin), "recovery join");
+			}
+		}
+	}
+
+	#[test]
+	fn a_recovery_code_joins_only_the_device_and_the_mailbox_that_it_signed() {
+		let (code, new, other) = (
+			SigningKey::from_bytes(&[1; 32]),
+			SigningKey::from_bytes(&[2; 32]),
+			SigningKey::from_bytes(&[3; 32]),
+		);
+		let mailboxes = [4, 5].map(|byte| MailboxId::from_random_bytes([byte; 16]));
+		let on = Connection {
+			binding: [6; 32],
+			peer: [7; 32],
+			own: [8; 32],
+			hello: Vec::new(),
+		};
+		let signed_for = (new.id(), mailboxes[0]);
+		for device in [&new, &other] {
+			for mailbox in mailboxes {
+				let hello = RecoveryHello {
+					key: device.short_key(),
+					signature: As::Hello.sign(device, &on, (device.id(), mailbox)),
+					recovery: code.short_key(),
+					recovery_signature: As::RecoveryJoin.sign(&code, &on, signed_for),
+					mailbox,
+				};
+				assert_eq!(
+					recovering(&on, &hello).is_ok(),
+					(device.id(), mailbox) == signed_for
+				);
+			}
+		}
+	}
+}

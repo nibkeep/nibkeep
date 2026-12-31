@@ -277,7 +277,7 @@ fn send_hello(transport: &mut impl Transport, holder: &impl Holder) -> Result<()
 }
 
 /// Waits for the other side's hello, and returns its key if its signature checks.
-fn receive_hello(transport: &mut impl Transport) -> Result<ShortKey, SyncError> {
+pub(crate) fn receive_hello(transport: &mut impl Transport) -> Result<ShortKey, SyncError> {
 	let BlobMessage::Hello(key, signature) = BlobMessage::receive(transport)? else {
 		return Err(SyncError::protocol("expected a hello"));
 	};
