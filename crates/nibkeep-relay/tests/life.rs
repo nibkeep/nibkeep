@@ -29,8 +29,9 @@
 //!    destroyed.
 //! 7. **Refusals.** What the mailbox refuses leaves it as it was.
 //! 8. **Other mailboxes.** What happens to one mailbox changes nothing in another.
-//! 9. **Notes.** The state names each device that became an owner device by a code, for 30
-//!    days, whatever anyone does.
+//! 9. **Notes.** The state names each device that a code opened the mailbox for, also one that
+//!    was an owner device already, with the code and when it last did, the newest first: for 30
+//!    days, whatever anyone does, and no longer.
 //! 10. **Guest passes.** Only a key that stands gets one, while the plan forwards and nobody
 //!     ordered the mailbox closed. It works once, for an hour, and for only as long as the key
 //!     that asked for it stands.
@@ -39,6 +40,7 @@
 //! keeps that beside the store, and no more. It follows the specification, not the store's
 //! code.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::hash::{Hash as _, Hasher};
@@ -457,7 +459,7 @@ struct Expected {
 	/// The orders to destroy the mailbox and its content.
 	close: Option<Due>,
 	bad: Option<Due>,
-	/// When each device last became an owner device by the code.
+	/// When the code last opened the mailbox for each device.
 	joined: BTreeMap<Who, u64>,
 	/// The guest passes that the mailbox knows, and whether each was presented; and whether the
 	/// relay forwards for the one that presented one.
@@ -633,6 +635,12 @@ impl Expected {
 		matches!(self.content(log), Some(Content::Held)) && !self.ordered(log)
 	}
 
+	/// Whether the mailbox holds anything that goes once its plan keeps nothing for long enough:
+	/// what devices uploaded, also while an order hides it, or a recovery file.
+	fn holds(&self) -> bool {
+		[self.shared, self.own].contains(&Some(Content::Held)) || self.code.is_some()
+	}
+
 	/// The time until which a key that is removed now reads and objects, and at which what is
 	/// ordered now is destroyed.
 	fn waits_until(&self) -> u64 {
@@ -715,8 +723,8 @@ impl Expected {
 				if !self.owns(who) {
 					self.owners.retain(|(owner, _)| *owner != who);
 					self.owners.push((who, None));
-					self.joined.insert(who, self.now);
 				}
+				self.joined.insert(who, self.now);
 				(true, Rule::RecoveryCodes)
 			}
 			_ => unreachable!("a step without the code"),
@@ -1233,6 +1241,36 @@ impl State {
 /// operator reads. They only keep uploads from a limit that no case comes near.
 const LEFT_OUT: [&str; 2] = ["uploads", "usage"];
 
+/// The tables whose rows are the relay's own, and no mailbox's.
+const OF_THE_RELAY: [&str; 4] = ["endpoints", "guests", "issuers", "objects_out"];
+
+/// Whose the rows of a table are, by the column that says so.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Whose {
+	/// A mailbox's, which this column names.
+	Mailbox(usize),
+	/// A log's, whose number in the table `logs` this column holds.
+	Log(usize),
+	/// The relay's.
+	Relay,
+}
+
+impl Whose {
+	/// Those of a table with these columns.
+	fn of(table: &str, columns: &[String]) -> Self {
+		let place = |name: &str| columns.iter().position(|column| column == name);
+		let whose = (place("mailbox").map(Self::Mailbox))
+			.or_else(|| place("log").map(Self::Log))
+			.unwrap_or(Self::Relay);
+		assert_eq!(
+			whose == Self::Relay,
+			OF_THE_RELAY.contains(&table),
+			"whose are the rows of the table {table}?"
+		);
+		whose
+	}
+}
+
 /// A relay's mailboxes in a folder, which one thread takes from state to state.
 struct Relay<'a> {
 	cast: &'a Cast,
@@ -1241,6 +1279,8 @@ struct Relay<'a> {
 	/// The store's database, read and set beside the store.
 	db: Connection,
 	tables: Vec<String>,
+	/// Whose the rows of each table are.
+	whose: Vec<Whose>,
 	/// What the tables hold now.
 	holds: Vec<Arc<Rows>>,
 	/// SQLite's number of the database's version, which the store's writes change and those
@@ -1249,8 +1289,10 @@ struct Relay<'a> {
 	wrote: bool,
 	/// How often a state was set.
 	puts: usize,
-	/// What they hold before anything happens: the other mailbox alone.
+	/// What they hold before anything happens: the other mailbox alone, whose logs have these
+	/// numbers.
 	other: Vec<Arc<Rows>>,
+	other_logs: Vec<Value>,
 }
 
 impl<'a> Relay<'a> {
@@ -1273,25 +1315,43 @@ impl<'a> Relay<'a> {
 		for name in LEFT_OUT {
 			assert!(tables.iter().any(|table| table == name), "no table {name}");
 		}
+		let tables: Vec<String> = tables
+			.into_iter()
+			.filter(|table| !LEFT_OUT.contains(&table.as_str()))
+			.collect();
+		let whose = (tables.iter())
+			.map(|table| Whose::of(table, &columns(&db, table)))
+			.collect();
 		let mut relay = Self {
 			cast,
 			store,
 			clock,
 			db,
-			tables: tables
-				.into_iter()
-				.filter(|table| !LEFT_OUT.contains(&table.as_str()))
-				.collect(),
+			tables,
+			whose,
 			holds: Vec::new(),
 			version: 0,
 			wrote: true,
 			puts: 0,
 			other: Vec::new(),
+			other_logs: Vec::new(),
 		};
 		relay.open_other().expect("opens the other mailbox");
 		relay.look();
 		relay.other.clone_from(&relay.holds);
+		let logs = relay.place("logs");
+		assert_eq!(columns(&relay.db, "logs")[0], "id");
+		relay.other_logs = (relay.other[logs].iter())
+			.map(|row| row[0].clone())
+			.collect();
+		assert_eq!(relay.other_logs.len(), 2, "the other mailbox's logs");
 		relay
+	}
+
+	/// The place of a table among those that a state holds.
+	fn place(&self, table: &str) -> usize {
+		let mut tables = self.tables.iter();
+		tables.position(|name| name == table).expect("a table")
 	}
 
 	/// Opens the other mailbox. Every device is an owner device there and said hello, so the
@@ -1555,20 +1615,41 @@ impl<'a> Relay<'a> {
 		Ok(self.state(expected))
 	}
 
-	/// Holds the rows of the other mailbox to rule 8: all that were there are, and no more name
-	/// it.
+	/// Whether a row of the table at `place` belongs to the other mailbox, or to the relay and
+	/// not to this mailbox's guest.
+	fn is_of_others(&self, place: usize, row: &[Value]) -> bool {
+		let is = |value: &Value, bytes: &[u8]| matches!(value, Value::Blob(blob) if blob == bytes);
+		match self.whose[place] {
+			Whose::Mailbox(column) => is(&row[column], self.cast.other.0.as_bytes()),
+			Whose::Log(column) => self.other_logs.contains(&row[column]),
+			Whose::Relay => !row.iter().any(|value| is(value, &self.cast.guest)),
+		}
+	}
+
+	/// Holds the rows of the other mailbox, and those of the relay, to rule 8: they are those
+	/// that were there before anything happened. And nothing counts as its use.
 	fn check_other(&self) -> Result<(), Broken> {
-		let other = Value::Blob(self.cast.other.0.as_bytes().to_vec());
 		for (n, before) in self.other.iter().enumerate() {
 			if Arc::ptr_eq(before, &self.holds[n]) {
 				continue;
 			}
-			let rows: Vec<_> = (self.holds[n].iter())
-				.filter(|row| row.contains(&other) || before.contains(row))
-				.collect();
-			if !rows.iter().copied().eq(before.iter()) {
+			let rows = || (self.holds[n].iter()).filter(|row| self.is_of_others(n, row));
+			if !rows().eq(before.iter()) {
 				let what = format!("the other mailbox in the table {}", self.tables[n]);
-				same(Rule::OtherMailboxes, &what, &rows, &before.iter().collect())?;
+				let (rows, before) = (rows().collect(), before.iter().collect());
+				same::<Vec<_>>(Rule::OtherMailboxes, &what, &rows, &before)?;
+			}
+		}
+		if self.wrote {
+			for table in LEFT_OUT {
+				let sql = format!("SELECT COUNT(*) FROM {table} WHERE mailbox = ?1");
+				let rows: u64 = (self.db.prepare_cached(&sql))
+					.and_then(|mut query| {
+						query.query_row([self.cast.other.0.as_bytes()], |row| row.get(0))
+					})
+					.expect("counts the rows");
+				let what = format!("the other mailbox's rows in the table {table}");
+				same(Rule::OtherMailboxes, &what, &rows, &0)?;
 			}
 		}
 		Ok(())
@@ -1716,12 +1797,16 @@ fn check_keys(cast: &Cast, expected: &Expected, state: &MailboxState) -> Result<
 	let what = "the codes of the recovery file, and who set it";
 	let found = (recovery.keys, recovery.by);
 	same(Rule::RecoveryCodes, what, &found, &(codes, by))?;
-	for who in expected.joined.keys() {
-		let noted = recovery.joins.iter().any(|join| join.key == cast.id(*who));
-		let what = format!("it notes that {who} used the code");
-		same(Rule::Notes, &what, &noted, &true)?;
-	}
-	Ok(())
+	let found: Vec<_> = (recovery.joins.iter())
+		.map(|join| (join.key, join.recovery, join.at))
+		.collect();
+	let mut joins: Vec<_> = (expected.joined.iter())
+		.map(|(who, at)| (cast.id(*who), cast.code, *at))
+		.collect();
+	// Those of one time come by their keys.
+	joins.sort_by_key(|(key, _, at)| (Reverse(*at), *key));
+	let what = "whom the code opened it for, and when, the newest first";
+	same(Rule::Notes, what, &found, &joins)
 }
 
 /// Holds what the state says of what goes, and when, to the rules.
@@ -1744,12 +1829,18 @@ fn check_orders(cast: &Cast, expected: &Expected, state: &MailboxState) -> Resul
 	let destroys = ends.map(|ends| ends + WAIT);
 	let what = "when it is destroyed";
 	same(Rule::Destroys, what, &state.destroys, &destroys)?;
-	if expected.shows(Shared) || expected.shows(Own) || expected.plan.keeps {
-		let empties = expected.plan.stopped.map(|stopped| stopped + WAIT);
-		let what = "when it is emptied";
-		same(Rule::Destroys, what, &state.empties, &empties)?;
-	}
-	Ok(())
+	let stopped = expected.plan.stopped.filter(|_| expected.holds());
+	let empties = stopped.map(|stopped| stopped + WAIT);
+	let what = "when it is emptied";
+	same(Rule::Destroys, what, &state.empties, &empties)
+}
+
+/// The names of a table's columns.
+fn columns(db: &Connection, table: &str) -> Vec<String> {
+	let query = db
+		.prepare(&format!("SELECT * FROM {table}"))
+		.expect("reads");
+	query.column_names().map(str::to_owned).collect()
 }
 
 /// How a state came to be: by the steps of a beginning, or by one from the state before it.
@@ -1986,9 +2077,43 @@ fn run(
 }
 
 #[test]
+fn a_change_in_another_mailbox_is_found() {
+	let cast = Cast::new();
+	let mut relay = Relay::new(&cast, "life-other");
+	let before = relay.state(Expected::unopened());
+	relay.go(&before);
+	relay.check_other().expect("nothing happened yet");
+	let beside = Connection::open(relay.db.path().expect("a path")).expect("opens");
+	for table in relay
+		.tables
+		.clone()
+		.iter()
+		.map(String::as_str)
+		.chain(LEFT_OUT)
+	{
+		let columns = columns(&beside, table);
+		let mut row = vec![Value::Integer(1_000); columns.len()];
+		if let Some(at) = columns.iter().position(|column| column == "mailbox") {
+			row[at] = Value::Blob(cast.other.0.as_bytes().to_vec());
+		} else if let Some(at) = columns.iter().position(|column| column == "log") {
+			row[at] = relay.other_logs[0].clone();
+		}
+		// A table with one row for each mailbox has another in its place.
+		let places = vec!["?"; columns.len()].join(", ");
+		let insert = format!("INSERT OR REPLACE INTO {table} VALUES ({places})");
+		(beside.execute(&insert, rusqlite::params_from_iter(row))).expect("inserts");
+		relay.look();
+		let found = relay.check_other().expect_err(table);
+		assert_eq!(found.rule, Some(Rule::OtherMailboxes), "{table}");
+		relay.go(&before);
+		relay.check_other().expect("it is as it was");
+	}
+}
+
+#[test]
 fn every_life_of_two_steps_holds_to_the_rules() {
 	let least = Searched {
-		states: 1_410,
+		states: 1_400,
 		tried: 7_220,
 	};
 	run("all", &[UNOPENED, EMPTY, ADDED, IN_USE], |_| true, 2, least);
@@ -1997,8 +2122,8 @@ fn every_life_of_two_steps_holds_to_the_rules() {
 #[test]
 fn every_life_of_four_steps_of_the_owners_holds_to_the_rules() {
 	let least = Searched {
-		states: 1_340,
-		tried: 6_340,
+		states: 1_270,
+		tried: 6_230,
 	};
 	run("owners", &[EMPTY], is_of_the_owners, 4, least);
 }
@@ -2025,8 +2150,8 @@ fn every_life_of_three_steps_of_the_rights_holds_to_the_rules() {
 #[ignore = "half a minute long: every life of three steps"]
 fn every_life_of_three_steps_holds_to_the_rules() {
 	let least = Searched {
-		states: 14_990,
-		tried: 107_200,
+		states: 14_880,
+		tried: 107_000,
 	};
 	run(
 		"all-long",
@@ -2041,8 +2166,8 @@ fn every_life_of_three_steps_holds_to_the_rules() {
 #[ignore = "minutes long: every life of four steps"]
 fn every_life_of_four_steps_holds_to_the_rules() {
 	let least = Searched {
-		states: 62_100,
-		tried: 495_200,
+		states: 60_400,
+		tried: 487_600,
 	};
 	run("all-longer", &[IN_USE], |_| true, 4, least);
 }

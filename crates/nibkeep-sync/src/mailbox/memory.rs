@@ -208,6 +208,17 @@ impl Log {
 		}
 	}
 
+	/// Whether it holds anything that [`empty`](Self::empty) destroys, also while an order hides
+	/// it.
+	fn holds(&self) -> bool {
+		!(self.changes.is_empty()
+			&& self.record_keys.is_empty()
+			&& self.blob_keys.is_empty()
+			&& self.pages.is_empty()
+			&& self.blobs.is_empty()
+			&& self.parts.is_empty())
+	}
+
 	/// Destroys what it holds, and leaves who may use it.
 	fn empty(&mut self) {
 		self.changes.clear();
@@ -760,7 +771,7 @@ impl Mailboxes for MemoryMailboxes {
 				.map(after_wait),
 			empties: mailbox
 				.stopped
-				.filter(|_| mailbox.used(now) > 0)
+				.filter(|_| mailbox.recovery.is_some() || mailbox.logs.values().any(Log::holds))
 				.map(after_wait),
 			recovery: Some(RecoveryState {
 				keys: mailbox

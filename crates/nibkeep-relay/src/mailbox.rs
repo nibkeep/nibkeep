@@ -458,8 +458,7 @@ impl MailboxStore {
 					(SELECT COUNT(*) FROM owners WHERE mailbox = m.mailbox AND until IS NULL),
 					(SELECT COUNT(*) FROM orders WHERE mailbox = m.mailbox),
 					EXISTS (SELECT 1 FROM hidden WHERE mailbox = m.mailbox AND kind = 0
-						AND number > 0),
-					CASE WHEN m.used > 0 THEN m.stopped END
+						AND number > 0)
 				FROM mailboxes AS m ORDER BY m.opened, m.mailbox",
 			)?;
 			let now = self.time();
@@ -477,9 +476,7 @@ impl MailboxStore {
 						.ends
 						.filter(|_| plan.ended(now))
 						.map(|ends| plans::destroys(ends, wait)),
-					empties: row
-						.get::<_, Option<u64>>(10)?
-						.map(|stopped| plans::destroys(stopped, wait)),
+					empties: None,
 					used: row.get(5)?,
 					logs: row.get(6)?,
 					owners: row.get(7)?,
@@ -487,7 +484,11 @@ impl MailboxStore {
 					closing: row.get(9)?,
 				})
 			})?;
-			Ok(rows.collect::<Result<Vec<_>, _>>()?)
+			let mut mailboxes = rows.collect::<Result<Vec<_>, _>>()?;
+			for summary in &mut mailboxes {
+				summary.empties = plans::empties(db, summary.mailbox.as_bytes(), wait)?;
+			}
+			Ok(mailboxes)
 		})
 	}
 

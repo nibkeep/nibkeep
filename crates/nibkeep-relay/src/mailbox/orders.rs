@@ -586,6 +586,23 @@ const CONTENT_TABLES: [&str; 12] = [
 /// more.
 const LOG_TABLES: [&str; 4] = ["listed", "added", "rejected", "gone"];
 
+/// Whether the logs of a mailbox hold anything that [`empty_logs`] destroys, also while an order
+/// hides it.
+pub(super) fn holds(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<bool> {
+	for table in CONTENT_TABLES {
+		let holds = db
+			.prepare_cached(&format!(
+				"SELECT EXISTS (SELECT 1 FROM logs AS l JOIN {table} AS t ON t.log = l.id
+				WHERE l.mailbox = ?1)"
+			))?
+			.query_row([mailbox], |row| row.get(0))?;
+		if holds {
+			return Ok(true);
+		}
+	}
+	Ok(false)
+}
+
 /// Destroys what the logs of a mailbox hold, and leaves the logs, their access lists, the
 /// orders on them, and what they take no more.
 pub(super) fn empty_logs(

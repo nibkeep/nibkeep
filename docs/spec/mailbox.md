@@ -130,8 +130,8 @@ After the answer to its hello, the replica sends requests, one at a time, and th
 | `forwards` | Whether the plan has the relay forward for the mailbox's replicas (section 3) |
 | `ends` | When the plan ends, in milliseconds since 1970, or `null` for a plan without end |
 | `destroys` | `null` while the plan runs; once it ended, when the relay destroys the mailbox, unless the plan is renewed before (section 3) |
-| `empties` | Where the plan keeps nothing and the mailbox holds what came under the plan before it, when the relay destroys that, unless a token gives the plan a storage limit before (section 3); `null` otherwise |
-| `recovery` | The recovery file that the mailbox keeps, for an owner device (section 8): `[keys, by, joins]`, the sorted IDs of the recovery keys that open it, the ID of the key that set it, and the replicas that became owner devices by a recovery key in the last 30 days, as `[key, recovery key, when]`, the newest first, at most 16; `keys` is empty and `by` `null` where it keeps no file. `null` for a replica that is not an owner device |
+| `empties` | Where the plan keeps nothing and the mailbox holds what came under the plan before it, a recovery file or what an order hides (section 6) included, when the relay destroys that, unless a token gives the plan a storage limit before (section 3); `null` otherwise |
+| `recovery` | The recovery file that the mailbox keeps, for an owner device (section 8): `[keys, by, joins]`, the sorted IDs of the recovery keys that open it, the ID of the key that set it, and the replicas for which a recovery key opened the mailbox in the last 30 days, owner devices already or not, as `[key, recovery key, when]`, the newest first, at most 16; `keys` is empty and `by` `null` where it keeps no file. `null` for a replica that is not an owner device |
 
 ### The sync of logs
 

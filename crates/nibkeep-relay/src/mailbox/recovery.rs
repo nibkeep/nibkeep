@@ -92,6 +92,12 @@ pub(super) fn keep_standing(db: &Connection, mailbox: &[u8]) -> rusqlite::Result
 	Ok(())
 }
 
+/// Whether a mailbox keeps a recovery file.
+pub(super) fn keeps(db: &Connection, mailbox: &[u8]) -> rusqlite::Result<bool> {
+	db.prepare_cached("SELECT EXISTS (SELECT 1 FROM recovery WHERE mailbox = ?1)")?
+		.query_row([mailbox], |row| row.get(0))
+}
+
 /// The mailboxes that `recovery` opens, the one opened last first.
 pub(super) fn find(db: &Connection, recovery: KeyId) -> rusqlite::Result<Vec<FoundMailbox>> {
 	let mut query = db.prepare_cached(
