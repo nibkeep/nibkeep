@@ -1,15 +1,18 @@
-//! That every kind of thing which a device can write or send is written by the simulation of
-//! an infected device (`infected_simulation.rs`), or left out here by name with a reason. A new
-//! kind of statement, operation, key, part of a change or message breaks a test here until
-//! someone decides which.
+//! That every kind of thing which a device can write or send is written by a simulation of an
+//! infected device, or left out here by name with a reason. A new kind of statement, operation,
+//! key, part of a change or message breaks a test here until someone decides which.
+//!
+//! There are two: of a person's own device in their personal space (`infected_simulation.rs`),
+//! and of a member's device in a space with members and in a group
+//! (`infected_member_simulation.rs`).
 //!
 //! - **By the engine's own lists and types:** the governing fields, the operations, the parts
-//!   of a change, the keys of blobs, and what a device says it holds. The simulation notes
-//!   what its changes hold, and its ordinary runs fail if they miss one of [`WRITTEN`].
+//!   of a change, the keys of blobs, and what a device says it holds. Each simulation
+//!   notes what its changes hold, and its ordinary runs fail if they miss one of its list.
 //! - **By the engine's source:** the names of the messages of a sync, of a mailbox, of blobs, of
-//!   a pairing and of an invitation, whose types are the sync crate's own. The simulation notes
+//!   a pairing and of an invitation, whose types are the sync crate's own. Each simulation notes
 //!   which of them it sends of its own making, and what it says it holds, and its ordinary runs
-//!   fail if that is not what is named here ([`sent`]).
+//!   fail if that is not what is named here ([`sent`], [`sent_in_spaces`]).
 
 use nibkeep_base::Hash;
 use nibkeep_log::KeyOf;
@@ -21,94 +24,45 @@ use crate::common::kinds::{
 	kinds, mailbox_messages, of_blob_key, of_holding, pair_messages, sent_as, sync_items,
 	sync_messages,
 };
+use crate::infected_member_simulation;
 use crate::infected_simulation::WRITTEN;
 
-/// Whether the simulation writes a kind, or why not.
+/// Which simulation writes a kind, or why none does.
 enum Runs {
+	/// The one of a person's own device, or both.
 	Write,
+	/// The one of a member's device alone.
+	InSpaces,
 	LeaveOut(&'static str),
 }
 
-use Runs::{LeaveOut, Write};
+use Runs::{InSpaces, LeaveOut, Write};
 
-const MEMBERS: &str = "only a space with members has it, and the runs are in a personal space";
-const GROUPS: &str = "only a space with groups has it, and the runs are in a personal space";
-const CLAIMS: &str = "only a space with members has claims, and the runs are in a personal space";
-const CODES: &str = "the runs name no recovery codes";
-const EARLIER: &str = "the runs write operations as this version does, not in the earlier form";
-const SECRETS: &str = "the runs make up no secret statements";
-const BLOBS: &str = "the runs make up no keys of blobs, nor purges or restores of them";
-const AGAIN: &str = "the runs state nothing again as they purge";
+const MEMBERS: &str = "the runs invite nobody: their spaces have their members from the start";
+const CODES: &str = "no code of the runs is kept at a mailbox";
 const DRAFTS: &str = "the runs have no drafts";
 const PROOFS: &str = "only a pass of removals asks for proofs, and the runs have none";
 const TURNS: &str = "it says only whose turn it is, or that something is over";
 const HONEST: &str = "the infected device sends the one that its library makes, never a false one";
 const PAIRED: &str = "the infected device pairs before it turns, and with nobody after";
 
-/// What the simulation leaves out of what the engine's lists name, and why.
-const LEFT_OUT: [(&str, &str); 34] = [
-	("org.nibkeep.ai-agents", MEMBERS),
-	("org.nibkeep.user-id", MEMBERS),
-	("org.nibkeep.claim", CLAIMS),
-	("org.nibkeep.rejected", CLAIMS),
-	("org.nibkeep.seen", CLAIMS),
-	("org.nibkeep.anchor", GROUPS),
-	("org.nibkeep.group", GROUPS),
-	("org.nibkeep.group-key", GROUPS),
-	("org.nibkeep.join-request", GROUPS),
-	("org.nibkeep.joined", GROUPS),
-	("org.nibkeep.kept-out", GROUPS),
-	("org.nibkeep.made-for", GROUPS),
-	("org.nibkeep.withdrawn", GROUPS),
-	("org.nibkeep.recovery-entry", CODES),
-	("org.nibkeep.recovery-key", CODES),
-	("org.nibkeep.recovery-listing", CODES),
-	("org.nibkeep.recovery-revoked", CODES),
-	(
-		"org.nibkeep.encryption-key",
-		"the runs say something of the secrets in its place",
-	),
-	("org.nibkeep.secret-field", "the runs make no field secret"),
-	(
-		"org.nibkeep.space-entry",
-		"the runs have no other space than the personal one",
-	),
-	(
-		"org.nibkeep.space-kind",
-		"only the first change of a space says it, and the runs make up no space",
-	),
-	("an assertion of the earlier form", EARLIER),
-	("a retraction of the earlier form", EARLIER),
-	("a retraction of secret statements", SECRETS),
-	(
-		"an operation of an unknown kind",
-		"the runs write no operation of a later version",
-	),
-	("purged statements", SECRETS),
-	("purged blobs", BLOBS),
-	("restored statements", SECRETS),
-	("restored blobs", BLOBS),
-	("hashes of record keys", SECRETS),
-	("sealed statements", SECRETS),
-	("operations stated again", AGAIN),
-	("sealed statements stated again", AGAIN),
-	("a recipe", "the runs make up no versions of files"),
-];
+/// What the simulations leave out of what the engine's lists name, and why.
+const LEFT_OUT: [(&str, &str); 0] = [];
 
 /// The keys of sealed blobs.
 const KEYS: [(&str, Runs); 3] = [
-	("a key of a content", LeaveOut(BLOBS)),
-	("a key of a version's new text", LeaveOut(BLOBS)),
-	("a key of a secret content", LeaveOut(BLOBS)),
+	("a key of a content", InSpaces),
+	("a key of a version's new text", InSpaces),
+	("a key of a secret content", InSpaces),
 ];
 
 /// What a device says it holds.
 const HELD: [(&str, Runs); 5] = [
 	("a change", Write),
-	("the key of a secret statement", LeaveOut(SECRETS)),
-	("the key of a sealed blob", LeaveOut(BLOBS)),
-	("a page of an account", LeaveOut(HONEST)),
-	("a record of drafts", LeaveOut(DRAFTS)),
+	("the key of a secret statement", InSpaces),
+	("the key of a sealed blob", InSpaces),
+	("a page of an account", InSpaces),
+	("a record of drafts", InSpaces),
 ];
 
 /// The messages of a sync.
@@ -131,10 +85,10 @@ const SYNC: [(&str, Runs); 13] = [
 /// What a message of a sync brings.
 const ITEMS: [(&str, Runs); 6] = [
 	("Change", Write),
-	("RecordKey", LeaveOut(SECRETS)),
-	("BlobKey", LeaveOut(BLOBS)),
-	("Blob", LeaveOut(HONEST)),
-	("Account", LeaveOut(HONEST)),
+	("RecordKey", InSpaces),
+	("BlobKey", InSpaces),
+	("Blob", InSpaces),
+	("Account", InSpaces),
 	("Drafts", LeaveOut(DRAFTS)),
 ];
 
@@ -206,9 +160,21 @@ const INVITATION: [(&str, Runs); 7] = [
 	("Joined", LeaveOut(MEMBERS)),
 ];
 
-/// The kinds of messages, and of what they bring and say, that the simulation sends of its own
-/// making, each named as [`sent_as`] names it.
+/// The kinds of messages, and of what they bring and say, that the simulation of a person's own
+/// device sends of its own making, each named as [`sent_as`] names it.
 pub(crate) fn sent() -> Kinds {
+	named(|runs| matches!(runs, Write))
+}
+
+/// The same of the simulation of a member's device, which goes to no mailbox.
+pub(crate) fn sent_in_spaces() -> Kinds {
+	(named(|runs| matches!(runs, Write | InSpaces)).into_iter())
+		.filter(|kind| !kind.starts_with(TO_MAILBOX))
+		.collect()
+}
+
+/// The kinds of the tables here of which `which` says so.
+fn named(which: impl Fn(&Runs) -> bool) -> Kinds {
 	let tables: [(&str, &[(&str, Runs)]); 8] = [
 		(BLOB_KEY, &KEYS),
 		(HOLDING, &HELD),
@@ -222,7 +188,7 @@ pub(crate) fn sent() -> Kinds {
 	(tables.into_iter())
 		.flat_map(|(what, table)| {
 			(table.iter())
-				.filter(|(_, runs)| matches!(runs, Write))
+				.filter(|(_, runs)| which(runs))
 				.map(move |(kind, _)| sent_as(what, kind))
 		})
 		.collect()
@@ -250,7 +216,8 @@ fn an_infected_device_writes_every_kind_of_statement_and_operation_or_leaves_it_
 		.chain(kinds(OPERATIONS))
 		.chain(kinds(PARTS))
 		.collect();
-	let written = kinds(WRITTEN);
+	let in_spaces = kinds(infected_member_simulation::WRITTEN);
+	let written: Kinds = kinds(WRITTEN).union(&in_spaces).cloned().collect();
 	let left_out = kinds(LEFT_OUT.iter().map(|(name, _)| *name));
 	let both: Vec<&String> = written.intersection(&left_out).collect();
 	assert!(both.is_empty(), "written, and left out: {both:?}");
