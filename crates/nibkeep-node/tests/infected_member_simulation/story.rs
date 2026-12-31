@@ -63,6 +63,15 @@ pub(super) struct Fact {
 	pub(super) forged: Option<String>,
 }
 
+impl Fact {
+	/// The anchors that it states.
+	pub(super) fn anchors(&self) -> impl Iterator<Item = Anchor> + '_ {
+		asserted(self.payload.iter().flat_map(|payload| &payload.operations))
+			.filter(|said| self.governs && said.field == fields::ANCHOR)
+			.filter_map(|said| text(&said.value).and_then(Anchor::from_text))
+	}
+}
+
 /// Whose a key is in the space.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Holder {
@@ -299,14 +308,16 @@ fn text(value: &Value) -> Option<&str> {
 }
 
 /// The changes of a story that a device holds, which of them it can read, having them whole
-/// and their space keys, and which count there, by the engine. A governing change that adds nothing is `idle`: it neither counts
-/// nor is set aside.
+/// and their space keys, and which count there, by the engine. A governing change that adds
+/// nothing is `idle`: it neither counts nor is set aside. An anchor that names a change of
+/// the group which the device lacks is `unfinished`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(super) struct Seen {
 	pub(super) held: Places,
 	pub(super) complete: Places,
 	pub(super) counted: Places,
 	pub(super) idle: Places,
+	pub(super) unfinished: Places,
 }
 
 /// A statement that holds, by the changes that count.
@@ -466,6 +477,9 @@ impl<'a> Judge<'a> {
 				return Some("rule 7: its key never signed to be listed".to_owned());
 			}
 		}
+		if self.seen.unfinished.contains(place) {
+			return Some("section 9: it names a change of the group that is not there".to_owned());
+		}
 		if self.acts_for_another(place, holder) {
 			return Some("rule 7: it lists or revokes a device of someone else's".to_owned());
 		}
@@ -543,13 +557,9 @@ impl<'a> Judge<'a> {
 
 	/// Whether a change is itself an anchor that names what may end someone in the group.
 	fn anchors_what_may_end(&self, place: usize) -> bool {
-		let payload = self.story.facts[place].payload.iter();
-		asserted(payload.flat_map(|payload| &payload.operations))
-			.filter(|said| said.field == fields::ANCHOR)
-			.filter_map(|said| text(&said.value).and_then(Anchor::from_text))
-			.any(|anchor| {
-				(anchor.changes.iter()).any(|change| self.story.may_end_in_group.contains(change))
-			})
+		(self.story.facts[place].anchors())
+			.flat_map(|anchor| anchor.changes)
+			.any(|change| self.story.may_end_in_group.contains(&change))
 	}
 
 	/// Whether a change lists a key for another member than its author's, or revokes one of

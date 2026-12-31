@@ -32,7 +32,7 @@ use std::path::PathBuf;
 use forging::{Context, Forger};
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::VerifyingKey;
-use nibkeep_governance::Role;
+use nibkeep_governance::{Anchor, Role};
 use nibkeep_keys::KeyFile;
 use nibkeep_log::{ChangeId, Parcel, SpaceKeys};
 use nibkeep_model::{Value, fields};
@@ -458,6 +458,17 @@ impl Run {
 	/// Which of a space's changes a device holds, and which count there.
 	fn seen(&mut self, device: usize, space: SpaceId) -> Seen {
 		let holdings = self.holdings(device, space);
+		let household = self.facts.household;
+		let of_group: BTreeSet<ChangeId> = if space == self.facts.trip {
+			(self.holdings(device, household).into_iter())
+				.filter_map(|holding| match holding {
+					Holding::Change { id, .. } => Some(id),
+					_ => None,
+				})
+				.collect()
+		} else {
+			BTreeSet::new()
+		};
 		let aside: BTreeSet<ChangeId> = (self.devices[device].set_aside_in(space))
 			.expect("lists")
 			.into_iter()
@@ -473,6 +484,13 @@ impl Run {
 			let place = story.place(&id).expect("was learnt");
 			seen.held.insert(place);
 			let fact = &story.facts[place];
+			let lacks = |anchor: Anchor| {
+				anchor.group == household
+					&& (anchor.changes.iter()).any(|change| !of_group.contains(change))
+			};
+			if space == self.facts.trip && fact.anchors().any(lacks) {
+				seen.unfinished.insert(place);
+			}
 			let complete = complete && epochs.contains(&fact.epoch);
 			if complete {
 				seen.complete.insert(place);
