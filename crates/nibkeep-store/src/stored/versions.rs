@@ -233,12 +233,13 @@ impl StoredLog {
 	///
 	/// Returns an error if the files cannot be read.
 	pub fn holds_content(&self, content: &Hash, keys: &SpaceKeys) -> Result<bool, StoreError> {
-		if self.holds_apart(content, keys)? || self.is_in_packs(content)? {
+		let mut left = MOST_PROVEN;
+		if self.holds_apart(content, keys)? || self.is_in_packs(content, &mut left)? {
 			return Ok(true);
 		}
 		'recipes: for (_, recipe) in self.stated_recipes(content, None, keys)? {
 			for named in recipe.contents() {
-				if self.sources(named)?.is_empty() && !self.is_in_packs(named)? {
+				if self.sources(named)?.is_empty() && !self.is_in_packs(named, &mut left)? {
 					continue 'recipes;
 				}
 			}
@@ -463,11 +464,12 @@ impl StoredLog {
 		let holds = !own.is_empty();
 		let mut left = MOST_PROVEN;
 		let mut recipes = self.stated_recipes(content, None, keys)?;
-		let others = !recipes.is_empty() || (holds && self.is_in_packs(content)?);
+		let others =
+			!recipes.is_empty() || (own.len() == 1 && self.is_in_packs(content, &mut left)?);
 		if let Some((reader, _)) = self.open_copy(content, own, (others, &mut left))? {
 			return Ok(ContentReader::Blob(Box::new(reader)));
 		}
-		if let Some(reader) = self.open_from_packs(content, None)? {
+		if let Some(reader) = self.open_from_packs(content, None, &mut left)? {
 			return Ok(ContentReader::Pack(Box::new(reader)));
 		}
 		// One that says that the content is longer than it is costs nothing before the others.
@@ -616,8 +618,9 @@ impl StoredLog {
 	/// Opens the first of these sealed copies that gives a content, with the size of the copy.
 	/// Only the word of its key says that one is of this content, so with several, or where
 	/// `others` may give it too, each is read whole first, which may take no more than `left`
-	/// bytes and lowers that. One that is too long for that is taken if no other gives the
-	/// content and its key opens its start.
+	/// bytes and lowers that: the shortest first, as a key may say so of any length. If none
+	/// gives the content, one that is too long for that is taken if its key opens its start: the
+	/// first as long as a statement says that the content is, or else the first.
 	///
 	/// # Errors
 	///
@@ -628,30 +631,54 @@ impl StoredLog {
 		copies: &[(Hash, &Key)],
 		(others, left): (bool, &mut u64),
 	) -> Result<(BlobReader<HeldBlob>, u64), Option<io::Error>> {
-		let is_only = copies.len() == 1 && !others;
-		let (mut failed, mut unproven) = (None, None);
-		for (sealed, key) in copies {
-			let opened = self.blobs.open(sealed).and_then(|blob| {
-				let size = blob.size()?;
-				let mut reader = BlobReader::new(key, *content, blob)?;
-				if is_only {
-					return Ok((reader, size, Some(true)));
-				}
+		let open = |(sealed, key): &(Hash, &Key)| {
+			let blob = self.blobs.open(sealed)?;
+			let size = blob.size()?;
+			Ok((BlobReader::new(key, *content, blob)?, size))
+		};
+		if let [only] = copies
+			&& !others
+		{
+			return open(only).map_err(Some);
+		}
+		// Any number of keys may say so: one copy is open at a time.
+		let (mut lengths, mut failed) = (Vec::new(), None);
+		for copy in copies {
+			let opened = open(copy).and_then(|(mut reader, _)| {
 				opens(&mut reader)?;
-				let length = reader.len();
-				let gives = proves(&mut reader, length, left);
-				Ok((reader, size, gives))
+				Ok(reader.len())
 			});
 			match opened {
-				Ok((reader, size, Some(true))) => return Ok((reader, size)),
-				Ok((_, _, Some(false))) => {
-					failed = failed.or(Some(io::ErrorKind::InvalidData.into()));
-				}
-				Ok((reader, size, None)) => unproven = unproven.or(Some((reader, size))),
+				Ok(length) => lengths.push((length, copy)),
 				Err(error) => failed = failed.or(Some(error)),
 			}
 		}
-		unproven.ok_or(failed)
+		lengths.sort_by_key(|(length, _)| *length);
+		let mut lengths = lengths.into_iter().peekable();
+		while let Some((length, copy)) = lengths.next_if(|(length, _)| length <= left) {
+			match open(copy) {
+				Ok((mut reader, size)) => {
+					if proves(&mut reader, length, left) == Some(true) {
+						return Ok((reader, size));
+					}
+					failed = failed.or(Some(io::ErrorKind::InvalidData.into()));
+				}
+				Err(error) => failed = failed.or(Some(error)),
+			}
+		}
+		let unproven: Vec<(u64, &(Hash, &Key))> = lengths.collect();
+		let is_stated = |length: u64| {
+			self.postings().holding(content).is_ok_and(|stated| {
+				(stated.iter()).any(|stated| stated_length(&stated.statement.value) == Some(length))
+			})
+		};
+		let first = (unproven.iter())
+			.find(|(length, _)| unproven.len() > 1 && is_stated(*length))
+			.or(unproven.first());
+		match first {
+			Some((_, copy)) => open(copy).map_err(Some),
+			None => Err(failed),
+		}
 	}
 
 	/// Whether a recipe gives a content once a purge took what it takes, as reading it whole
@@ -687,13 +714,13 @@ impl StoredLog {
 			} else {
 				let mut copies = self.sources(named)?;
 				copies.retain(|(sealed, _)| going.is_none_or(|going| !going.takes(sealed)));
-				let others = copies.len() == 1 && self.is_in_packs(named)?;
+				let others = copies.len() == 1 && self.is_in_packs(named, &mut *left)?;
 				let copy = self.open_copy(named, copies, (others, &mut *left))?;
 				copy.map(|(reader, _)| reader)
 			};
 			sources.push(if let Some(blob) = source {
 				Source::Blob(Box::new(blob))
-			} else if let Some(packed) = self.open_from_packs(named, going)? {
+			} else if let Some(packed) = self.open_from_packs(named, going, &mut *left)? {
 				Source::Pack(Box::new(packed))
 			} else if going.is_none()
 				&& let Some(packed) = self.open_unread(named, self.packs_unread(named)?, left)?
@@ -1158,7 +1185,84 @@ impl Text {
 
 #[cfg(test)]
 mod tests {
+	use std::io::Read as _;
+
+	use nibkeep_base::Hash;
+	use nibkeep_crypto::{BlobBlocks, Key, seal_compressed_blob};
+	use nibkeep_log::{Log, SpaceKeys};
+	use nibkeep_model::{Operation, Statement, Value};
+	use nibkeep_std::CONTENT;
+	use nibkeep_testkit::{TestRng, millis_at, noise};
+	use nibkeep_time::Clock;
+
 	use super::may_give_enough;
+	use crate::StoredLog;
+
+	/// What a key falsely calls a content takes no more reading than one opening may, all told,
+	/// and hides neither the true copy, where that is shorter, nor one as long as is stated.
+	#[test]
+	fn of_what_keys_call_a_content_the_shortest_and_the_length_stated_come_first() {
+		let mut rng = TestRng::new("the shortest first");
+		let path = nibkeep_testkit::empty_directory(
+			std::env::temp_dir(),
+			&format!("nibkeep-store-shortest-{}", std::process::id()),
+		);
+		let (space, keys) = (rng.space_id(), SpaceKeys::new(0, rng.key()));
+		let storage = nibkeep_testkit::storage_key();
+		let log = crate::log_path(&path, space);
+		let mut stored =
+			StoredLog::open(&log, space, &keys, &storage, 3_600_000, []).expect("opens");
+		let now = millis_at("2026-12-31", 9, 0);
+		let note = noise("the note", 1_000);
+		let hash = Hash::of(&note);
+		let mut infected = Log::new(space, Clock::new(3_600_000));
+		let mut copies: Vec<(Hash, Key)> = Vec::new();
+		// The true copy comes last, after a long one and a short one that are called it.
+		for bytes in [&vec![0; 300_000], &noise("short", 500), &note] {
+			let (key, mut sealed) = (rng.key(), Vec::new());
+			let blocks = BlobBlocks::Contents;
+			let made = seal_compressed_blob(&key, blocks, &bytes[..], &mut sealed, &mut rng);
+			let blob = made.expect("seals").sealed;
+			infected
+				.add_blob_key(hash, blob, key.clone(), &keys, &mut rng)
+				.expect("adds the key");
+			let wrapped = infected
+				.wrapped_blob_keys_of(&blob)
+				.expect("reads")
+				.remove(0);
+			(stored.receive_blob_key(blob, wrapped, &keys)).expect("keeps the key");
+			let length = sealed.len() as u64;
+			let kept = stored.receive_sealed_blob(&keys, blob, length, &sealed[..]);
+			assert!(kept.expect("keeps the blob"));
+			copies.push((blob, key));
+		}
+		let copies: Vec<(Hash, &Key)> = (copies.iter()).map(|(blob, key)| (*blob, key)).collect();
+		let gives = |stored: &StoredLog, mut left: u64| {
+			let opened = stored.open_first(&hash, &copies, (false, &mut left));
+			let mut read = Vec::new();
+			let whole = opened.expect("opens").0.read_to_end(&mut read);
+			(whole.is_ok() && read == note, left)
+		};
+		assert_eq!(gives(&stored, 300_000), (true, 300_000 - 1_500));
+		assert_eq!(gives(&stored, 1_500), (true, 0));
+
+		// As packs, they are read no further than what is left of that either, and lower it.
+		let mut left = 1_500;
+		for _ in 0..2 {
+			let packed = stored.open_packed((&hash, None), (&hash, None), &mut left);
+			assert!(packed.expect("reads").is_none(), "it is no pack");
+			assert_eq!(left, 0);
+		}
+
+		// Nothing is left to read them by: only a statement tells them apart.
+		let value = Value::content_of(hash, note.len() as u64);
+		let statement = Statement::new(rng.statement_id(), rng.entity_id(), CONTENT, value);
+		let (author, made) = (rng.signing_key(), vec![Operation::assert(statement)]);
+		(stored.commit(&author, &keys, made, now, &mut rng)).expect("commits");
+		assert_eq!(gives(&stored, 0), (true, 0));
+		drop(stored);
+		let _ = std::fs::remove_dir_all(&path);
+	}
 
 	#[test]
 	fn a_content_much_longer_than_the_new_version_is_not_read_for_it() {

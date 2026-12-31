@@ -2769,13 +2769,27 @@ impl StoredLog {
 	) -> Result<OpenedCheck, StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
-		let Some(BlobKey { content, key, .. }) = self.log.blob_key_as(sealed, secret, keys)? else {
-			return Ok(OpenedCheck::Unread);
-		};
+		match self.log.blob_key_as(sealed, secret, keys)? {
+			Some(BlobKey { content, key, .. }) => {
+				self.check_blob_key(sealed, (content, &key), keys, stop)
+			}
+			None => Ok(OpenedCheck::Unread),
+		}
+	}
+
+	/// As [`StoredLog::check_opened_blob`], for a key that says to open the blob to `content`,
+	/// whichever of the blob's keys counts.
+	fn check_blob_key(
+		&mut self,
+		sealed: &Hash,
+		(content, key): (Hash, &Key),
+		keys: &SpaceKeys,
+		stop: &dyn Fn() -> bool,
+	) -> Result<OpenedCheck, StoreError> {
 		for last in [false, true] {
-			match self.read_opened(sealed, (content, &key), stop) {
+			match self.read_opened(sealed, (content, key), stop) {
 				Ok(true) => {
-					let dropped = self.prove_blob_key(sealed, (&content, &key), keys)?;
+					let dropped = self.prove_blob_key(sealed, (&content, key), keys)?;
 					return Ok(OpenedCheck::Holds { content, dropped });
 				}
 				Ok(false) => return Ok(OpenedCheck::Unread),
@@ -2794,7 +2808,7 @@ impl StoredLog {
 			}
 		}
 		let dropped = self.apart(keys, |stored| {
-			let dropped = stored.log.drop_blob_key(sealed, (&content, &key), keys);
+			let dropped = stored.log.drop_blob_key(sealed, (&content, key), keys);
 			let dropped = logged(&mut stored.log, dropped)?;
 			let writes = Writes {
 				unheld: if stored.log.has_blob_key(sealed)? {

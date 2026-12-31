@@ -10,15 +10,15 @@ use nibkeep_base::{ChangeId, EntityId, Hash, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, KeyId, SigningKey, seal_compressed_blob};
 use nibkeep_files::{PackOf, holding, packs_of, stated_by};
-use nibkeep_log::{BlobKey, SaidOfBlob, SpaceKeys};
+use nibkeep_log::{BlobKey, SaidOfBlob, SpaceKeys, WrappedBlobKey};
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{Operation, Qualifiers, Statement, Value, fields};
 use nibkeep_std::{CHECKOUT, CONTENT, HOLDS, ORIGIN, PACK};
 use nibkeep_versions::{Added, Base, Pack, Packing, Recipe, RecipeReader};
 
-use super::StoredLog;
 use super::purges::Going;
 use super::versions::{ContentReader, MOST_PROVEN, Text, With, stated_length};
+use super::{OpenedCheck, StoredLog};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::file::{PackRow, Settled, Writes};
@@ -26,7 +26,8 @@ use crate::gone::{LogChanges, said_by};
 use crate::state_file::Listed;
 
 /// The most that is hashed to read one pack back, and to make one, which holds no more than
-/// that of whole versions. Comparing the pack with recipes takes at most as much work again.
+/// that of whole versions. Comparing the pack with recipes takes at most as much work again, and
+/// so does finding which sealed copy is the pack.
 const MOST_HASHED: u64 = 64 << 30;
 
 /// How a pack being made takes a version that is sealed whole.
@@ -949,7 +950,7 @@ impl StoredLog {
 	) -> Result<Option<ContentReader>, StoreError> {
 		let (copies, mut left) = (self.sources(content)?, MOST_PROVEN);
 		let others = copies.len() == 1
-			&& (self.is_in_packs(content)?
+			&& (self.is_in_packs(content, &mut left)?
 				|| !self.stated_recipes(content, None, keys)?.is_empty());
 		if let Some((reader, _)) = self.open_copy(content, copies, (others, &mut left))? {
 			return Ok(Some(ContentReader::Blob(Box::new(reader))));
@@ -974,14 +975,16 @@ impl StoredLog {
 	}
 
 	/// Opens a content of this length, if the statement gives one, from a pack: `None` if the
-	/// pack does not read, or says that it holds none such.
+	/// pack does not read, or says that it holds none such. Finding the pack among several sealed
+	/// copies takes no more than `left` bytes, and lowers that.
 	pub(super) fn open_packed(
 		&self,
 		(pack, read_back): (&Hash, Option<Hash>),
 		(content, length): (&Hash, Option<u64>),
+		left: &mut u64,
 	) -> Result<Option<RecipeReader<BlobReader<HeldBlob>>>, StoreError> {
-		let (copies, mut left) = (self.copies_of_pack(pack, read_back)?, MOST_PROVEN);
-		let Some((mut reader, _)) = self.open_copy(pack, copies, (false, &mut left))? else {
+		let copies = self.copies_of_pack(pack, read_back)?;
+		let Some((mut reader, _)) = self.open_copy(pack, copies, (false, left))? else {
 			return Ok(None);
 		};
 		let Ok(Some(read)) = Pack::read(&mut reader) else {
@@ -993,11 +996,13 @@ impl StoredLog {
 		Ok(read.reader(content, reader).ok().flatten())
 	}
 
-	/// Opens a content from a pack that the replica read back, and that `going` leaves.
+	/// Opens a content from a pack that the replica read back, and that `going` leaves, with
+	/// `left` as [`StoredLog::open_packed`] says.
 	pub(super) fn open_from_packs(
 		&self,
 		content: &Hash,
 		going: Option<&Going>,
+		left: &mut u64,
 	) -> Result<Option<RecipeReader<BlobReader<HeldBlob>>>, StoreError> {
 		for stated in self.postings().holding(content)? {
 			let statement = &stated.statement;
@@ -1015,7 +1020,7 @@ impl StoredLog {
 				{
 					continue;
 				}
-				if let Some(reader) = self.open_packed((&known.content, known.held), of)? {
+				if let Some(reader) = self.open_packed((&known.content, known.held), of, left)? {
 					return Ok(Some(reader));
 				}
 			}
@@ -1054,7 +1059,7 @@ impl StoredLog {
 		left: &mut u64,
 	) -> Result<Option<RecipeReader<BlobReader<HeldBlob>>>, StoreError> {
 		for (pack, length) in unread {
-			if let Some(mut reader) = self.open_packed((&pack, None), (content, length))? {
+			if let Some(mut reader) = self.open_packed((&pack, None), (content, length), left)? {
 				let length = reader.len();
 				if proves(&mut reader, length, left) == Some(true) {
 					return Ok(Some(reader));
@@ -1065,14 +1070,14 @@ impl StoredLog {
 	}
 
 	/// Whether a pack that the replica holds gives a content, or says so, if it was not read
-	/// back yet.
-	pub(super) fn is_in_packs(&self, content: &Hash) -> Result<bool, StoreError> {
-		if self.open_from_packs(content, None)?.is_some() {
+	/// back yet, with `left` as [`StoredLog::open_packed`] says.
+	pub(super) fn is_in_packs(&self, content: &Hash, left: &mut u64) -> Result<bool, StoreError> {
+		if self.open_from_packs(content, None, left)?.is_some() {
 			return Ok(true);
 		}
 		for (pack, length) in self.packs_unread(content)? {
 			if self
-				.open_packed((&pack, None), (content, length))?
+				.open_packed((&pack, None), (content, length), left)?
 				.is_some()
 			{
 				return Ok(true);
@@ -1152,7 +1157,8 @@ impl StoredLog {
 	/// `keeps` tells by a pack's length, if the statement gives it. Returns the files of the
 	/// packs that it read back. It leaves those that take more than `most` bytes sealed, and what
 	/// `stop` makes it leave, for another time. `own` is the replica's key: a recipe that it made
-	/// itself is known to give its version.
+	/// itself is known to give its version. Blob keys that falsely say to be of a pack are dropped,
+	/// as [`StoredLog::check_opened_blob`] says, and returned too.
 	///
 	/// # Errors
 	///
@@ -1162,20 +1168,35 @@ impl StoredLog {
 		(own, keys): (KeyId, &SpaceKeys),
 		keeps: &dyn Fn(Option<u64>) -> bool,
 		(most, stop): (u64, &dyn Fn() -> bool),
-	) -> Result<BTreeSet<EntityId>, StoreError> {
+	) -> Result<(BTreeSet<EntityId>, Vec<WrappedBlobKey>), StoreError> {
 		self.check_usable()?;
 		self.check_not_in_batch()?;
 		let mut rows: BTreeMap<StatementId, PackRow> = (self.file().pack_rows()?.into_iter())
 			.map(|row| (row.statement, row))
 			.collect();
 		let (mut writes, mut read) = (Writes::default(), BTreeSet::new());
+		let mut dropped = Vec::new();
 		'files: for (file, _) in self.postings().with_more_than(0, Listed::Packs)? {
 			let changes: LogChanges<'_> = LogChanges::of(&self.log);
-			for pack in packs_of(self.log.state(), &changes, file)? {
+			let packs = packs_of(self.log.state(), &changes, file)?;
+			for pack in packs {
 				let before = rows.remove(&pack.statement);
 				let reading = (most, stop);
+				let copy = match self.copy_to_read_back(
+					&pack,
+					before.as_ref(),
+					keys,
+					reading,
+					&mut dropped,
+				)? {
+					PackCopy::Is(sealed) => Some(sealed),
+					PackCopy::None => None,
+					PackCopy::Later => continue,
+					PackCopy::Stopped => break 'files,
+				};
 				let by = (own, keys);
-				let Some(row) = self.taken_in(&pack, before.as_ref(), by, keeps, reading)? else {
+				let before_it = (before.as_ref(), copy);
+				let Some(row) = self.taken_in(&pack, before_it, by, keeps, reading)? else {
 					break 'files;
 				};
 				match row {
@@ -1200,53 +1221,85 @@ impl StoredLog {
 			self.commit_pending();
 			self.save_records(&writes)?;
 		}
-		Ok(read)
+		Ok((read, dropped))
 	}
 
-	/// Which of these sealed copies of a pack the replica is to read versions from: the one that
-	/// it read versions from before, or the first that holds the pack, as reading each whole
-	/// shows, since only their keys say so. `None` if there is no copy, or it was stopped.
+	/// The sealed copy of a pack that the replica is to read versions from: the one that it read
+	/// back before, or else the first that is the pack, the shortest tried first. Only their keys
+	/// say so, so each is read whole, and the keys found wrong are dropped, and added to
+	/// `dropped`: none is read again. One of another length than the statement gives is not read,
+	/// nor one of more than [`MOST_HASHED`], as no replica makes such a pack. What takes more than
+	/// `most` bytes sealed, or more reading than that with those before it, is left for another
+	/// time.
 	fn copy_to_read_back(
-		&self,
-		pack: &Hash,
-		copies: &[(Hash, BlobKey)],
+		&mut self,
+		pack: &PackOf,
 		before: Option<&PackRow>,
-		stop: &dyn Fn() -> bool,
-	) -> Option<Hash> {
-		if let [] | [_] = copies {
-			return copies.first().map(|(sealed, _)| *sealed);
+		keys: &SpaceKeys,
+		(most, stop): (u64, &dyn Fn() -> bool),
+		dropped: &mut Vec<WrappedBlobKey>,
+	) -> Result<PackCopy, StoreError> {
+		let copies = self.copies_of_pack(&pack.content, None)?;
+		let read_back = before.and_then(|row| row.sealed);
+		if let Some(sealed) = read_back.filter(|read| copies.iter().any(|(it, _)| it == read)) {
+			return Ok(PackCopy::Is(sealed));
 		}
-		let read_back = (before.filter(|row| !row.versions.is_empty())).and_then(|row| row.sealed);
-		if copies.iter().any(|(sealed, _)| Some(*sealed) == read_back) {
-			return read_back;
-		}
+		let (mut to_read, mut none_else) = (Vec::new(), PackCopy::None);
 		for (sealed, BlobKey { key, .. }) in copies {
-			let opened = self.blobs.open(sealed);
-			let Ok(reader) = opened.and_then(|blob| BlobReader::new(key, *pack, blob)) else {
+			let Ok(blob) = self.blobs.open(&sealed) else {
+				none_else = PackCopy::Later;
 				continue;
 			};
-			if reads_whole(reader, stop)? {
-				return Some(*sealed);
+			let size = blob.size()?;
+			// What a key does not even open shows so at once.
+			let length = BlobReader::new(&key, pack.content, blob).map_or(0, |reader| reader.len());
+			let is_other = |stated: u64| length != 0 && length != stated;
+			if length > MOST_HASHED || pack.length.is_some_and(is_other) {
+				continue;
+			}
+			if size > most {
+				none_else = PackCopy::Later;
+				continue;
+			}
+			to_read.push((length, sealed, key));
+		}
+		to_read.sort_by_key(|(length, sealed, _)| (*length, *sealed));
+		let mut left = MOST_HASHED;
+		for (length, sealed, key) in to_read {
+			let Some(rest) = left.checked_sub(length) else {
+				return Ok(PackCopy::Later);
+			};
+			left = rest;
+			match self.check_blob_key(&sealed, (pack.content, &key), keys, stop) {
+				Ok(OpenedCheck::Holds { dropped: wrong, .. }) => {
+					dropped.extend(wrong);
+					return Ok(PackCopy::Is(sealed));
+				}
+				Ok(OpenedCheck::WrongKey(wrong)) => {
+					dropped.extend(wrong);
+					// It was read again before its key was taken for wrong.
+					left = left.saturating_sub(length);
+				}
+				Ok(OpenedCheck::Unread) if stop() => return Ok(PackCopy::Stopped),
+				Ok(OpenedCheck::Unread | OpenedCheck::Damaged) | Err(StoreError::Io(_)) => {
+					none_else = PackCopy::Later;
+				}
+				Err(error) => return Err(error),
 			}
 		}
-		copies.last().map(|(sealed, _)| *sealed)
+		Ok(none_else)
 	}
 
-	/// What the replica finds of a pack now, `before` being what it found last. `None` if it
-	/// was stopped.
+	/// What the replica finds of a pack now, by the sealed copy that it reads the pack from, if
+	/// it has one, `before` being what it found last. `None` if it was stopped.
 	fn taken_in(
 		&self,
 		pack: &PackOf,
-		before: Option<&PackRow>,
+		(before, copy): (Option<&PackRow>, Option<Hash>),
 		(own, keys): (KeyId, &SpaceKeys),
 		keeps: &dyn Fn(Option<u64>) -> bool,
 		(most, stop): (u64, &dyn Fn() -> bool),
 	) -> Result<Option<TakenIn>, StoreError> {
-		let copies = self.copies_of_pack(&pack.content, None)?;
-		let copy = self.copy_to_read_back(&pack.content, &copies, before, stop);
-		if copy.is_none() && !copies.is_empty() {
-			return Ok(None);
-		}
 		// What was found of the same copy, or of its absence, stands unless the pack covers a
 		// version now that it did not then.
 		let is_same = |row: &&PackRow| row.sealed == copy && row.held == copy.is_some();
@@ -1989,6 +2042,18 @@ struct SealedPack {
 	replaces: u64,
 	/// What it holds.
 	versions: Vec<Version>,
+}
+
+/// Which sealed copy of a pack the replica reads versions from.
+enum PackCopy {
+	/// This one, which is the pack.
+	Is(Hash),
+	/// None that it holds is the pack.
+	None,
+	/// It is not told yet: some are left for another time.
+	Later,
+	/// It was stopped.
+	Stopped,
 }
 
 /// What became of what the replica knows of a pack.

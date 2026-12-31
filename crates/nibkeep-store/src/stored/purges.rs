@@ -448,7 +448,7 @@ impl StoredLog {
 		for pack in waiting {
 			let is_here = |sealed: &Hash| !going.sealed.contains(sealed) && self.blobs.has(sealed);
 			if self.ordinary_copies(pack)?.iter().any(is_here)
-				&& let Some(mut reader) = self.open_packed((pack, None), (content, None))?
+				&& let Some(mut reader) = self.open_packed((pack, None), (content, None), reads)?
 			{
 				let length = reader.len();
 				if proves(&mut reader, length, reads) == Some(true) {

@@ -2,14 +2,18 @@
 //! it: any device of a space can write such a key, or seal garbage under one
 //! (`docs/spec/log.md`, section 6).
 
+use std::cell::Cell;
+use std::io::{Cursor, Read as _};
+
 use nibkeep_base::Hash;
 use nibkeep_store::StoredLog;
 use nibkeep_testkit::{TestRng, noise};
+use nibkeep_versions::Packing;
 
 use crate::blobs::{Device, forged_key, forged_secret_key, start};
-use crate::packs::{hand_over, packs};
+use crate::packs::{KEEPS, hand_over, packs};
 use crate::purges::{all_but, edited, read};
-use crate::versions::File;
+use crate::versions::{File, page};
 
 /// What an infected device sends to have a content read from what is not it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -235,4 +239,156 @@ fn a_version_reads_from_what_a_pack_replaced_whatever_a_key_calls_it() {
 		}
 		assert_eq!(read(&phone, &stored, &versions), all_but(64, &[]));
 	}
+}
+
+/// A laptop that packed a file's versions and lets go of what the pack made spare, and a phone
+/// that holds all of it but the pack.
+struct Packed {
+	laptop: Device,
+	stored: StoredLog,
+	phone: Device,
+	received: StoredLog,
+	versions: Vec<String>,
+	/// The pack, by its hash, and whole.
+	made: Hash,
+	pack: Vec<u8>,
+}
+
+impl Packed {
+	/// The file's versions are these, which the laptop saves in turn.
+	fn new(name: &str, versions: Vec<String>) -> Self {
+		let mut laptop = Device::new(name);
+		let mut stored = laptop.open();
+		let mut file = laptop.file();
+		for version in &versions {
+			laptop.save(&mut stored, &mut file, version.as_bytes());
+		}
+		laptop.pack(&mut stored, &file).expect("makes one");
+		laptop.take_in(&mut stored);
+		laptop.spare(&mut stored);
+		let made = packs(&stored).pop_first().expect("has one");
+		let mut pack = Vec::new();
+		let mut reader = stored.open_blob(&made).expect("opens");
+		reader.read_to_end(&mut pack).expect("reads");
+		let phone = laptop.another(&format!("{name}, the other"));
+		let mut received = phone.open();
+		hand_over(&stored, (&phone, &mut received), |content| *content != made);
+		Self {
+			laptop,
+			stored,
+			phone,
+			received,
+			versions,
+			made,
+			pack,
+		}
+	}
+
+	/// Has the phone hold these bytes, sealed under a key that says that they are the pack.
+	fn call_the_pack(&mut self, bytes: &[u8]) -> Hash {
+		let rng = &mut self.laptop.rng;
+		let (key, mut sealed) = (rng.key(), Vec::new());
+		let blocks = nibkeep_crypto::BlobBlocks::Packs;
+		let made = nibkeep_crypto::seal_compressed_blob(&key, blocks, bytes, &mut sealed, rng);
+		let hash = made.expect("seals").sealed;
+		let forged = forged_key(&self.phone, (hash, self.made), key, rng);
+		let keys = &self.phone.keys;
+		(self.received.receive_blob_key(hash, forged, keys)).expect("keeps the key");
+		let length = sealed.len() as u64;
+		let kept = self
+			.received
+			.receive_sealed_blob(keys, hash, length, &sealed[..]);
+		assert!(kept.expect("keeps the blob"));
+		hash
+	}
+
+	/// How often the phone asks whether it is to stop, as it does before each part that it
+	/// reads, while it takes the packs in, but for those that take more than `most` bytes.
+	fn parts_read(&mut self, most: u64) -> usize {
+		let asked = Cell::new(0);
+		let stop = || {
+			asked.set(asked.get() + 1);
+			false
+		};
+		let by = (self.phone.author.verifying_key().id(), &self.phone.keys);
+		let took = (self.received).take_in_packs(by, KEEPS, (most, &stop));
+		took.expect("reads");
+		asked.get()
+	}
+
+	/// The pack comes, and every version reads on the phone.
+	fn comes(mut self) {
+		hand_over(&self.stored, (&self.phone, &mut self.received), |_| true);
+		self.phone.take_in(&mut self.received);
+		self.phone.spare(&mut self.received);
+		for received in self.phone.now_and_later(self.received) {
+			let reads = read(&self.phone, &received, &self.versions);
+			assert_eq!(reads, all_but(self.versions.len(), &[]));
+		}
+	}
+}
+
+/// What a key falsely calls a pack is read whole once at most: not at all where its length is
+/// not the pack's, or where it takes more room than what is read for now.
+#[test]
+fn what_a_key_falsely_calls_a_pack_is_read_once_at_most() {
+	let versions = (0..60).map(|edit| page(300).replace(&format!("Line {edit} of"), "Row of"));
+	let mut packed = Packed::new("false copies read once", versions.collect());
+	let nothing = packed.parts_read(u64::MAX);
+	for more in [1, 2] {
+		packed.call_the_pack(&vec![0; packed.pack.len() + more * 1_000_000]);
+	}
+	assert_eq!(packed.parts_read(u64::MAX), nothing);
+	let wrong = [1, 2].map(|n| {
+		let garbage = noise(&format!("garbage {n}"), packed.pack.len());
+		packed.call_the_pack(&garbage)
+	});
+	assert_eq!(packed.parts_read(1_000), nothing);
+	assert!(packed.parts_read(u64::MAX) > nothing);
+	assert_eq!(packed.parts_read(u64::MAX), nothing);
+	let held = packed.received.held_copies(&packed.made, false);
+	let held: Vec<Hash> = (held.expect("reads").into_iter())
+		.map(|(sealed, _)| sealed)
+		.collect();
+	assert!(!wrong.iter().any(|sealed| held.contains(sealed)));
+	packed.comes();
+}
+
+/// What a key falsely calls a pack may be one, as long as the pack is, that gives one of its
+/// versions: the pack is read back all the same once it comes.
+#[test]
+fn a_false_pack_that_gives_one_version_keeps_no_pack_from_being_read_back() {
+	// Longer than a block of the sealed pack, whose bytes are checked as the last one is read.
+	let versions = (0..4).map(|n| {
+		let bytes = noise(&format!("version {n}"), 500_000);
+		bytes
+			.iter()
+			.map(|byte| char::from(b'a' + byte % 26))
+			.collect()
+	});
+	let mut packed = Packed::new("false copies with a version", versions.collect());
+	let version = packed.versions[0].as_bytes().to_vec();
+	let of = |padding: usize| {
+		let mut packing = Packing::default();
+		let contents = [version.clone(), noise("padding", padding)];
+		for content in &contents {
+			let added = packing.add(Hash::of(content), Cursor::new(content.clone()), None);
+			added.expect("adds");
+		}
+		let made = packing.finish();
+		let mut reader = made
+			.reader(contents.map(Cursor::new).into())
+			.expect("reads");
+		let mut whole = Vec::new();
+		reader.read_to_end(&mut whole).expect("reads");
+		whole
+	};
+	let length = packed.pack.len();
+	let mut padding = length - of(1).len();
+	while of(padding).len() != length {
+		padding = padding + length - of(padding).len();
+	}
+	packed.call_the_pack(&of(padding));
+	packed.phone.take_in(&mut packed.received);
+	packed.comes();
 }

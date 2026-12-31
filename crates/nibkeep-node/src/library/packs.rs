@@ -13,6 +13,7 @@ use nibkeep_store::{Counts, Loose, Made, Packed};
 
 use super::Library;
 use super::entities::display_name;
+use super::opening::remember_wrong;
 use super::planner::SMALL_PACK;
 use crate::role::{PackingLook, Records};
 use crate::{MemberRole, NodeError};
@@ -111,8 +112,8 @@ impl Library {
 		let keeps = |length: Option<u64>| all || length.is_some_and(|length| length <= SMALL_PACK);
 		let own = self.replica.signing.verifying_key().id();
 		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-		open.stored
-			.take_in_packs((own, &open.keys), &keeps, (most, stop))?;
+		let (_, dropped) = (open.stored).take_in_packs((own, &open.keys), &keeps, (most, stop))?;
+		remember_wrong(&self.directory, &dropped);
 		Ok(())
 	}
 
