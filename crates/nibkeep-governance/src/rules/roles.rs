@@ -460,7 +460,8 @@ impl<'a> Members<'a> {
 	}
 
 	/// The facts that would set fact `at`, which its verdict allowed, aside by lowering the role
-	/// of one of its author's records without its knowing, whether they count or not.
+	/// of one of its author's records without its knowing, whether they count or not: of the
+	/// records that give it the role it needs, or may, as [`Members::kept`] goes by.
 	pub(super) fn lowering(&self, at: usize, labels: &[Label]) -> Vec<usize> {
 		let Verdict::Allowed { need, .. } = self.verdict(at, labels) else {
 			return Vec::new();
@@ -469,17 +470,41 @@ impl<'a> Members<'a> {
 			return Vec::new();
 		};
 		let mut lowering: Vec<usize> = (person.direct.iter())
+			.filter(|&&record| self.gives_direct(record, (at, need), labels))
 			.flat_map(|&record| self.lowering_of(at, record, need, labels, true))
 			.collect();
-		if let Some(through) = self.through_groups(at) {
+		if self.kept_out(&person, at, labels) != Some(true)
+			&& let Some(through) = self.through_groups(at)
+		{
 			let routes = &through.routes;
 			for (top, best) in routes.tops.iter().zip(routes.best(&person.members, &[])) {
-				if best.is_some() {
+				if best.is_some_and(|by| {
+					(self.gives_through(top.record, by, (at, need), labels)).unwrap_or(true)
+				}) {
 					lowering.extend(self.lowering_through(at, (&person, top.record), need, labels));
 				}
 			}
 		}
 		lowering
+	}
+
+	/// Whether a person's own record gives them the role `need` at fact `at`.
+	fn gives_direct(&self, record: EntityId, (at, need): (usize, Role), labels: &[Label]) -> bool {
+		(self.record_role(record, (at, need), labels)).is_some_and(|role| need <= role)
+	}
+
+	/// Whether the path through the group with the record `group` gives a person, whose role in
+	/// the group is `by`, the role `need` at fact `at`: never more than an editor's. `None`
+	/// while the group's role is undecided.
+	fn gives_through(
+		&self,
+		group: EntityId,
+		by: Role,
+		(at, need): (usize, Role),
+		labels: &[Label],
+	) -> Option<bool> {
+		let role = self.role(group, at, labels)?;
+		Some(need <= role.min(by).min(Role::Editor))
 	}
 
 	/// Forgets the people found for facts, as the labels they were decided by are to be
@@ -1227,10 +1252,7 @@ impl<'a> Members<'a> {
 		};
 		let mut paths: Vec<Kept> = Vec::new();
 		for &record in &person.direct {
-			if self
-				.record_role(record, (at, need), labels)
-				.is_some_and(|role| need <= role)
-			{
+			if self.gives_direct(record, (at, need), labels) {
 				paths.push(tri(&self.lowering_of(at, record, need, labels, true)));
 			}
 		}
@@ -1276,20 +1298,18 @@ impl<'a> Members<'a> {
 				let Some(by) = by else {
 					continue;
 				};
-				let Some(group) = self.role(top.record, at, labels) else {
-					paths.push(Kept::Undecided);
-					continue;
-				};
-				if group.min(by).min(Role::Editor) < need {
-					continue;
-				}
 				// A route that allowed it and that nothing in the groups lowers below what it
 				// needs keeps it, unless the space lowers the group's record.
-				paths.push(if lowered.is_none_or(|lowered| lowered < need) {
-					Kept::No
-				} else {
-					tri(&self.lowering_through(at, (&person, top.record), need, labels))
-				});
+				paths.push(
+					match self.gives_through(top.record, by, (at, need), labels) {
+						None => Kept::Undecided,
+						Some(false) => continue,
+						Some(true) if lowered.is_none_or(|lowered| lowered < need) => Kept::No,
+						Some(true) => {
+							tri(&self.lowering_through(at, (&person, top.record), need, labels))
+						}
+					},
+				);
 			}
 		}
 		let revoked = unkept.iter().any(|lowering| lowering.at.is_none());

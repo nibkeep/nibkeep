@@ -286,3 +286,28 @@ fn however_many_anchors_do_not_count_an_earlier_one_stays() {
 	}
 	.first_ends_second(&group, (0, 1), &[2, 3, 4, 5, 6, 7, 8, 9, 10]);
 }
+
+/// An admin who is in the space also through a group: what lowers the group there touches
+/// nothing that only an admin may do, so it does not come before what they do as one, though
+/// the founder writes it and it waits for others.
+#[test]
+fn what_lowers_a_group_does_not_come_before_what_its_member_does_as_an_admin() {
+	let (founder, partner, sister) = (Person::Founder, Person::Partner, Person::Sister);
+	let keeps_out = Act::Group(GroupAct::KeepOut(Key::Partners, true));
+	let mut beginning = groups::beginning();
+	beginning.push((Key::Desktop, Act::Invite(Key::Partners, Role::Admin)));
+	beginning.push((Key::Desktop, Act::Invite(Key::Sisters, Role::Admin)));
+	beginning.push((Key::Partners, Act::List(Key::PartnersNew, partner)));
+	Tale {
+		beginning,
+		added: vec![
+			(Key::Sisters, Act::Give(founder, Role::Viewer), &[]),
+			(Key::Desktop, Act::Group(GroupAct::Give(Role::Viewer)), &[0]),
+			(Key::Partners, Act::Give(sister, Role::None), &[]),
+			(Key::PartnersNew, Act::Revoke(Key::Partners), &[]),
+			(Key::Sisters, Act::Give(partner, Role::None), &[]),
+			(Key::Sisters, keeps_out, &[]),
+		],
+	}
+	.first_ends_second(&groups::history(), (2, 0), &[3, 4, 5]);
+}
