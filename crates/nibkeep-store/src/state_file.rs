@@ -1407,7 +1407,6 @@ impl StateFile {
 		let number = self.held_number(entity)?;
 		if let Some(held) = self.held(id)?
 			&& Some(held.entity) == number
-			&& !is_told_apart(id)
 		{
 			self.write(
 				"INSERT OR IGNORE INTO replaced (statement, replaced)
@@ -1429,9 +1428,7 @@ impl StateFile {
 	/// What the rows hold of the statements that operations name by `id`: of one, but where
 	/// statements of several entities have it.
 	fn held_named(&self, id: StatementId) -> Result<Vec<HeldRow>, StoreError> {
-		if !is_told_apart(id)
-			&& let Some(held) = self.held(id)?
-		{
+		if let Some(held) = self.held(id)? {
 			return Ok(vec![held]);
 		}
 		let mut all = Vec::new();
@@ -1891,8 +1888,8 @@ impl Statements for StateFile {
 			)?
 			.pop()
 			.unwrap_or_default();
-		let other = other.filter(|held| *held != entity && !is_told_apart(id));
-		if other.is_none() && !shared && !is_told_apart(id) {
+		let other = other.filter(|held| *held != entity);
+		if other.is_none() && !shared {
 			return Ok(id);
 		}
 		self.writing()?;
@@ -2318,19 +2315,18 @@ impl Statements for StateFile {
 		// earlier form, that superseded it, before or after it arrived; one asserted anew
 		// keeps the time it has.
 		let held = self.held(statement.id)?;
-		let superseded = match &held {
-			Some(held) => held.superseded,
-			None => {
-				let apart: Vec<i64> = self.query(
-					&format!(
-						"SELECT change FROM supersessions
-							WHERE id = {NAMED} AND entity IN (X'', ?2)"
-					),
-					params![statement.id.as_bytes(), statement.entity.as_bytes()],
-					|row| row.get(0).map_err(database_error),
-				)?;
-				self.first_of(apart)?.map(|(_, by)| by)
-			}
+		let superseded = if let Some(held) = &held {
+			held.superseded
+		} else {
+			let apart: Vec<i64> = self.query(
+				&format!(
+					"SELECT change FROM supersessions
+						WHERE id = {NAMED} AND entity IN (X'', ?2)"
+				),
+				params![statement.id.as_bytes(), statement.entity.as_bytes()],
+				|row| row.get(0).map_err(database_error),
+			)?;
+			self.first_of(apart)?.map(|(_, by)| by)
 		};
 		let number = if let Some(held) = held {
 			self.write(
@@ -2515,20 +2511,16 @@ impl Statements for StateFile {
 						.ok_or_else(|| self.ending(StoreError::NoChange))?,
 				),
 			};
-			// None goes by an ID of this form that an operation names.
-			let is_apart = is_told_apart(before);
-			let noted = !is_apart
-				&& self.write_counting(
-					"UPDATE statements SET replaced_by = ?2 WHERE id = ?1 AND replaced_by IS NULL",
-					params![before.as_bytes(), number],
-				)? > 0;
+			let noted = self.write_counting(
+				"UPDATE statements SET replaced_by = ?2 WHERE id = ?1 AND replaced_by IS NULL",
+				params![before.as_bytes(), number],
+			)? > 0;
 			// Replaced by another too, or not arrived, or one of several that share an ID.
 			if !noted
-				&& (is_apart
-					|| !self.exists(
-						"SELECT 1 FROM statements WHERE id = ?1 AND replaced_by = ?2",
-						params![before.as_bytes(), number],
-					)?) {
+				&& !self.exists(
+					"SELECT 1 FROM statements WHERE id = ?1 AND replaced_by = ?2",
+					params![before.as_bytes(), number],
+				)? {
 				self.write(
 					"INSERT OR IGNORE INTO replaced (statement, replaced) VALUES (?1, ?2)",
 					params![number, before.as_bytes()],

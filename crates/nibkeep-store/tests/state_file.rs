@@ -100,12 +100,22 @@ fn statement_id(n: u16) -> StatementId {
 	StatementId::from_random_bytes(bytes(n))
 }
 
+/// The ID that operations give statement `n`: of one, the ID that another goes by where
+/// statements of several entities have its own, which no program gives, so that it is none's.
+fn given_id(n: u16) -> StatementId {
+	if n == 9 {
+		told_apart(statement_id(1), entity(1))
+	} else {
+		statement_id(n)
+	}
+}
+
 /// The IDs of statements 0 to 12, and those that they go by where statements of several of
 /// the entities 0 to 3 have one of them.
 fn every_id() -> impl Iterator<Item = StatementId> {
 	(0..13).flat_map(|n| {
-		let apart = (0..4).map(move |of| told_apart(statement_id(n), entity(of)));
-		std::iter::once(statement_id(n)).chain(apart)
+		let apart = (0..4).map(move |of| told_apart(given_id(n), entity(of)));
+		std::iter::once(given_id(n)).chain(apart)
 	})
 }
 
@@ -167,12 +177,11 @@ fn operation() -> impl Strategy<Value = (Operation, Origin)> {
 	)
 		.prop_map(
 			|(assert, id, entity_n, field, value, superseded, change, earlier)| {
-				let ids = |shift: u16| superseded.iter().map(move |n| statement_id(n + shift));
+				let ids = |shift: u16| superseded.iter().map(move |n| given_id(n + shift));
 				let operation = if assert {
-					Operation::replace(
-						statement(id, entity_n, field, value_for(field, value)),
-						ids(0),
-					)
+					let mut asserted = statement(id, entity_n, field, value_for(field, value));
+					asserted.id = given_id(id);
+					Operation::replace(asserted, ids(0))
 				} else if value == 0 {
 					// The earlier form, which supersedes statements of any entity.
 					Operation::Retract {

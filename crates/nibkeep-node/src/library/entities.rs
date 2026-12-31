@@ -624,7 +624,7 @@ impl Library {
 					Ok(working.statement(id)?.map(|statement| statement.entity))
 				})?;
 				for operation in &made {
-					working.apply(operation, at)?;
+					working.try_out(operation, at)?;
 				}
 				operations.extend(made);
 			}

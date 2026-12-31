@@ -7,7 +7,9 @@ use nibkeep_base::cbor;
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_time::{Day, Presence, Start, Timestamp, happened_by, holds_on};
 
-use crate::storage::{Memory, Origin, Recorded, Removal, Scope, Statements, told_apart};
+use crate::storage::{
+	Memory, Origin, Overlay, Recorded, Removal, Scope, Statements, is_told_apart, told_apart,
+};
 use crate::values::FieldValue;
 use crate::{
 	FieldDef, FieldName, Languages, Multiplicity, Operation, Statement, Tag, TypeName, Value,
@@ -24,6 +26,11 @@ use crate::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct State<S = Memory> {
 	storage: S,
+}
+
+/// Of the IDs that an operation names, those that a program gives statements.
+fn given(ids: &BTreeSet<StatementId>) -> impl Iterator<Item = StatementId> {
+	ids.iter().copied().filter(|id| !is_told_apart(*id))
 }
 
 /// Whether a field describes an entity's own record rather than what it stands for, so
@@ -53,6 +60,31 @@ impl State {
 	#[must_use]
 	pub fn new() -> Self {
 		Self::default()
+	}
+}
+
+impl<S: Statements> State<Overlay<'_, S>> {
+	/// Tries an operation that no change holds yet, as if it were recorded at the system time
+	/// `recorded`. It names statements by the IDs that they go by here, as one made from what
+	/// the state shows does, where a change that holds it names them as they were written
+	/// ([`Statements::named_by`]).
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	pub fn try_out(&mut self, operation: &Operation, recorded: Timestamp) -> Result<(), S::Error> {
+		let mut operation = operation.clone();
+		let named = match &mut operation {
+			Operation::Assert { supersedes, .. } => supersedes,
+			Operation::Retract { statements, .. } | Operation::RetractSecret { statements } => {
+				statements
+			}
+			Operation::Unknown(_) => return Ok(()),
+		};
+		let as_written: Result<_, _> =
+			(named.iter().map(|&id| self.storage.named_by(id))).collect();
+		*named = as_written?;
+		self.apply(&operation, recorded)
 	}
 }
 
@@ -99,6 +131,8 @@ impl<S: Statements> State<S> {
 	/// Applies an operation as `origin` says: the statements it asserts are recorded so, and
 	/// what it supersedes is superseded from when they show. An operation that a purge stated
 	/// again so counts from the time of the change it came from, and shows from the purge on.
+	/// One that asserts a statement under an ID that no program gives ([`is_told_apart`]) does
+	/// nothing, and none is superseded or taken away by such an ID.
 	///
 	/// # Errors
 	///
@@ -110,11 +144,15 @@ impl<S: Statements> State<S> {
 				supersedes,
 				any_entity,
 			} => {
+				// An ID that no program gives a statement is none's.
+				if is_told_apart(statement.id) {
+					return Ok(());
+				}
 				let id = self.record(statement, origin)?;
-				self.storage.note_replaced(id, supersedes.iter().copied())?;
+				self.storage.note_replaced(id, given(supersedes))?;
 				self.storage.supersede(
 					Scope::named((!any_entity).then_some(statement.entity)),
-					supersedes.iter().copied(),
+					given(supersedes),
 					origin,
 				)
 			}
@@ -138,15 +176,14 @@ impl<S: Statements> State<S> {
 		origin: Origin,
 	) -> Result<(), S::Error> {
 		self.storage.note_removed(
-			statements.iter().copied(),
+			given(statements),
 			Removal {
 				at: origin.shown(),
 				scope,
 				change: origin.change,
 			},
 		)?;
-		self.storage
-			.supersede(scope, statements.iter().copied(), origin)
+		self.storage.supersede(scope, given(statements), origin)
 	}
 
 	/// The current statements of some fields, of every entity, as a state of their own in

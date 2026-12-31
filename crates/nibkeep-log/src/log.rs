@@ -9,12 +9,12 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{Envelope, Key, KeyId, SigningKey, VerifyingKey, key_hash};
 use nibkeep_governance::rules::{Fact, Governance};
 use nibkeep_governance::{Followed, Role};
-use nibkeep_model::storage::{AsOf, Layers, Memory, Origin, Statements};
+use nibkeep_model::storage::{AsOf, Layers, Memory, Origin, Statements, is_told_apart};
 use nibkeep_model::{FieldName, Operation, State, Statement, fields};
 use nibkeep_time::{Clock, Timestamp};
 
 use crate::history::{Accepted, History, MemoryHistory, Status, Summary};
-use crate::payload::{Unsealed, open_sealed, seal};
+use crate::payload::{open_sealed, seal};
 use crate::{
 	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Restated, Restores,
 	SealedPayload, SealedRecipe, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
@@ -1922,7 +1922,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				_ => None,
 			};
 			if !self.read(self.history.holders(named))?.is_empty()
-				&& (ordinary.is_none() || storage.opened_as(named) == Some(id))
+				&& ordinary.is_none_or(|entity| storage.is_open_of(named, entity))
 			{
 				all.secret.insert(named);
 			} else if ordinary.is_none() {
@@ -2067,9 +2067,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let storage = self.state.storage();
 		// Where statements of several entities have its ID, the state tells which one it is.
 		let is_shared = storage.named_by(statement)? != statement
-			|| storage
-				.opened_as(statement)
-				.is_some_and(|own| own != statement);
+			|| (storage.opened_as(statement).iter()).any(|own| *own != statement);
 		if is_shared {
 			return storage.is_secret(statement);
 		}
@@ -3180,7 +3178,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// Opens a sealed statement and applies it, from the first of the changes that seal it, by
 	/// their timestamps and then their IDs, that counts and opens: one whose payload and key
 	/// this replica has, with a good wrapped record key and the secrets key. So a change that
-	/// names the statement without sealing a value for it hides nothing. One opened from a
+	/// names the statement without sealing a value for it hides nothing. Statements of several
+	/// entities with the one ID are several, and each opens so. One opened from a
 	/// later change is opened again from an earlier one, once that can be read. Wrapped record
 	/// keys that do not open with the secrets key they name are dropped.
 	///
@@ -3213,13 +3212,18 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Ok(());
 		}
 		let record_keys = self.record_keys(id, keys)?;
+		let mut opened: BTreeMap<EntityId, OpenedSecret> = BTreeMap::new();
 		for held in &holders {
-			if let Some(opened) = self.unseal(id, held, (&record_keys, keys), payloads)? {
+			for secret in self.unseal(id, held, (&record_keys, keys), payloads)? {
+				opened.entry(secret.statement.entity).or_insert(secret);
+			}
+		}
+		if !opened.is_empty() {
+			self.state.storage_mut().forget(id);
+			for secret in opened.into_values() {
 				let storage = self.state.storage_mut();
-				storage.forget(id);
-				let kept = storage.open(&opened.statement, opened.origin, opened.replaced);
+				let kept = storage.open(&secret.statement, secret.origin, secret.replaced);
 				self.read(kept)?;
-				break;
 			}
 		}
 		Ok(())
@@ -3256,72 +3260,52 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// Opens a statement as the change `held` seals it, if one of `record_keys` is the one
 	/// whose hash the change's header names, and opens what its payload, read with `keys`,
-	/// seals.
+	/// seals: what it says itself, and then what it states again, by the changes that it came
+	/// from.
 	fn unseal(
 		&self,
 		id: StatementId,
 		held: &Accepted,
 		(record_keys, keys): (&BTreeMap<Hash, Key>, &SpaceKeys),
 		payloads: &mut BTreeMap<ChangeId, Payload>,
-	) -> Result<Option<OpenedSecret>, LogError> {
+	) -> Result<Vec<OpenedSecret>, LogError> {
 		let change = &held.change;
 		let Some(record_key) = (change.sealed().get(&id)).and_then(|hash| record_keys.get(hash))
 		else {
-			return Ok(None);
+			return Ok(Vec::new());
 		};
 		// The payload is read again, as the log does not keep it opened.
 		let payload = match payloads.entry(change.id()) {
 			btree_map::Entry::Occupied(known) => known.into_mut(),
 			btree_map::Entry::Vacant(unknown) => {
 				let Ok(Some(payload)) = read_payload(held, keys) else {
-					return Ok(None);
+					return Ok(Vec::new());
 				};
 				unknown.insert(self.adding(change, payload, keys)?)
 			}
 		};
 		let (timestamp, hash) = (change.timestamp(), *change.id().hash());
-		let open = |part: &BTreeMap<StatementId, Envelope>| {
-			let envelope = part.get(&id)?;
-			open_sealed(self.space, id, envelope, record_key)
+		let open = |sealed: &BTreeMap<StatementId, Envelope>, operations: &[Operation], origin| {
+			let unsealed = open_sealed(self.space, id, sealed.get(&id)?, record_key)?;
+			// One sealed in the earlier form, alone, replaced what its part of the change
+			// retracts, as what it supersedes is retracted beside it.
+			let replaced = (unsealed.superseded).unwrap_or_else(|| retracted(operations));
+			Some(OpenedSecret {
+				statement: unsealed.statement,
+				origin,
+				replaced,
+			})
 		};
-		let mut opened = open(&payload.sealed).map(|unsealed| {
-			let origin = Origin::new(timestamp, Some(hash));
-			(unsealed, &payload.operations, origin)
-		});
-		// A statement that a purge states again counts from the change it came from. Of those
-		// that it states again from several, the first that opens counts.
+		let own = Origin::new(timestamp, Some(hash));
+		let mut opened = Vec::from_iter(open(&payload.sealed, &payload.operations, own));
+		// A statement that a purge states again counts from the change it came from.
 		for (&source, part) in &payload.restated {
-			if opened.is_some() {
-				break;
-			}
-			let Some(unsealed) = open(&part.sealed) else {
-				continue;
-			};
-			let source = self.read(self.history.change(source))?;
-			opened = source.map(|source| {
+			if let Some(source) = self.read(self.history.change(source))? {
 				let origin = Origin::restated(source.timestamp(), timestamp, Some(hash));
-				(unsealed, &part.operations, origin)
-			});
+				opened.extend(open(&part.sealed, &part.operations, origin));
+			}
 		}
-		let Some((
-			Unsealed {
-				statement,
-				superseded,
-			},
-			operations,
-			origin,
-		)) = opened
-		else {
-			return Ok(None);
-		};
-		// One sealed in the earlier form, alone, replaced what its part of the change
-		// retracts, as what it supersedes is retracted beside it.
-		let replaced = superseded.unwrap_or_else(|| retracted(operations));
-		Ok(Some(OpenedSecret {
-			statement,
-			origin,
-			replaced,
-		}))
+		Ok(opened)
 	}
 }
 
@@ -3567,11 +3551,14 @@ fn retracted(operations: &[Operation]) -> BTreeSet<StatementId> {
 /// Whether operations only set fields that govern the space, or retract statements, but
 /// secret ones, as no statement that governs is secret. A field of NibKeep's own that this
 /// version does not know may govern in a later version: its statements are kept, with no
-/// effect here.
+/// effect here. A statement under an ID that no program gives one, which no state shows,
+/// governs nothing.
 fn holds_only_governing(operations: &[Operation]) -> bool {
 	operations.iter().all(|operation| match operation {
 		Operation::Assert { statement, .. } => {
-			fields::is_governing(&statement.field) || fields::is_later_governing(&statement.field)
+			!is_told_apart(statement.id)
+				&& (fields::is_governing(&statement.field)
+					|| fields::is_later_governing(&statement.field))
 		}
 		Operation::Retract { .. } => true,
 		Operation::RetractSecret { .. } | Operation::Unknown(_) => false,
@@ -3582,6 +3569,7 @@ fn holds_only_governing(operations: &[Operation]) -> bool {
 mod tests {
 	use nibkeep_base::cbor;
 	use nibkeep_crypto::Envelope;
+	use nibkeep_model::storage::told_apart;
 	use nibkeep_model::{Statement, Value};
 	use nibkeep_testkit::TestRng;
 	use nibkeep_time::Timestamp;
@@ -3650,6 +3638,45 @@ mod tests {
 			assert!(!log.state().storage().is_open(secret.id));
 			assert_eq!(log.state().statements().expect("reads").len(), 0);
 		}
+	}
+
+	/// A governing change that the rules of an earlier version took in, and that does not have
+	/// the form it must by these, adds nothing once the changes are decided again.
+	#[test]
+	fn a_governing_change_that_fits_no_more_adds_nothing_once_decided_again() {
+		let mut rng = TestRng::new("fits no more");
+		let (space, keys, author) = (
+			rng.space_id(),
+			SpaceKeys::new(0, rng.key()),
+			rng.signing_key(),
+		);
+		let mut role = || {
+			let value = Value::Text("viewer".to_owned());
+			Statement::new(rng.statement_id(), rng.entity_id(), fields::ROLE, value)
+		};
+		let (beside, mut misnamed) = (role(), role());
+		misnamed.id = told_apart(misnamed.id, misnamed.entity);
+		let said = [beside.clone(), misnamed].map(Operation::assert).to_vec();
+		let mut draft = Draft::new([], Timestamp::new(1, 0), Payload::from(said));
+		draft.kind = Kind::Governing;
+		let made = Change::create(space, &keys, &author, &draft, &mut rng);
+		let id = made.id();
+		let mut log: Log = Log::new(space, Clock::new(3_600_000));
+		log.receive(made, &keys, 1).expect("accepts");
+		assert_eq!(
+			log.history.status(id).expect("reads"),
+			Some(Status::Ignored)
+		);
+
+		log.set_status(id, Status::Applied).expect("writes");
+		log.rebuild(Memory::default(), &keys).expect("builds");
+		assert!(log.state().statement(beside.id).expect("reads").is_some());
+		log.decide_again(&keys).expect("decides");
+		assert_eq!(
+			log.history.status(id).expect("reads"),
+			Some(Status::Ignored)
+		);
+		assert!(log.state().statement(beside.id).expect("reads").is_none());
 	}
 
 	/// What a sealed statement replaced is what its seal names, known once it is opened and

@@ -2257,7 +2257,7 @@ impl Space {
 			.collect();
 		let mut state = State::in_storage(Overlay::new(self.stored.log().state().storage()));
 		for operation in operations {
-			state.apply(operation, Timestamp::new(wall_millis, 0))?;
+			state.try_out(operation, Timestamp::new(wall_millis, 0))?;
 			if let Operation::Assert { statement, .. } = operation
 				&& statement.field == fields::TYPE
 				&& statement.value.as_text() == Some(TYPE_DEFINITION.as_str())

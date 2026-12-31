@@ -90,8 +90,9 @@ impl<'a, E: From<StoreError>> LogChanges<'a, E> {
 			let storage = self.log.state().storage();
 			for (from, restated) in payload.restated {
 				for &id in restated.sealed.keys() {
-					let id = storage.opened_as(id).unwrap_or(id);
-					again.statements.insert(id, from);
+					let opened = storage.opened_as(id);
+					let going = if opened.is_empty() { vec![id] } else { opened };
+					(again.statements).extend(going.into_iter().map(|id| (id, from)));
 				}
 				for operation in &restated.operations {
 					match operation {

@@ -162,8 +162,7 @@ pub struct Held<'a> {
 
 /// The ID that a statement of `entity` goes by where statements of other entities have its ID
 /// too: of both, so that every replica that holds the same statements gives it the same. Its
-/// version is one that no program gives an ID, so that nobody can write a statement under it
-/// ([`is_told_apart`]).
+/// version is one that no program gives an ID ([`is_told_apart`]).
 #[must_use]
 pub fn told_apart(id: StatementId, entity: EntityId) -> StatementId {
 	let mut both = b"NibKeep statement of an entity".to_vec();
@@ -176,8 +175,9 @@ pub fn told_apart(id: StatementId, entity: EntityId) -> StatementId {
 	StatementId::from_bytes(own)
 }
 
-/// Whether an ID has the form of those that [`told_apart`] makes. A statement that an operation
-/// asserts under one, as only a faulty replica does, never goes by it.
+/// Whether an ID has the form of those that [`told_apart`] makes. An operation that asserts a
+/// statement under one, as only a faulty replica does, does nothing, and one that names such an
+/// ID names none ([`State::apply`](crate::State::apply)).
 #[must_use]
 pub fn is_told_apart(id: StatementId) -> bool {
 	id.as_bytes()[6] >> 4 == 0xF
@@ -983,8 +983,7 @@ pub struct Memory {
 
 impl Memory {
 	/// When an operation first superseded a statement, as [`Statements::superseded_at`]
-	/// says.
-	/// None for an ID that several share, which no statement goes by.
+	/// says. `None` for an ID that several share, which no statement goes by.
 	fn superseded_time(&self, id: StatementId) -> Option<Timestamp> {
 		if self.shared.contains_key(&id) {
 			return None;
@@ -1058,9 +1057,7 @@ impl Memory {
 		let own = told_apart(id, entity);
 		self.shared.entry(id).or_default().insert(entity);
 		self.named.insert(own, id);
-		if is_told_apart(id)
-			|| (self.statements.get(&id)).is_none_or(|(held, _)| held.entity != entity)
-		{
+		if (self.statements.get(&id)).is_none_or(|(held, _)| held.entity != entity) {
 			return own;
 		}
 		if let Some((mut held, origin)) = self.statements.remove(&id) {
@@ -1138,11 +1135,11 @@ impl Statements for Memory {
 	fn tell_apart(&mut self, id: StatementId, entity: EntityId) -> Result<StatementId, Infallible> {
 		let other = (self.statements.get(&id))
 			.map(|(held, _)| held.entity)
-			.filter(|held| *held != entity && !is_told_apart(id));
+			.filter(|held| *held != entity);
 		if let Some(other) = other {
 			self.go_apart(id, other);
 		}
-		Ok(if self.shared.contains_key(&id) || is_told_apart(id) {
+		Ok(if self.shared.contains_key(&id) {
 			self.go_apart(id, entity)
 		} else {
 			id
@@ -1385,22 +1382,29 @@ impl<S> Layers<S> {
 		&mut self.ordinary
 	}
 
-	/// The ID that the opened secret statement goes by which operations name by `id`, if it is
-	/// opened.
+	/// The IDs that the opened secret statements go by which operations name by `id`: none
+	/// where none is opened, and several where the statements of several entities have that ID.
+	/// Those that do not count too, as an ordinary statement of their entity has that ID.
 	#[must_use]
-	pub fn opened_as(&self, id: StatementId) -> Option<StatementId> {
+	pub fn opened_as(&self, id: StatementId) -> Vec<StatementId> {
 		if self.opened.statements.contains_key(&id) && self.opened.named(id) == id {
-			return Some(id);
+			return vec![id];
 		}
-		let entity = self.opened.shared.get(&id)?.first()?;
-		Some(told_apart(id, *entity))
+		let entities = self.opened.shared.get(&id).into_iter().flatten();
+		entities.map(|entity| told_apart(id, *entity)).collect()
 	}
 
-	/// Forgets one opened secret statement, if it is opened, and what it replaced.
+	/// Forgets the opened secret statements with this ID, of any entity, and what they
+	/// replaced.
 	pub fn forget(&mut self, id: StatementId) {
-		let Some(own) = self.opened_as(id) else {
-			return;
-		};
+		for own in self.opened_as(id) {
+			self.forget_one(own);
+		}
+		self.opened.shared.remove(&id);
+	}
+
+	/// Forgets the opened secret statement that goes by `own`, and what it replaced.
+	fn forget_one(&mut self, own: StatementId) {
 		if let Some((statement, _)) = self.opened.statements.remove(&own) {
 			self.opened.unindex(&statement);
 		}
@@ -1412,7 +1416,6 @@ impl<S> Layers<S> {
 				}
 			}
 		}
-		self.opened.shared.remove(&id);
 		self.opened.named.remove(&own);
 	}
 
@@ -1421,10 +1424,19 @@ impl<S> Layers<S> {
 		self.opened.clear();
 	}
 
+	/// Whether a secret statement of `entity` with this ID is opened, whether it counts or an
+	/// ordinary one of that entity hides it.
+	#[must_use]
+	pub fn is_open_of(&self, id: StatementId, entity: EntityId) -> bool {
+		(self.opened_as(id).iter())
+			.filter_map(|own| self.opened.statements.get(own))
+			.any(|(statement, _)| statement.entity == entity)
+	}
+
 	/// Whether a secret statement is opened.
 	#[must_use]
 	pub fn is_open(&self, id: StatementId) -> bool {
-		self.opened_as(id).is_some()
+		!self.opened_as(id).is_empty()
 	}
 
 	/// The opened secret statements, ordered by ID.
@@ -1450,21 +1462,41 @@ impl<S: Statements> Layers<S> {
 		origin: Origin,
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), S::Error> {
+		if is_told_apart(statement.id) {
+			return Ok(());
+		}
 		let mut statement = statement.clone();
-		let is_of_others = match self.ordinary.about(statement.id)? {
-			Some(about) => about.entity != statement.entity,
-			None => {
-				is_told_apart(statement.id)
-					|| self.ordinary.going_by(statement.id)? != [statement.id]
-			}
+		let (id, entity) = (statement.id, statement.entity);
+		// Beside another opened one, of another entity, each goes by an ID of its own.
+		let Ok(own) = self.opened.tell_apart(id, entity);
+		statement.id = own;
+		let is_of_others = match self.ordinary.about(id)? {
+			Some(about) => about.entity != entity,
+			None => self.ordinary.going_by(id)? != [id],
 		};
 		if is_of_others {
-			statement.id = self.opened.go_apart(statement.id, statement.entity);
+			statement.id = self.opened.go_apart(id, entity);
 		}
 		let own = statement.id;
 		self.opened.insert(statement, origin);
+		let replaced = replaced.into_iter().filter(|id| !is_told_apart(*id));
 		let Ok(()) = self.opened.note_replaced(own, replaced);
 		Ok(())
+	}
+
+	/// Whether an ordinary statement of its entity has the ID of the opened secret statement
+	/// that goes by `own`, which does not count then.
+	fn is_shadowed(&self, own: StatementId) -> Result<bool, S::Error> {
+		if self.ordinary.contains(own)? {
+			return Ok(true);
+		}
+		let named = self.opened.named(own);
+		if named == own {
+			return Ok(false);
+		}
+		let of = (self.opened.statements.get(&own)).map(|(held, _)| held.entity);
+		let ordinary = self.ordinary.about(named)?;
+		Ok(ordinary.is_some_and(|about| Some(about.entity) == of))
 	}
 
 	/// Current statements of the ordinary ones, with those opened that are current and that
@@ -1502,7 +1534,7 @@ impl<S: Statements> Layers<S> {
 	) -> Result<Vec<Recorded<'a>>, S::Error> {
 		let ordinary = all.len();
 		for (statement, origin) in self.opened.statements.values() {
-			if wanted(statement) && !self.ordinary.contains(statement.id)? {
+			if wanted(statement) && !self.is_shadowed(statement.id)? {
 				all.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
 			}
 		}
@@ -1517,7 +1549,7 @@ impl<S: Statements> Layers<S> {
 	fn unshadowed(&self, ids: Vec<StatementId>) -> Result<Vec<StatementId>, S::Error> {
 		let mut kept = Vec::with_capacity(ids.len());
 		for id in ids {
-			if !self.ordinary.contains(id)? {
+			if !self.is_shadowed(id)? {
 				kept.push(id);
 			}
 		}
@@ -1543,17 +1575,23 @@ impl<S: Statements> Statements for Layers<S> {
 		if let Some(recorded) = self.ordinary.get(id)? {
 			return Ok(Some(recorded));
 		}
+		if !self.is_secret(id)? {
+			return Ok(None);
+		}
 		let Ok(opened) = self.opened.get(id);
 		Ok(opened)
 	}
 
 	fn contains(&self, id: StatementId) -> Result<bool, S::Error> {
-		Ok(self.ordinary.contains(id)? || self.opened.statements.contains_key(&id))
+		Ok(self.ordinary.contains(id)? || self.is_secret(id)?)
 	}
 
 	fn about(&self, id: StatementId) -> Result<Option<About>, S::Error> {
 		if let Some(about) = self.ordinary.about(id)? {
 			return Ok(Some(about));
+		}
+		if !self.is_secret(id)? {
+			return Ok(None);
 		}
 		let Ok(opened) = self.opened.about(id);
 		Ok(opened)
@@ -1571,7 +1609,7 @@ impl<S: Statements> Statements for Layers<S> {
 		let ordinary = self.ordinary.all()?;
 		let mut opened = Vec::new();
 		for (statement, origin) in self.opened.statements.values() {
-			if !self.ordinary.contains(statement.id)? {
+			if !self.is_shadowed(statement.id)? {
 				opened.push(Recorded::from_origin(Cow::Borrowed(statement), *origin));
 			}
 		}
@@ -1600,7 +1638,6 @@ impl<S: Statements> Statements for Layers<S> {
 		let opened = (self.opened.statements.get(&id)).map(|(held, _)| held.entity);
 		if let Some(of) = opened
 			&& (own != id || of != entity)
-			&& !is_told_apart(id)
 		{
 			self.opened.go_apart(id, of);
 		}
@@ -1609,23 +1646,23 @@ impl<S: Statements> Statements for Layers<S> {
 
 	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
 		let mut going = self.ordinary.going_by(id)?;
-		if let Some(opened) = self.opened_as(id)
-			&& !going.contains(&opened)
-		{
-			going.push(opened);
+		for opened in self.opened_as(id) {
+			if !going.contains(&opened) && !self.is_shadowed(opened)? {
+				going.push(opened);
+			}
 		}
 		Ok(going)
 	}
 
 	fn named_by(&self, id: StatementId) -> Result<StatementId, S::Error> {
 		match self.opened.named.get(&id) {
-			Some(named) => Ok(*named),
-			None => self.ordinary.named_by(id),
+			Some(named) if !self.is_shadowed(id)? => Ok(*named),
+			_ => self.ordinary.named_by(id),
 		}
 	}
 
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, S::Error> {
-		if !self.ordinary.contains(id)?
+		if self.is_secret(id)?
 			&& let Some((statement, _)) = self.opened.statements.get(&id)
 		{
 			let named = self.opened.named(id);
@@ -1644,7 +1681,7 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	fn is_secret(&self, id: StatementId) -> Result<bool, S::Error> {
-		Ok(self.opened.statements.contains_key(&id) && !self.ordinary.contains(id)?)
+		Ok(self.opened.statements.contains_key(&id) && !self.is_shadowed(id)?)
 	}
 
 	fn of_field(&self, entity: EntityId, field: &FieldName) -> Result<Vec<StatementId>, S::Error> {
@@ -1700,7 +1737,7 @@ impl<S: Statements> Statements for Layers<S> {
 		let Ok(opened) = self.opened.whole(entity);
 		for held in opened {
 			let id = held.id;
-			if !self.ordinary.contains(id)? {
+			if !self.is_shadowed(id)? {
 				whole.push(Held {
 					superseded: self.superseded_at(id)?,
 					asserted_again: self.ordinary.asserted_again(id)?,
@@ -1865,7 +1902,7 @@ impl<S: Statements> Statements for Layers<S> {
 	fn entities(&self) -> Result<Vec<EntityId>, S::Error> {
 		let mut opened = Vec::new();
 		for (statement, _) in self.opened.statements.values() {
-			if !self.ordinary.contains(statement.id)? && !self.is_superseded(statement.id)? {
+			if !self.is_shadowed(statement.id)? && !self.is_superseded(statement.id)? {
 				opened.push(statement.entity);
 			}
 		}
@@ -1877,7 +1914,7 @@ impl<S: Statements> Statements for Layers<S> {
 	fn field_names(&self) -> Result<Vec<FieldName>, S::Error> {
 		let mut fields: BTreeSet<FieldName> = self.ordinary.field_names()?.into_iter().collect();
 		for (statement, _) in self.opened.statements.values() {
-			if !self.ordinary.contains(statement.id)? {
+			if !self.is_shadowed(statement.id)? {
 				fields.insert(statement.field.clone());
 			}
 		}
@@ -1887,7 +1924,7 @@ impl<S: Statements> Statements for Layers<S> {
 	fn described(&self) -> Result<Vec<EntityId>, S::Error> {
 		let mut opened = Vec::new();
 		for (statement, _) in self.opened.statements.values() {
-			if !self.ordinary.contains(statement.id)? {
+			if !self.is_shadowed(statement.id)? {
 				opened.push(statement.entity);
 			}
 		}
@@ -1919,20 +1956,18 @@ impl<S: Statements> Statements for Layers<S> {
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
 		let mut replaced: BTreeSet<StatementId> = self.ordinary.replaced(id)?.into_iter().collect();
 		let Ok(opened) = self.opened.replaced(id);
-		if !opened.is_empty()
-			&& !self.ordinary.contains(id)?
-			&& let Some((statement, _)) = self.opened.statements.get(&id)
-		{
-			for before in opened {
-				replaced.insert(self.ordinary.goes_by(before, statement.entity)?);
-			}
+		let is_secret = !opened.is_empty() && !self.is_shadowed(id)?;
+		if is_secret {
+			replaced.extend(opened);
 		}
-		if !self.opened.shared.is_empty()
+		if (is_secret || !self.opened.shared.is_empty())
 			&& let Some(about) = self.about(id)?
 		{
-			replaced = (replaced.into_iter())
-				.map(|before| self.opened.of_entity_named(before, about.entity))
-				.collect();
+			let mut own = BTreeSet::new();
+			for before in replaced {
+				own.insert(self.goes_by(self.named_by(before)?, about.entity)?);
+			}
+			replaced = own;
 		}
 		Ok(replaced.into_iter().collect())
 	}
@@ -1949,7 +1984,7 @@ impl<S: Statements> Statements for Layers<S> {
 		let Ok(opened) = self.opened.replaced_by(named);
 		let mut counting = Vec::with_capacity(opened.len());
 		for later in opened {
-			if !self.ordinary.contains(later)? {
+			if !self.is_shadowed(later)? {
 				counting.push(later);
 			}
 		}
@@ -1965,7 +2000,7 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
-		self.ordinary.removals(self.opened.named(id))
+		self.ordinary.removals(self.named_by(id)?)
 	}
 
 	/// Notes it with the ordinary statements, as [`Statements::note_replaced`] does.
@@ -1986,7 +2021,7 @@ impl<S: Statements> Statements for Layers<S> {
 		let Ok(opened) = self.opened.of_field(entity, field);
 		let mut removed = Vec::new();
 		for id in opened {
-			if self.ordinary.contains(id)? {
+			if self.is_shadowed(id)? {
 				continue;
 			}
 			let mut removals = self.removals(id)?.into_iter();
@@ -2039,8 +2074,9 @@ fn of_its_entity<S: Statements>(
 
 /// A storage that reads through to another, `base`, and keeps what is written to it in
 /// memory, leaving `base` as it is: to try operations on a state, such as the edits of a
-/// change before it is made, without copying the state. Those operations may name statements by
-/// the IDs that they go by in `base`. A statement of another entity than the one that `base`
+/// change before it is made, without copying the state. Operations made from what the state
+/// shows go through [`State::try_out`](crate::State::try_out), as they name statements by the
+/// IDs that they go by in `base`. A statement of another entity than the one that `base`
 /// holds under its ID goes by one of its own, and the one in `base` stays as it is.
 #[derive(Debug)]
 pub struct Overlay<'a, S> {

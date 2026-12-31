@@ -1748,6 +1748,28 @@ fn a_governing_change_that_holds_other_statements_still_adds_nothing() {
 	}
 }
 
+/// The state shows no statement under an ID that no program gives, so none governs: nobody
+/// lists a device that no list of devices shows.
+#[test]
+fn a_governing_statement_under_an_id_that_no_program_gives_governs_nothing() {
+	let mut space = Space::new("a listing that no state shows", 2);
+	let mut operations = space.listing(1);
+	for operation in &mut operations {
+		if let Operation::Assert { statement, .. } = operation {
+			statement.id = told_apart(statement.id, statement.entity);
+		}
+	}
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let first = &mut space.devices[0];
+	first.forge_on_heads(&keys, Kind::Governing, operations, wall, &mut space.rng);
+	space.sync(0, 1);
+	let note = space.note("from a device that is not listed");
+	space.commit(1, note);
+	space.sync(1, 0);
+	assert_eq!(space.notes(0), Vec::<String>::new());
+}
+
 #[test]
 fn a_value_written_plainly_adds_nothing_once_its_field_is_known_to_be_secret() {
 	let mut space = Space::new("made secret late", 3);

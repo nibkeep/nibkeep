@@ -11,7 +11,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{LINKED_PERSON, PERSON, USER};
 use nibkeep_log::History as _;
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::Statements as _;
+use nibkeep_model::storage::{Statements as _, is_told_apart};
 use nibkeep_model::{FieldName, Operation, State, Statement, TypeName, Types, Value, fields};
 use nibkeep_std::{CHECKED_OUT_ON, FOUND_ON, ON_DEVICE, PLUGIN_APPROVAL};
 use nibkeep_time::Timestamp;
@@ -719,6 +719,7 @@ fn read_line(line: &str) -> Result<Line, String> {
 			let id: StatementId = value["statement"]
 				.as_str()
 				.and_then(|id| id.parse().ok())
+				.filter(|id| !is_told_apart(*id))
 				.ok_or("a value without its statement's ID")?;
 			// Qualifiers are left out where there are none; an export may write them empty.
 			let qualifiers = match value.get("qualifiers") {

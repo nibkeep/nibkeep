@@ -1347,6 +1347,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				_ => {}
 			}
 		}
+		self.ignore_misfits()?;
 		// Whether an ordinary change counts depends on what the counting governing changes
 		// say alone.
 		if !unchanged {
@@ -1356,6 +1357,23 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			&& let Some(fresh) = self.state.storage().ordinary().empty_like()
 		{
 			self.rebuild(fresh, keys)?;
+		}
+		Ok(())
+	}
+
+	/// Has the governing changes that were read, and that do not have the form that they must,
+	/// add nothing: one may have been taken in by the rules of an earlier version.
+	fn ignore_misfits(&mut self) -> Result<(), LogError> {
+		let misfits: Vec<ChangeId> = (self.facts.borrow().iter())
+			.filter(|(_, read)| read.is_none())
+			.map(|(&id, _)| id)
+			.collect();
+		for id in misfits {
+			match self.read(self.history.status(id))? {
+				Some(Status::Ignored) | None => continue,
+				Some(status) => self.stale |= status == Status::Applied,
+			}
+			self.set_status(id, Status::Ignored)?;
 		}
 		Ok(())
 	}
