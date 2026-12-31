@@ -297,9 +297,12 @@ impl Run {
 
 	/// Rules 8 and 9: once the honest devices synced, each that the space still shares with
 	/// has what any of them has: the keys of the honest ones' passwords that hold there, where
-	/// its secrets are unlocked, and the contents of the file's versions.
+	/// its secrets are unlocked, and the contents of the files' versions, unless a purge that
+	/// counts took a sealed blob: a device may still have the file that it was sealed from.
 	pub(super) fn check_all_came(&mut self, sharing: &[usize]) {
 		let trip = self.facts.trip;
+		let seen = self.seen(LAPTOP, trip);
+		let some_blob_went = !Judge::new(&self.trip, &seen).purged_blobs().is_empty();
 		for content in self.contents.keys() {
 			let lacks: Vec<&str> = (sharing.iter())
 				.filter(|device| {
@@ -310,8 +313,10 @@ impl Run {
 				.collect();
 			check!(
 				self,
-				lacks.is_empty() || lacks.len() == sharing.len(),
-				"rule 9: {lacks:?} do not read {content}, which others read"
+				some_blob_went || lacks.is_empty() || lacks.len() == sharing.len(),
+				"rule 9: {lacks:?} do not read {content}, which others read: {}",
+				self.told_of(&seen, |fact| format!("{fact:?}")
+					.contains(&content.to_string()))
 			);
 		}
 		let mut keys = Vec::new();
@@ -320,7 +325,6 @@ impl Run {
 				keys.push((*device, self.keys_of_secrets(*device)));
 			}
 		}
-		let seen = self.seen(LAPTOP, self.facts.trip);
 		let current = Judge::new(&self.trip, &seen).current(|_| true);
 		for secret in self.trip.secrets.iter().filter(|it| it.wrapped.is_none()) {
 			let holds = (current.get(&(secret.id, secret.entity)))
