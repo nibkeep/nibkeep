@@ -1236,7 +1236,7 @@ impl<'a> Members<'a> {
 		let (lowerings, through) = match (self.reach, self.through_groups(at)) {
 			(Some(reach), Some(through)) => (
 				reach.lowerings(
-					&fact.author,
+					(Some(&fact.id), &fact.author),
 					&through.routes,
 					&person.members,
 					&through.knowledge,
@@ -1815,7 +1815,7 @@ impl View {
 			by_ancestors = by_ancestors.max(by);
 			lowered = lowered.max(low);
 		}
-		let lowerings = reach.lowerings(key, &routes, &person.members, &knowledge);
+		let lowerings = reach.lowerings((None, key), &routes, &person.members, &knowledge);
 		let unkept: Vec<&Lowering> = lowerings
 			.iter()
 			.filter(|lowering| !reach.keeps(lowering, |anchor| had(*anchor)))

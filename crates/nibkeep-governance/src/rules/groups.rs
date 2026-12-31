@@ -733,6 +733,13 @@ impl Reach {
 		&self.known_keys
 	}
 
+	/// The groups' changes that a change of the space is judged by: those that the counting
+	/// anchors name, and those that it names itself, if it is the anchor `own`, as if it
+	/// counted.
+	fn groups_for(&self, own: Option<&ChangeId>) -> &Groups {
+		(own.and_then(|own| self.apart.get(own))).unwrap_or(&self.groups)
+	}
+
 	/// What a change knows of the groups, if it builds on the governing changes `known` of the
 	/// space, and is `own` itself if it is one: what the counting anchors among them name, and
 	/// what `own` names if it anchors, as the group's rules decide it if `own` counts.
@@ -750,7 +757,7 @@ impl Reach {
 				}
 			}
 		}
-		let groups = (own.and_then(|own| self.apart.get(&own))).unwrap_or(&self.groups);
+		let groups = self.groups_for(own.as_ref());
 		(named.into_iter())
 			.filter_map(|(group, known)| {
 				let (_, decided) = groups.get(&group)?;
@@ -920,23 +927,25 @@ impl Reach {
 		(knowledge.values()).any(|(known, decided)| decided.revokes(key, known))
 	}
 
-	/// The group changes that the counting anchors name and a change whose knowledge is
-	/// `knowledge` does not know, which would lower what `routes` give `key`'s `members` there:
+	/// The group changes that a change is judged by, as [`Reach::groups_for`] says, and does
+	/// not know, as its `knowledge` says, which would lower what `routes` give `key`'s
+	/// `members` there:
 	/// those that give one of the members, or a group inside a group on a route to one of
 	/// them, a lower role; those that withdraw a group on such a route from the space or the
 	/// group it is in; and those that revoke the key, which lower every route.
 	#[must_use]
 	pub(super) fn lowerings(
 		&self,
-		key: &KeyBytes,
+		(own, key): (Option<&ChangeId>, &KeyBytes),
 		routes: &Routes,
 		members: &[GroupMember],
 		knowledge: &Knowledge,
 	) -> Vec<Lowering> {
 		let empty = BTreeSet::new();
 		let known_of = |group: &SpaceId| knowledge.get(group).map_or(&empty, |(known, _)| known);
+		let groups = self.groups_for(own);
 		let mut lowerings = Vec::new();
-		for (group, (_, decided)) in &self.groups {
+		for (group, (_, decided)) in groups {
 			let known = known_of(group);
 			for (change, revoked) in &decided.revocations {
 				if revoked == key && !known.contains(change) {
@@ -965,7 +974,7 @@ impl Reach {
 				hops().map(|(at, (hop, role))| (Place::Hop(at), hop.container, hop.record, *role)),
 			);
 		for (place, group, record, given) in records {
-			let Some((named, decided)) = self.groups.get(&group) else {
+			let Some((named, decided)) = groups.get(&group) else {
 				continue;
 			};
 			let known = known_of(&group);
@@ -998,7 +1007,7 @@ impl Reach {
 			Some((Place::Hop(at), hop.group, joining))
 		});
 		for (place, group, joining) in tops.chain(hops) {
-			let Some((_, decided)) = self.groups.get(&group) else {
+			let Some((_, decided)) = groups.get(&group) else {
 				continue;
 			};
 			let known = known_of(&group);

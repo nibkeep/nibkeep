@@ -202,3 +202,50 @@ fn who_is_kept_out_does_not_come_before_what_keeps_them_out() {
 	}
 	.first_ends_second(&groups::history(), (4, 5), &[]);
 }
+
+/// A group whose first admin comes before the second, and removes them with a second device,
+/// while the second removes the first. An anchor by a revoked device names what revokes that
+/// second device in the group: it counts for nothing, so the first admin's removal stands.
+#[test]
+fn an_anchor_that_does_not_count_decides_nothing_in_the_group() {
+	let known = 0b1111;
+	let changes = [
+		(Key::Partners, Act::Found { members: true }, 0),
+		(Key::Partners, Act::Invite(Key::Sisters, Role::Admin), 0b1),
+		(
+			Key::Partners,
+			Act::List(Key::PartnersNew, Person::Partner),
+			0b11,
+		),
+		(Key::Partners, Act::Group(GroupAct::Agree), 0b111),
+		(Key::Partners, Act::Revoke(Key::PartnersNew), known),
+		(
+			Key::PartnersNew,
+			Act::Give(Person::Sister, Role::None),
+			known,
+		),
+		(Key::Sisters, Act::Give(Person::Partner, Role::None), known),
+	];
+	let group = Case {
+		step: SECOND,
+		changes: (changes.into_iter())
+			.map(|(author, act, below)| Change { author, act, below })
+			.collect(),
+	};
+	let anchor = |last: usize| Act::Group(GroupAct::Anchor(last));
+	Tale {
+		beginning: vec![
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::Group(GroupAct::Add(Role::Editor))),
+			(Key::Desktop, anchor(3)),
+			(Key::Desktop, Act::List(Key::Laptop, Person::Founder)),
+		],
+		added: vec![
+			(Key::Laptop, anchor(4), &[]),
+			(Key::Desktop, Act::Revoke(Key::Laptop), &[]),
+			(Key::Partners, anchor(5), &[]),
+			(Key::Sisters, anchor(6), &[]),
+		],
+	}
+	.first_ends_second(&group, (2, 3), &[1]);
+}
