@@ -79,6 +79,8 @@ pub(super) enum Act {
 	Invite(Key, Role),
 	/// Lists a key for a person, with the listing that the key itself signed for them.
 	List(Key, Person),
+	/// The same with the person's user ID beside it, as an invitation has it.
+	ListAsNew(Key, Person),
 	Revoke(Key),
 	Give(Person, Role),
 	/// Passes a space key on, which every member may, and which governs nothing else.
@@ -386,6 +388,15 @@ impl World {
 				operations
 			}
 			Act::List(key, owner) => self.listing(place, (key, owner), assert),
+			Act::ListAsNew(key, owner) => {
+				let mut operations = vec![assert(
+					self.record(place, owner),
+					fields::USER_ID,
+					user(owner),
+				)];
+				operations.extend(self.listing(place, (key, owner), assert));
+				operations
+			}
 			Act::Revoke(key) => {
 				let revoked = self.keys[key as usize].0.verifying_key();
 				let record = replica_record(space, &revoked);
@@ -509,6 +520,14 @@ impl World {
 			GroupAct::KeepOut(key, out) => {
 				let record = replica_record(self.space, self.keys[key as usize].0.id());
 				vec![assert(record, fields::KEPT_OUT, Value::Boolean(out))]
+			}
+			GroupAct::MakeFor(key, person) => {
+				let key = self.keys[key as usize].0.verifying_key();
+				vec![assert(
+					self.record(Place::Space, person),
+					fields::MADE_FOR,
+					Value::Text(key.to_text()),
+				)]
 			}
 			GroupAct::Agree => vec![agree_to_join(of_group, &joining, rng)],
 			GroupAct::Withdraw => vec![withdraw_from(of_group, &joining, rng)],

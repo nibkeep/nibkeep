@@ -1,0 +1,159 @@
+//! Cases of more changes than [`super::Cases`] goes through, each a few that somebody chose to
+//! write together: in every order in time, and with any of them missing.
+
+use nibkeep_governance::Role;
+
+use super::groups::{self, GroupAct};
+use super::world::{Act, Case, Change, Key, Person, Set, World, holds};
+use super::{SECOND, check, set};
+
+/// What is added to a beginning whose changes each know those before: by whom, and which of
+/// what is added it builds on, by their places here, with all of the beginning.
+struct Tale {
+	beginning: Vec<(Key, Act)>,
+	added: Vec<(Key, Act, &'static [usize])>,
+}
+
+impl Tale {
+	/// Gives `each_case` every case of it, with where each of what is added is there.
+	fn each(&self, each_case: &mut impl FnMut(&Case, &[Option<usize>])) {
+		for there in 0..1 << self.added.len() {
+			let mut case = Case {
+				step: SECOND,
+				changes: Vec::new(),
+			};
+			for &(author, act) in &self.beginning {
+				let below = case.all();
+				case.changes.push(Change { author, act, below });
+			}
+			self.extend(
+				&mut case,
+				&mut vec![None; self.added.len()],
+				there,
+				each_case,
+			);
+		}
+	}
+
+	/// Adds one of those of `there` that are not placed yet and whose parents are.
+	fn extend(
+		&self,
+		case: &mut Case,
+		places: &mut Vec<Option<usize>>,
+		there: Set,
+		each_case: &mut impl FnMut(&Case, &[Option<usize>]),
+	) {
+		let mut is_whole = true;
+		for (at, &(author, act, parents)) in self.added.iter().enumerate() {
+			if !holds(there, at) || places[at].is_some() {
+				continue;
+			}
+			is_whole = false;
+			if (parents.iter()).any(|&parent| holds(there, parent) && places[parent].is_none()) {
+				continue;
+			}
+			let below = (parents.iter())
+				.filter_map(|&parent| places[parent])
+				.fold((1 << self.beginning.len()) - 1, |set: Set, parent| {
+					set | (1 << parent) | case.changes[parent].below
+				});
+			places[at] = Some(case.changes.len());
+			case.changes.push(Change { author, act, below });
+			self.extend(case, places, there, each_case);
+			case.changes.pop();
+			places[at] = None;
+		}
+		if is_whole {
+			each_case(case, places);
+		}
+	}
+
+	/// Checks every case of it against the rules.
+	fn check(&self) {
+		let mut world = World::new();
+		let mut count = 0;
+		self.each(&mut |case, _| {
+			count += 1;
+			if let Err((rule, why)) = check(&mut world, case) {
+				panic!("{rule}: {why}\n{case:?}");
+			}
+		});
+		println!("{count} cases");
+	}
+
+	/// In a space with a group in it that did what `group` says: that of two of what is added,
+	/// where both are there, the first counts and the second does not, wherever everything of
+	/// `with` is there.
+	fn first_ends_second(&self, group: &Case, (first, second): (usize, usize), with: &[usize]) {
+		let mut world = World::new();
+		let mut count = 0;
+		self.each(&mut |case, places| {
+			let (Some(first), Some(second)) = (places[first], places[second]) else {
+				return;
+			};
+			if with.iter().any(|&other| places[other].is_none()) {
+				return;
+			}
+			count += 1;
+			let counting = world.decide_with((case, case.all()), (group, group.all()));
+			assert!(
+				holds(counting, first) && !holds(counting, second),
+				"{first} ends {second}, and {:?} count:\n{case:?}",
+				set(counting)
+			);
+		});
+		assert_ne!(count, 0, "no case has both");
+	}
+}
+
+/// Only an invitation makes a member of a record, and none that builds on a change which names
+/// it: a key listed so on the record of somebody who is a member writes nothing in their
+/// name, and a removal stands whatever such a key says.
+#[test]
+fn nobody_ends_in_the_name_of_another_member() {
+	let (founder, partner) = (Person::Founder, Person::Partner);
+	Tale {
+		beginning: vec![
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::Invite(Key::Sisters, Role::Admin)),
+			(Key::Desktop, Act::Invite(Key::Partners, Role::Admin)),
+		],
+		added: vec![
+			(Key::Partners, Act::Give(Person::Sister, Role::Admin), &[]),
+			(Key::Sisters, Act::Give(partner, Role::None), &[0]),
+			(Key::Partners, Act::Give(partner, Role::Admin), &[]),
+			(Key::Partners, Act::List(Key::Partners, partner), &[]),
+			(
+				Key::Partners,
+				Act::ListAsNew(Key::PartnersNew, founder),
+				&[3],
+			),
+			(Key::PartnersNew, Act::Give(partner, Role::None), &[2, 4]),
+		],
+	}
+	.check();
+}
+
+/// A record that an admin made for a member of a group takes the devices of that member alone:
+/// what a key that another member lists on it writes could never count, and makes nobody an
+/// admin earlier.
+#[test]
+fn a_record_made_for_a_member_of_a_group_is_for_their_keys_alone() {
+	let (founder, partner) = (Person::Founder, Person::Partner);
+	let mut beginning = groups::beginning();
+	let made = Act::Group(GroupAct::MakeFor(Key::Sisters, founder));
+	beginning.push((Key::Desktop, made));
+	beginning.push((Key::Desktop, Act::Invite(Key::Partners, Role::Viewer)));
+	Tale {
+		beginning,
+		added: vec![
+			(Key::Partners, Act::List(Key::PartnersNew, founder), &[]),
+			(Key::PartnersNew, Act::Give(partner, Role::Admin), &[0]),
+			(Key::Desktop, Act::Invite(Key::SistersNew, Role::Admin), &[]),
+			(Key::Desktop, Act::Give(partner, Role::Admin), &[2]),
+			(Key::SistersNew, Act::Give(partner, Role::None), &[3]),
+			(Key::Partners, Act::Give(Person::Sister, Role::None), &[3]),
+		],
+	}
+	.first_ends_second(&groups::history(), (4, 5), &[2, 3]);
+}

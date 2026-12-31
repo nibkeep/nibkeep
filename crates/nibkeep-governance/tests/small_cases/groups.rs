@@ -17,6 +17,8 @@ pub(super) enum GroupAct {
 	Anchor(usize),
 	/// In the space: keeps the person of a key out of it through groups, or no longer.
 	KeepOut(Key, bool),
+	/// In the space: makes a person's record the one of the member of the group with a key.
+	MakeFor(Key, Person),
 	/// In the group: agrees to join the space, and withdraws that.
 	Agree,
 	Withdraw,

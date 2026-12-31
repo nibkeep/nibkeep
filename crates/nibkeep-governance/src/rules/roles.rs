@@ -380,6 +380,17 @@ fn admins_since(
 	(admin_since, authors)
 }
 
+/// Whether none of `facts` that a fact builds on, its `ancestors`, counting or not, makes
+/// `member` a member's record, by its user ID or a role.
+pub(super) fn is_new(member: EntityId, facts: &[Fact], ancestors: &BTreeSet<usize>) -> bool {
+	!ancestors.iter().any(|&earlier| {
+		let fact = &facts[earlier];
+		fact.users.contains(&member)
+			|| fact.role_of(member).is_some()
+			|| fact.makes_group_record(member)
+	})
+}
+
 impl<'a> Members<'a> {
 	/// For `facts` in their order, each of which builds on those `ancestors` names, of which
 	/// those in `never` could never count, and whose recovery codes `codes` says.
@@ -988,17 +999,6 @@ impl<'a> Members<'a> {
 		Some(standing(choices).is_none_or(|(_, holds)| holds))
 	}
 
-	/// Whether no fact that fact `at` builds on, counting or not, makes `member` a member's
-	/// record, by its user ID or a role.
-	fn is_new(&self, member: EntityId, at: usize) -> bool {
-		!self.ancestors[at].iter().any(|&earlier| {
-			let fact = &self.facts[earlier];
-			fact.users.contains(&member)
-				|| fact.role_of(member).is_some()
-				|| fact.makes_group_record(member)
-		})
-	}
-
 	/// Whether a record is a group's by a counting fact that fact `at` builds on: `None` while
 	/// one that would make it so is undecided.
 	fn is_group_record(&self, record: EntityId, at: usize, labels: &[Label]) -> Option<bool> {
@@ -1037,7 +1037,10 @@ impl<'a> Members<'a> {
 		for owner in &fact.owners {
 			match owner {
 				Some(owner) if person.direct.contains(owner) => {}
-				Some(owner) if fact.users.contains(owner) && self.is_new(*owner, at) => {
+				Some(owner)
+					if fact.users.contains(owner)
+						&& is_new(*owner, self.facts, &self.ancestors[at]) =>
+				{
 					need = Role::Admin;
 				}
 				// A member through a group lists their replicas on the record that an admin
@@ -1077,7 +1080,7 @@ impl<'a> Members<'a> {
 		}
 		// A group has a record of its own, never a member's.
 		for (record, ..) in &fact.group_records {
-			if self.is_new(*record, at) && !fact.users.contains(record) {
+			if is_new(*record, self.facts, &self.ancestors[at]) && !fact.users.contains(record) {
 				continue;
 			}
 			match self.is_group_record(*record, at, labels) {

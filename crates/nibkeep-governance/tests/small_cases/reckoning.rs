@@ -72,11 +72,14 @@ impl<'a> Reckoning<'a> {
 						Act::Claim(_) | Act::Reject(_)
 					)
 				});
-				let named = self.given(at).map(|(person, _)| person);
 				let invited_after =
 					(self.case.changes.iter().enumerate()).any(|(later, change)| {
-						self.case.builds_on(later, at)
-							&& matches!(change.act, Act::Invite(key, _) if Some(key.owner()) == named)
+						let invited = match change.act {
+							Act::Invite(key, _) => key.owner(),
+							Act::ListAsNew(_, person) => person,
+							_ => return false,
+						};
+						self.case.builds_on(later, at) && self.named(at) == Some(invited)
 					});
 				!sees && !invited_after
 			})
@@ -89,7 +92,7 @@ impl<'a> Reckoning<'a> {
 		match change.act {
 			Act::Found { .. } => Some((change.author, change.author.owner())),
 			Act::Invite(key, _) => Some((key, key.owner())),
-			Act::List(key, person) => Some((key, person)),
+			Act::List(key, person) | Act::ListAsNew(key, person) => Some((key, person)),
 			Act::ListByCode(person) => Some((change.author, person)),
 			_ => None,
 		}
@@ -103,6 +106,14 @@ impl<'a> Reckoning<'a> {
 			Act::Invite(key, role) => Some((key.owner(), role)),
 			Act::Give(person, role) => Some((person, role)),
 			_ => None,
+		}
+	}
+
+	/// The person whose record a change makes a member's, by a role or their user ID.
+	fn named(&self, at: usize) -> Option<Person> {
+		match self.case.changes[at].act {
+			Act::ListAsNew(_, person) => Some(person),
+			_ => self.given(at).map(|(person, _)| person),
 		}
 	}
 
@@ -189,6 +200,9 @@ impl<'a> Reckoning<'a> {
 					| Act::RevokeCode(person) => own(&person),
 					Act::Revoke(key) => own_key(key),
 					Act::Give(person, Role::None) if own(&person) => true,
+					Act::ListAsNew(_, person) => {
+						(own(&person) || self.is_new(person, at)) && could_be(Role::Admin)
+					}
 					Act::Claim(person) => own(&person) && could_be(Role::Editor),
 					Act::Give(..) | Act::Invite(..) | Act::AllowAgents(_) | Act::Reject(_) => {
 						could_be(Role::Admin)
@@ -310,6 +324,12 @@ impl<'a> Reckoning<'a> {
 			.is_none_or(|(_, dropped)| !dropped)
 	}
 
+	/// Whether nothing that a change builds on names a person as a member, so that who invites
+	/// them there makes the member.
+	fn is_new(&self, person: Person, at: usize) -> bool {
+		!each(self.case.changes[at].below & self.held).any(|at| self.named(at) == Some(person))
+	}
+
 	/// What role a change needs of its author, who is `person`; `None` where no role will do.
 	fn need(&self, at: usize, person: Person) -> Option<Role> {
 		let change = &self.case.changes[at];
@@ -324,14 +344,15 @@ impl<'a> Reckoning<'a> {
 		match change.act {
 			Act::Found { .. } | Act::Group(_) => None,
 			Act::Invite(key, _) => {
-				// Whoever invites makes the member: nothing below names them as one already.
-				let new = !each(change.below & self.held)
-					.any(|at| self.given(at).is_some_and(|(to, _)| to == key.owner()));
+				let new = self.is_new(key.owner(), at);
 				(new || key.owner() == person).then_some(Role::Admin)
 			}
 			Act::List(key, owner) => (owner == person
 				&& (key != Key::Agent || self.allows_agents(at)))
 			.then_some(Role::Viewer),
+			Act::ListAsNew(_, owner) => {
+				(owner == person || self.is_new(owner, at)).then_some(Role::Admin)
+			}
 			Act::Revoke(key) => (key == change.author || self.owner(key, at) == Some(person))
 				.then_some(Role::Viewer),
 			Act::Pass => Some(Role::Viewer),
