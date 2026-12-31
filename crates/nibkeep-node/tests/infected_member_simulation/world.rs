@@ -339,6 +339,9 @@ fn make(folder: &Path) -> Facts {
 		people: [ada_record, ben_record, cleo_record],
 		in_group: [ada_in_group, dan_record],
 		group_record,
-		at,
+		// Later than the clock of any computer that runs this. A library dates by that clock
+		// too, as what it writes before it decides again when a group changes, and a run whose
+		// own clock is behind it would find such a change far ahead, and refuse it.
+		at: nibkeep_testkit::millis_at("2100-01-01", 10, 0),
 	}
 }
