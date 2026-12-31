@@ -4,12 +4,16 @@
 use std::collections::BTreeSet;
 
 use nibkeep_base::{ChangeId, Hash, StatementId};
-use nibkeep_log::History as _;
+use nibkeep_crypto::Key;
+use nibkeep_log::{Change, Draft, History as _, Payload, SpaceKeys};
+use nibkeep_model::{Operation, Statement, Value};
 use nibkeep_store::{StoreError, StoredLog};
+use nibkeep_time::Timestamp;
+use nibkeep_versions::{Piece, Recipe};
 
 use crate::blobs::{Device, start};
 use crate::packs::{hand_over, packs, state_falsely};
-use crate::versions::{File, page};
+use crate::versions::{CONTENT, File, page};
 
 impl Device {
 	/// The contents of versions that a purge would leave without a source.
@@ -246,14 +250,8 @@ fn a_recipe_that_names_what_was_purged_goes_for_good() {
 	hand_over(&received, (&phone, &mut stored), |_| true);
 	assert_eq!(recipes(&stored, &made), [true]);
 	assert_eq!(read(&phone, &stored, &versions), all_but(4, &[0, 3]));
-	let let_go = |device: &Device, stored: &mut StoredLog, changes: &[ChangeId]| {
-		let came = (changes.iter().copied().collect(), BTreeSet::new());
-		stored
-			.let_go_of_recipes((&came.0, &came.1), &device.keys)
-			.expect("lets go")
-	};
 	assert_eq!(
-		let_go(&phone, &mut stored, &made),
+		let_go(&phone, &mut stored, [made[0]]),
 		0,
 		"it has no other source"
 	);
@@ -266,7 +264,7 @@ fn a_recipe_that_names_what_was_purged_goes_for_good() {
 	assert_eq!(recipes(&received, &made), [false]);
 	assert_eq!(read(&laptop, &received, &versions), all_but(4, &[0]));
 	hand_over(&received, (&phone, &mut stored), |_| true);
-	assert_eq!(let_go(&phone, &mut stored, &made), 1);
+	assert_eq!(let_go(&phone, &mut stored, [made[0]]), 1);
 	assert_eq!(recipes(&stored, &made), [false]);
 	assert_eq!(read(&phone, &stored, &versions), all_but(4, &[0]));
 
@@ -275,15 +273,134 @@ fn a_recipe_that_names_what_was_purged_goes_for_good() {
 	let mut came = tablet.open();
 	hand_over(&received, (&tablet, &mut came), |_| true);
 	assert!(lacking(&came) > 0);
-	let all: Vec<ChangeId> = came
+	let all: BTreeSet<ChangeId> = came
 		.log()
 		.summaries()
 		.expect("reads")
 		.iter()
 		.map(|it| it.id)
 		.collect();
-	assert!(let_go(&tablet, &mut came, &all) > 0);
+	assert!(let_go(&tablet, &mut came, all) > 0);
 	assert_eq!(read(&tablet, &came, &versions), all_but(4, &[0]));
+}
+
+/// The changes that came, or were read now, may leave a recipe that nothing can come of: how
+/// many a device lets go of.
+fn let_go(
+	device: &Device,
+	stored: &mut StoredLog,
+	changes: impl Into<BTreeSet<ChangeId>>,
+) -> usize {
+	stored
+		.let_go_of_recipes((&changes.into(), &BTreeSet::new()), &device.keys)
+		.expect("lets go")
+}
+
+/// A version that came before the space key it was sealed with stops nothing, and its recipe is
+/// judged once the key came.
+#[test]
+fn a_recipe_under_a_key_that_came_later_goes_once_the_change_is_read() {
+	let mut phone = Device::new("purges later key, one");
+	let mut stored = phone.open();
+	let (mut file, mut versions, statements) = edited(&mut phone, &mut stored, 3);
+	let mut laptop = phone.another("purges later key, another");
+	let mut received = laptop.open();
+	hand_over(&stored, (&laptop, &mut received), |_| true);
+	// The laptop saves a version under a new key while the phone purges what it is read from.
+	laptop.keys.insert(7, Key::generate(&mut laptop.rng));
+	versions.push(versions[2].replace("Line 200 of", "Row 200 of"));
+	laptop.save(&mut received, &mut file, versions[3].as_bytes());
+	let made = changes(&received, &[file.newest.expect("it was saved").1]);
+	let contents = [hash(&versions[0])];
+	phone.give_sources(&mut stored, &statements[..1], &contents);
+	phone.purge(&mut stored, &statements[..1], &contents);
+	hand_over(&received, (&phone, &mut stored), |_| true);
+	assert_eq!(let_go(&phone, &mut stored, [made[0]]), 0, "nobody can tell");
+	assert_eq!(recipes(&stored, &made), [true]);
+
+	// A copy of the version sealed whole comes, and then the key of both.
+	let mut tablet = laptop.another("purges later key, a third");
+	let mut whole = tablet.open();
+	tablet.import(&mut whole, versions[3].as_bytes());
+	hand_over(&whole, (&phone, &mut stored), |_| true);
+	phone.keys = laptop.keys.clone();
+	let read_now = stored.open_changes(&phone.keys).expect("opens them");
+	let known_now = stored.open_blob_keys(&phone.keys).expect("opens them");
+	assert_eq!(read_now, BTreeSet::from([made[0]]));
+	assert_eq!(known_now, BTreeSet::from([hash(&versions[3])]));
+	assert_eq!(let_go(&phone, &mut stored, read_now), 1);
+	assert_eq!(recipes(&stored, &made), [false]);
+	assert_eq!(lacking(&stored), 0, "it needs it from nobody");
+	assert_eq!(read(&phone, &stored, &versions), all_but(4, &[0]));
+}
+
+/// A change that nobody can read, as its key is nobody's or its payload is none, stops neither
+/// the purge of a change that it builds on, nor its own, nor what a replica does after one.
+#[test]
+fn a_change_that_nobody_can_read_stops_no_purge() {
+	for fits in [true, false] {
+		let mut phone = Device::new(&format!("purges unreadable {fits}"));
+		let mut stored = phone.open();
+		let (file, versions, statements) = edited(&mut phone, &mut stored, 5);
+		let known = phone.keys.clone();
+		let others = SpaceKeys::new(7, Key::generate(&mut phone.rng));
+		let id = phone.rng.statement_id();
+		let value = Value::content_of(Hash::of(b"x"), 1);
+		let payload = Payload {
+			operations: vec![Operation::assert(Statement::new(
+				id,
+				file.entity,
+				CONTENT,
+				value,
+			))],
+			..Payload::default()
+		};
+		let made = changes(&stored, &statements);
+		let whole = Piece::Taken {
+			content: 0,
+			start: 0,
+			length: 1,
+		};
+		let recipe = Recipe::new(&[hash(&versions[4])], [whole]).expect("is one");
+		let mut draft = Draft::new([made[4]], Timestamp::new(start() + 1_000, 0), payload);
+		draft.recipe = Some(nibkeep_base::cbor::to_vec(&recipe));
+		if !fits {
+			// Its header tells of a secret that the payload does not hold.
+			draft.record_keys.insert(id, Hash::of(b"no key"));
+		}
+		let keys = if fits { &others } else { &known };
+		let unreadable = Change::create(phone.space, keys, &phone.author, &draft, &mut phone.rng);
+		let mut parcels = vec![unreadable];
+		for (later, purged) in [made[0], parcels[0].id()].into_iter().enumerate() {
+			let on = parcels.last().expect("has one").id();
+			let at = Timestamp::new(start() + 2_000 + later as u64, 0);
+			let mut draft = Draft::new([on], at, Payload::default());
+			draft.purges.changes.insert(purged);
+			let author = &phone.author;
+			parcels.push(Change::create(
+				phone.space,
+				&known,
+				author,
+				&draft,
+				&mut phone.rng,
+			));
+		}
+		for parcel in &parcels {
+			if let Some(going) = stored.going_with(parcel, &phone.keys).expect("reads") {
+				stored.left_by(&going, &phone.keys).expect("reads");
+				let packs = stored.packs_before(parcel.id(), &phone.keys);
+				assert_eq!(packs.expect("reads"), BTreeSet::new());
+			}
+			(stored.receive(parcel, &phone.keys, start() + 9_000)).expect("takes it");
+			let packs = stored.packs_before(parcel.id(), &phone.keys);
+			assert_eq!(packs.expect("reads"), BTreeSet::new());
+			let_go(&phone, &mut stored, [parcel.id()]);
+			assert_eq!(stored.stale_packs().expect("reads"), []);
+		}
+		for stored in phone.now_and_later(stored) {
+			assert!(read(&phone, &stored, &versions).contains(&4));
+		}
+	}
 }
 
 #[test]

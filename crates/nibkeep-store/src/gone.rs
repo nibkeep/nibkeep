@@ -8,7 +8,7 @@ use std::marker::PhantomData;
 
 use nibkeep_base::{EntityId, StatementId};
 use nibkeep_files::{Changes, Notes, Start, Touched};
-use nibkeep_log::{ChangeId, History as _, Log, Status};
+use nibkeep_log::{ChangeId, History as _, Log, LogError, Payload, SpaceKeys, Status};
 use nibkeep_model::Operation;
 use nibkeep_model::storage::Statements as _;
 
@@ -32,6 +32,20 @@ pub struct LogChanges<'a, E = StoreError> {
 struct Again {
 	statements: BTreeMap<StatementId, ChangeId>,
 	retractions: BTreeMap<StatementId, ChangeId>,
+}
+
+/// What a change says: nothing where the replica lacks its payload or cannot read it, as no
+/// key here opens it, or what opens has not the form of a payload. Whoever wrote the change can
+/// make it so, or it came before its key, and that is to stop nothing.
+pub(crate) fn said_by(
+	log: &Log<StateFile, LogFile>,
+	change: ChangeId,
+	keys: &SpaceKeys,
+) -> Result<Option<Payload>, StoreError> {
+	match log.payload(change, keys) {
+		Err(LogError::UnknownEpoch(_) | LogError::Decryption | LogError::Operations(_)) => Ok(None),
+		said => Ok(said?),
+	}
 }
 
 impl<E> std::fmt::Debug for LogChanges<'_, E> {
@@ -70,7 +84,7 @@ impl<'a, E: From<StoreError>> LogChanges<'a, E> {
 		let is_purge = (self.log.change(purge)?).is_some_and(|change| !change.purges().is_empty());
 		if is_purge
 			&& let Some(keys) = self.log.history().known_keys()
-			&& let Some(payload) = self.log.payload(purge, &keys)?
+			&& let Some(payload) = said_by(self.log, purge, &keys)?
 		{
 			// By the IDs that the statements go by in the state.
 			let storage = self.log.state().storage();

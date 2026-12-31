@@ -19,7 +19,7 @@ use super::packs::{By, Which, proves};
 use super::versions::MOST_PROVEN;
 use crate::StoreError;
 use crate::file::Writes;
-use crate::gone::LogChanges;
+use crate::gone::{LogChanges, said_by};
 use crate::state_file::Listed;
 
 /// What goes with purges, of what versions of files are read from ([`StoredLog::going`],
@@ -207,7 +207,7 @@ impl StoredLog {
 		let mut candidates = BTreeSet::new();
 		for change in &going.changes {
 			if self.recipe_with(*change.hash(), keys)?.is_some() {
-				let payload = self.log.payload(*change, keys)?;
+				let payload = said_by(&self.log, *change, keys)?;
 				let operations = payload.iter().flat_map(Payload::all_operations);
 				candidates.extend(operations.filter_map(|operation| match operation {
 					Operation::Assert { statement, .. } => statement.value.as_content(),

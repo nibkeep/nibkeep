@@ -805,8 +805,12 @@ impl Library {
 			.spaces
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
-		open.stored.open_changes(&open.keys)?;
-		open.stored.open_blob_keys(&open.keys)?;
+		let read = open.stored.open_changes(&open.keys)?;
+		let contents = open.stored.open_blob_keys(&open.keys)?;
+		// What recipes are of, and what is sealed whole, is known only now, and so whether
+		// anything can come of them.
+		open.stored
+			.let_go_of_recipes((&read, &contents), &open.keys)?;
 		self.read_again(space)?;
 		Ok(())
 	}

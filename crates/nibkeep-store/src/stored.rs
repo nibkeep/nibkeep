@@ -14,8 +14,8 @@ use nibkeep_crypto::rand_core::{CryptoRng, UnwrapErr};
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, SigningKey, seal_blob, seal_compressed_blob};
 use nibkeep_files::Touched;
 use nibkeep_log::{
-	BlobKey, ChangeId, History, Kept, KeyOf, Kind, Log, LogError, Parcel, Payload, RULES, Received,
-	SaidOfBlob, SealedPayload, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
+	BlobKey, ChangeId, Claim, History, Kept, KeyOf, Kind, Log, LogError, Parcel, Payload, RULES,
+	Received, SaidOfBlob, SealedPayload, SpaceKeys, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_model::storage::Statements as _;
 use nibkeep_model::{FieldName, Operation, TypeName, Value, fields};
@@ -945,12 +945,12 @@ impl StoredLog {
 
 	/// Applies the changes that `keys` let the log read now, as [`Log::open_changes`] does,
 	/// for example after the replica received an older space key, and saves what they
-	/// changed.
+	/// changed. Returns those changes.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the state file cannot be written.
-	pub fn open_changes(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+	pub fn open_changes(&mut self, keys: &SpaceKeys) -> Result<BTreeSet<ChangeId>, StoreError> {
 		self.check_not_in_batch()?;
 		self.changing(keys, |stored| {
 			let opened = stored.log.open_changes(keys);
@@ -960,7 +960,7 @@ impl StoredLog {
 			// what the governing changes read now set aside or brought back.
 			let purged_blobs = stored.save_destroyed(&mut Writes::default(), &applied, keys)?;
 			stored.remove_blob_files(&purged_blobs);
-			Ok(())
+			Ok(applied.iter().map(|(change, _)| *change).collect())
 		})
 	}
 
@@ -3108,16 +3108,23 @@ impl StoredLog {
 
 	/// Opens the wrapped blob keys that `keys` allow, as [`Log::open_blob_keys`] does, for
 	/// example after the replica received an older space key, and removes from the disk
-	/// those that turned out to be bad.
+	/// those that turned out to be bad. Returns the contents that those it opened say.
 	///
 	/// # Errors
 	///
-	/// Returns an error if saving fails.
-	pub fn open_blob_keys(&mut self, keys: &SpaceKeys) -> Result<(), StoreError> {
+	/// Returns an error if the files cannot be read or saving fails.
+	pub fn open_blob_keys(&mut self, keys: &SpaceKeys) -> Result<BTreeSet<Hash>, StoreError> {
 		self.apart(keys, |stored| {
+			let unopened = stored.log.history().blobs_claimed(Claim::Unopened)?;
 			let opened = stored.log.open_blob_keys(keys);
 			logged(&mut stored.log, opened)?;
-			stored.save(&Writes::default(), false, keys)
+			stored.save(&Writes::default(), false, keys)?;
+			let mut contents = BTreeSet::new();
+			for sealed in unopened {
+				let key = stored.log.blob_key_as(&sealed, false, keys)?;
+				contents.extend(key.map(|key| key.content));
+			}
+			Ok(contents)
 		})
 	}
 

@@ -8,20 +8,24 @@
 use std::collections::BTreeSet;
 use std::time::Duration;
 
-use nibkeep_base::{ChangeId, Hash, MailboxId};
+use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, StatementId};
+use nibkeep_crypto::Key;
+use nibkeep_log::{Change, Draft, Parcel, Payload, SpaceKeys};
+use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value};
 use nibkeep_net::testing::TestMailbox;
 use nibkeep_node::mailbox::{MailboxSession, MailboxState, Order};
 use nibkeep_node::{
-	DEFAULT_KEPT, DeviceRole, MailboxSyncedWith, NetworkOptions, Syncing, mailbox_state,
+	DEFAULT_KEPT, DeviceRole, MailboxSyncedWith, NetworkOptions, Syncing, Unlocker, mailbox_state,
 };
 use nibkeep_relay::mailbox::{MailboxStore, Settings};
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_std::CONTENT;
-use nibkeep_sync::{Holder as _, Holding};
+use nibkeep_sync::{Holder as _, Holding, Peer};
 use nibkeep_testkit::TestRng;
+use nibkeep_time::Timestamp;
 
 use crate::common::devices::{Devices, bytes};
-use crate::common::{now, plant_blob_key};
+use crate::common::{now, own_key, plant_blob_key, replica_keys, this_day};
 use crate::mailboxes::{mailbox_link, open, through_mailboxes};
 use crate::packs::edit;
 use crate::versions::File;
@@ -527,4 +531,135 @@ fn a_version_made_offline_from_what_goes_stops_the_release() {
 	assert_eq!(file.held_on(&person.devices, phone), every);
 	let made = Hash::of(offline.versions.last().expect("has one"));
 	assert!(person.devices.holds(phone, &made));
+}
+
+/// A change with a recipe under a space key that nobody has, or a purge of the tablet's own
+/// change that builds on one: what an infected tablet writes.
+struct Unreadable {
+	change: Parcel,
+	purge: Parcel,
+}
+
+impl Unreadable {
+	/// Has the infected tablet write them in the personal space about `entity`, whose value the
+	/// change `purged` states.
+	fn new(person: &mut Person, tablet: usize, entity: EntityId, purged: ChangeId) -> Self {
+		let space = person.devices.personal();
+		let folder = &person.devices.folders[tablet];
+		let (replica, keys) = replica_keys(folder, &Unlocker::Passphrase("battery staple"), space);
+		let on = person.known(tablet).0;
+		let at = person.devices.tick();
+		let rng = &mut person.devices.rng;
+		let nobodys = SpaceKeys::new(4242, Key::generate(rng));
+		let value = Value::content_of(Hash::of(b"x"), 1);
+		let statement = Statement::new(StatementId::random(rng), entity, CONTENT, value);
+		let payload = Payload {
+			operations: vec![Operation::assert(statement)],
+			..Payload::default()
+		};
+		let mut draft = Draft::new(on, Timestamp::new(at, 0), payload);
+		draft.recipe = Some(vec![0x80]);
+		let change = Change::create(space, &nobodys, &replica.signing, &draft, rng);
+		let at = Timestamp::new(at + 1, 0);
+		let mut draft = Draft::new([change.id()], at, Payload::default());
+		draft.purges.changes.insert(purged);
+		let purge = Change::create(space, &keys, &replica.signing, &draft, rng);
+		Self { change, purge }
+	}
+}
+
+/// Hands changes to a device as the replica `from` does.
+fn hand(person: &mut Person, (from, to): (usize, usize), changes: &[&Parcel]) {
+	let space = person.devices.personal();
+	let from = Peer::Replica(own_key(&person.devices.libraries[from]).short());
+	let at = person.devices.tick();
+	let now = || at;
+	let mut syncing = Syncing::new(&mut person.devices.libraries[to], &now);
+	for change in changes {
+		let took = syncing.receive_change(space, &from, (*change).clone());
+		assert!(took.expect("takes it"), "it is new");
+	}
+	syncing.finish_space(space, false).expect("finishes");
+}
+
+/// An order that names a change that nobody can read is judged all the same, and keeps no other
+/// order from being judged: that of what versions still need is cancelled.
+#[test]
+fn an_order_about_a_change_that_nobody_can_read_keeps_no_other_from_being_judged() {
+	let name = "releases, unreadable";
+	let (mut person, mut file) = packed(name, &["laptop", "tablet"], 4_500, DEFAULT_KEPT);
+	let (laptop, tablet) = (1, 2);
+	person.sync(0);
+	edit(&mut person.devices, &mut file, VERSIONS + 5);
+	for device in [0, laptop, tablet] {
+		person.sync(device);
+	}
+	let log = person.devices.personal();
+	let named: BTreeSet<ChangeId> = (person.state(tablet).orders.into_iter())
+		.flat_map(|open| match open.order {
+			Order::ReleaseRecipes { changes, .. } => changes,
+			_ => Vec::new(),
+		})
+		.collect();
+	let (mut needed, _) = person.known(laptop);
+	needed.retain(|change| !named.contains(change));
+	let made = Unreadable::new(&mut person, tablet, file.entity, needed[0]);
+	for to in [tablet, laptop] {
+		hand(&mut person, (tablet, to), &[&made.change]);
+	}
+	person.sync(tablet);
+	let unreadable = vec![made.change.id()];
+	for changes in [unreadable, needed] {
+		let order = Order::ReleaseRecipes { log, changes };
+		assert!(person.order(tablet, &order).is_some());
+	}
+	assert_eq!(person.sync(laptop).upkeep.cancelled.len(), 2);
+	person.sync(0);
+	person.devices.advance(WAIT);
+	person.sync(0);
+	let phone = person.newcomer();
+	let every: Vec<usize> = (0..file.versions.len()).collect();
+	assert_eq!(file.held_on(&person.devices, phone), every);
+}
+
+/// A purge that builds on a change that nobody can read stops no sync with a mailbox, nor the
+/// orders that follow from a purge.
+#[test]
+fn a_purge_on_a_change_that_nobody_can_read_stops_no_sync_with_a_mailbox() {
+	let mut person = Person::new(
+		"releases, unreadable purge",
+		&["laptop", "tablet"],
+		DEFAULT_KEPT,
+	);
+	let (laptop, tablet) = (1, 2);
+	let space = person.devices.personal();
+	let title = FieldName::from_static("local.title");
+	let note = |person: &mut Person, device: usize| {
+		let at = person.devices.tick();
+		let values = vec![(title.clone(), Value::Text("a note".to_owned()))];
+		let types = [TypeName::from_static("local.note")];
+		let (libraries, rng) = (&mut person.devices.libraries, &mut person.devices.rng);
+		let made = libraries[device].create_entity(space, &types, values, at, rng);
+		made.expect("creates")
+	};
+	let before: BTreeSet<ChangeId> = person.known(tablet).0.into_iter().collect();
+	let gone = note(&mut person, tablet);
+	let (known, _) = person.known(tablet);
+	let purged = (known.iter()).find(|change| !before.contains(change));
+	let made = Unreadable::new(&mut person, tablet, gone, *purged.expect("made the note"));
+	for device in [tablet, 0, laptop] {
+		person.sync(device);
+	}
+	for to in [tablet, laptop, 0] {
+		hand(&mut person, (tablet, to), &[&made.change, &made.purge]);
+	}
+	for _ in 0..3 {
+		let new = note(&mut person, 0);
+		person.sync(0);
+		person.sync(laptop);
+		let library = &person.devices.libraries[laptop];
+		let came = library.entity(space, new, this_day()).expect("reads");
+		assert!(came.is_some(), "the laptop has what the NAS wrote");
+		person.devices.advance(DAY);
+	}
 }

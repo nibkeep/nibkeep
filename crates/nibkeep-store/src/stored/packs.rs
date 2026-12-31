@@ -22,7 +22,7 @@ use super::versions::{ContentReader, Text, With, stated_length};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
 use crate::file::{PackRow, Settled, Writes};
-use crate::gone::LogChanges;
+use crate::gone::{LogChanges, said_by};
 use crate::state_file::Listed;
 
 /// The most that is hashed to read one pack back, and to make one, which holds no more than
@@ -876,7 +876,7 @@ impl StoredLog {
 		change: Hash,
 		keys: &SpaceKeys,
 	) -> Result<Vec<(StatementId, Hash)>, StoreError> {
-		let payload = self.log.payload(ChangeId::from_hash(change), keys)?;
+		let payload = said_by(&self.log, ChangeId::from_hash(change), keys)?;
 		let mut stated = Vec::new();
 		for operation in payload.into_iter().flat_map(|payload| payload.operations) {
 			if let Operation::Assert { statement, .. } = operation

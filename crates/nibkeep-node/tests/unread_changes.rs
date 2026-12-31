@@ -1,25 +1,27 @@
 //! Changes that a device cannot read. One that governs and comes without its payload keeps
 //! nobody from being revoked or removed: a listing, a revocation and a change of roles build on
 //! no such change, nor on what builds on one (`docs/spec/log.md`, section 8), and still count.
+//! And one that comes before its space key stops no sync.
 
 use std::collections::BTreeSet;
 use std::path::Path;
 
-use nibkeep_base::{EntityId, SpaceId, StatementId};
+use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::{DecryptionKey, SigningKey, VerifyingKey};
 use nibkeep_governance::{Listing, SpaceReplica, device_record, list_replica, replica_record};
 use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload};
-use nibkeep_model::{Operation, Statement, Value, fields};
+use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_node::{Library, MemberRole, Syncing, Unlocker};
 use nibkeep_sync::{Holder as _, Holding, Peer};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, noise};
 use nibkeep_time::Timestamp;
 
+use crate::common::devices::Devices;
 use crate::common::in_process::settle;
 use crate::common::infected::{MadeUp, sync_infected};
 use crate::common::{
-	invite_member, listed_there, now, own_key, pair_device, replica_keys, sync_in_memory,
-	user_library,
+	invite_member, listed_there, now, own_key, own_record, pair_device, replica_keys,
+	sync_in_memory, user_library,
 };
 
 const UNLOCKER: Unlocker<'static> = Unlocker::Passphrase("battery staple");
@@ -435,5 +437,59 @@ fn a_device_added_after_a_change_without_its_payload_removes_its_author() {
 				"on {device}"
 			);
 		}
+	}
+}
+
+/// A purge, then a version of a file saved under a new space key before anything synced: the
+/// other device gets the key only as the sync ends, which still ends well, and with the version.
+#[test]
+fn a_version_saved_under_a_new_space_key_comes_with_the_first_sync() {
+	let name = "unread version";
+	let mut devices = Devices::new(name, false);
+	let phone = devices.pair("phone", None);
+	let old = devices.pair("old phone", None);
+	let personal = devices.personal();
+	let (file, _) = devices.add(0, "map.bin", &noise("a map", 30_000));
+	let at = devices.tick();
+	let title = FieldName::from_static("local.title");
+	let values = vec![(title.clone(), Value::Text("a note".to_owned()))];
+	let types = [TypeName::from_static("local.note")];
+	let (libraries, rng) = (&mut devices.libraries, &mut devices.rng);
+	let note = libraries[0].create_entity(personal, &types, values, at, rng);
+	let note = note.expect("creates");
+	let at = devices.tick();
+	devices.libraries[0]
+		.purge(personal, note, &title, None, at, &mut devices.rng)
+		.expect("purges");
+	for with in [phone, old, phone] {
+		devices.sync(0, with);
+	}
+	let out =
+		nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), &format!("{name}, out"));
+	let at = devices.tick();
+	let checkout = devices.libraries[0]
+		.checkout(personal, file, &out, at, &mut devices.rng)
+		.expect("checks out");
+
+	let revoked = own_record(&devices.libraries[old]);
+	let at = devices.tick();
+	(devices.libraries[0])
+		.revoke(&[revoked], at, &mut devices.rng)
+		.expect("revokes");
+	for turn in 0..3 {
+		let mut content = std::fs::read(&checkout.path).expect("reads");
+		content[turn * 10..turn * 10 + 5].copy_from_slice(b"hello");
+		std::fs::write(&checkout.path, &content).expect("writes");
+		let at = devices.tick();
+		devices.libraries[0]
+			.record_edits(personal, checkout.checkout, false, at, &mut devices.rng)
+			.expect("records");
+		// Both ends of the sync say that it went well.
+		devices.sync(0, phone);
+		if turn == 0 {
+			// The key came as that sync ended, and what it opens with it.
+			devices.sync(0, phone);
+		}
+		assert!(devices.holds(phone, &Hash::of(&content)), "version {turn}");
 	}
 }

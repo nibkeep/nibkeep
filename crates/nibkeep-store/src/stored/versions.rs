@@ -12,7 +12,7 @@ use std::path::PathBuf;
 use nibkeep_base::{EntityId, Hash, StatementId, cbor};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{BlobBlocks, BlobReader, Key, compress, seal_compressed_blob};
-use nibkeep_log::{BlobKey, ChangeId, KeyOf, LogError, SpaceKeys};
+use nibkeep_log::{BlobKey, ChangeId, KeyOf, SpaceKeys};
 use nibkeep_model::storage::{Recorded, Statements as _};
 use nibkeep_model::{FieldName, Operation, Value};
 use nibkeep_versions::{Base, Compared, Recipe, RecipeReader, compare};
@@ -21,6 +21,7 @@ use super::packs::{proves, reads_whole};
 use super::{Going, StoredLog, opens};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
+use crate::gone::said_by;
 use crate::small::SmallBlob;
 
 /// How much new text a recipe holds itself: more goes into a blob of its own, so that the log
@@ -404,10 +405,8 @@ impl StoredLog {
 			let Some(recipe) = self.recipe_with(*change.hash(), keys)? else {
 				continue;
 			};
-			let payload = match self.log.payload(change, keys) {
-				Ok(Some(payload)) => payload,
-				Err(LogError::Storage) => return Err(LogError::Storage.into()),
-				Ok(None) | Err(_) => continue,
+			let Some(payload) = said_by(&self.log, change, keys)? else {
+				continue;
 			};
 			let mut current = false;
 			for operation in &payload.operations {
