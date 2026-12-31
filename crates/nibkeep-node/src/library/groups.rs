@@ -492,7 +492,7 @@ impl Library {
 		let results = [
 			self.take_group_keys(rng),
 			self.take_group_entries(wall_millis, rng),
-			self.follow_all_groups(),
+			self.follow_all_groups(wall_millis),
 			self.anchor_all_groups(wall_millis, rng),
 			self.give_group_entries(wall_millis, rng),
 			self.settle_direct(wall_millis, rng),
@@ -502,18 +502,23 @@ impl Library {
 
 	/// Follows the groups of every space it holds, as its copies of their logs say: done when
 	/// the library opens, before it takes or makes changes, and after each sync.
-	pub(crate) fn follow_all_groups(&mut self) -> Result<(), NodeError> {
+	pub(crate) fn follow_all_groups(&mut self, wall_millis: u64) -> Result<(), NodeError> {
 		let spaces: Vec<SpaceId> = self.spaces.keys().copied().collect();
 		for space in spaces {
-			self.follow_groups(space)?;
+			self.follow_groups(space, wall_millis)?;
 		}
 		Ok(())
 	}
 
 	/// Follows the groups that a space's governing changes add, and those inside them at every
 	/// level, as this replica's copies of their logs say; a group whose log it lacks is
-	/// followed with nothing. The personal space has none.
-	pub(super) fn follow_groups(&mut self, space: SpaceId) -> Result<(), NodeError> {
+	/// followed with nothing. The personal space has none. What it writes before the changes
+	/// that count change has the time `wall_millis`, as the caller's own changes do.
+	pub(super) fn follow_groups(
+		&mut self,
+		space: SpaceId,
+		wall_millis: u64,
+	) -> Result<(), NodeError> {
 		if space == self.info.personal {
 			return Ok(());
 		}
@@ -528,8 +533,7 @@ impl Library {
 			}
 		}
 		if (self.space(space)?.stored.log()).would_decide_again(&followed) {
-			let now = self.wall.get();
-			self.ready_for_set_aside_purges(space, now, &mut UnwrapErr(SysRng));
+			self.ready_for_set_aside_purges(space, wall_millis, &mut UnwrapErr(SysRng));
 		}
 		let open = self
 			.spaces
@@ -555,7 +559,7 @@ impl Library {
 				continue;
 			}
 			if self.inner_groups(space)?.contains(&group) {
-				self.follow_groups(space)?;
+				self.follow_groups(space, wall_millis)?;
 				self.anchor_groups(space, wall_millis, rng)?;
 				if self.check_not_revoked(space).is_ok() && !self.writes_with_a_safe_key(space)? {
 					self.after_departure(space, wall_millis, rng);

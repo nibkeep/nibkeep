@@ -144,7 +144,8 @@ pub struct Library {
 	pub(crate) in_use: Option<in_use::InUse>,
 	/// The latest wall clock time, in milliseconds, that the library was given: the
 	/// computer's when it opened, and each one that a change or a sync was given since. What a
-	/// claim to the admin role gives now depends on it.
+	/// claim to the admin role gives now depends on it. It never dates a change: a clock that
+	/// was ahead stays in it until the library closes.
 	pub(crate) wall: std::cell::Cell<u64>,
 	/// For each space, the state mark and the wall clock at which this replica last brought
 	/// its account of the space up to date ([`accounts`]).
@@ -745,17 +746,17 @@ impl Library {
 				&mut nibkeep_crypto::rand_core::UnwrapErr(getrandom::SysRng),
 			);
 		}
-		let _ = self.follow_all_groups();
+		let _ = self.follow_all_groups(now);
 		// An update may have changed the rules of which changes count: each space that follows
 		// its groups decides by them, whatever keeps another from it.
 		if !outdated.is_empty() {
 			for space in outdated {
-				if self.follow_groups(space).is_ok() {
+				if self.follow_groups(space, now).is_ok() {
 					let _ = self.decide_again(space);
 				}
 			}
 			// What the groups agreed to was decided again too.
-			let _ = self.follow_all_groups();
+			let _ = self.follow_all_groups(now);
 		}
 		let _ = self.expect_roots_from_groups();
 		self.choose_writing_keys()?;

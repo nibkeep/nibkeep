@@ -799,7 +799,7 @@ impl Library {
 			}
 			// And the logs of the groups that those spaces add, which they follow.
 			self.take_group_keys(rng)?;
-			let _ = self.follow_all_groups();
+			let _ = self.follow_all_groups(now());
 			let mut others = Vec::new();
 			for space in self.spaces() {
 				if !taken_in.contains(&space) || !self.inner_groups(space)?.is_empty() {
@@ -812,7 +812,7 @@ impl Library {
 			}
 			taken_in.extend(others.iter().copied());
 			let taken = self.take_in_source((source, code), &others, now)?;
-			let _ = self.follow_all_groups();
+			let _ = self.follow_all_groups(now());
 			let mut keys = 0;
 			for &space in &others {
 				keys += self.take_keys_of_codes(space, &recovery_key, &opening, rng)?;
@@ -1012,7 +1012,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let _ = self.follow_all_groups();
+		let _ = self.follow_all_groups(wall_millis);
 		let own = self.replica.signing.verifying_key();
 		for &space in spaces {
 			let root = {

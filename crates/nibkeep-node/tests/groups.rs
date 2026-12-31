@@ -12,15 +12,18 @@
 
 use std::path::Path;
 
+use crate::common::devices::bytes;
+use crate::common::infected::parcels;
 use crate::common::{
 	LOGIN, forge, invite_member, login_type, now, own_key, pair_device, replica_folder,
 	replica_keys, sync_in_memory, user_library,
 };
-use nibkeep_base::{EntityId, SpaceId};
+use nibkeep_base::{EntityId, Hash, SpaceId};
 use nibkeep_crypto::{KeyId, PassphraseParams};
 use nibkeep_governance::{GroupRef, add_group, replica_record};
 use nibkeep_model::{FieldName, Name, TypeName, Value};
 use nibkeep_node::{Library, MemberRole, NewProtection, NodeError, Replica, Syncing, Unlocker};
+use nibkeep_std::CONTENT;
 use nibkeep_sync::Holder as _;
 use nibkeep_testkit::TestRng;
 
@@ -1078,6 +1081,74 @@ fn a_revoked_device_stays_out_of_a_space_that_its_person_leaves() {
 	sync_rounds(&mut mona, &mut sam, after + 1_000, 1);
 	assert!(!shares(&mut mona, &key));
 	assert!(shares(&mut mona, &own_key(&sam)));
+}
+
+/// What a library writes before it follows a group's new changes, so that a purge that comes to
+/// count takes no other version, has the time that the change in the group was made at, not a
+/// later one that the computer's clock said before it was put right.
+#[test]
+fn what_following_a_group_writes_has_the_time_of_the_change() {
+	const HOUR: u64 = 60 * 60 * 1000;
+	let mut rng = TestRng::new("a clock put right");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	// A file in the family with versions that are read from each other.
+	let folder = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "a clock put right");
+	let path = folder.join("song.bin");
+	let mut song = bytes(1, 100_000);
+	let first = Hash::of(&song);
+	std::fs::write(&path, &song).expect("writes");
+	let at = families.at;
+	let mona = &mut families.mona;
+	let file = (mona.add_file(family, &path, at, &mut rng).expect("adds")).file;
+	let out = nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), "a clock, checked out");
+	let checked_out = (mona.checkout(family, file, &out, at + 1, &mut rng)).expect("checks out");
+	for version in 2..6 {
+		song.splice(50_000..50_000, *b"a new line");
+		std::fs::write(&checked_out.path, &song).expect("edits");
+		(mona.record_edits(family, checked_out.checkout, false, at + version, &mut rng))
+			.expect("records");
+	}
+	families.at += 1_000;
+	families.sync_all(3);
+	// Mona removes Sam from the household. He purges the first version before he knows, and
+	// Gran, who does not know either, passes it on.
+	let sam = (families.mona.find_member(household, "Sam")).expect("a member");
+	let at = families.at;
+	(families.mona.remove_member(household, sam, at, &mut rng)).expect("removes");
+	let first = Value::content(first);
+	(families
+		.sam
+		.purge(family, file, &CONTENT, Some(&first), at, &mut rng))
+	.expect("purges");
+	families.at = sync_rounds(&mut families.sam, &mut families.gran, at + 1_000, 1);
+	families.at = sync_rounds(&mut families.mona, &mut families.gran, families.at, 2);
+	let set_aside = families.mona.set_aside_in(family).expect("lists");
+	assert!(!set_aside.is_empty(), "the purge");
+	// The computer's clock is ahead as a sync begins, and is then put right.
+	let ahead = families.at + HOUR;
+	drop(Syncing::new(&mut families.mona, &|| ahead));
+	let own = own_key(&families.mona).id();
+	let written = |mona: &mut Library| {
+		let parcels = parcels(mona, family, ahead);
+		(parcels.iter().map(|parcel| &parcel.change))
+			.filter(|change| change.author() == own)
+			.map(|change| change.timestamp().millis())
+			.collect::<Vec<u64>>()
+	};
+	let before = written(&mut families.mona).len();
+	let mut fred = user_library("Fred", "desktop", &mut rng);
+	let at = families.at + 1_000;
+	invite_member(
+		&mut families.mona,
+		(household, MemberRole::Editor),
+		&mut fred,
+		at,
+	);
+	let after = written(&mut families.mona);
+	assert!(after.len() > before, "it writes in the family");
+	let latest = after.into_iter().max().expect("it wrote");
+	assert!(latest < at + HOUR / 2, "{} ms ahead", latest - at);
 }
 
 /// The unlocker of the tests' libraries.
