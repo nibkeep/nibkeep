@@ -446,10 +446,44 @@ impl<'a> Reckoning<'a> {
 		)
 	}
 
-	/// Whether a change comes before another, where each ends the other's author, or both wait
-	/// for each other in a longer ring.
-	pub(super) fn comes_first(&self, at: usize, other: usize) -> bool {
-		self.rank(at) < self.rank(other)
+	/// Whether a change counts though another ends its author, as it counted before anything said
+	/// whether that one does: that one is among changes that wait for each other in a ring, or
+	/// waits for such, and one of the ring comes later than this change.
+	pub(super) fn counts_first(&self, at: usize, other: usize) -> bool {
+		let waited_for_by = |waiting: Set| {
+			each(self.held & !self.never)
+				.filter(|&on| each(waiting).any(|at| self.waits_for(at, on)))
+				.fold(0, |set: Set, on| set | (1 << on))
+		};
+		let all_from = |first: Set| {
+			let (mut reached, mut further) = (0, first);
+			while further != reached {
+				reached = further;
+				further |= waited_for_by(reached);
+			}
+			reached
+		};
+		each(all_from(1 << other))
+			.filter(|&waiting| self.rank(at) < self.rank(waiting))
+			.any(|waiting| holds(all_from(waited_for_by(1 << waiting)), waiting))
+	}
+
+	/// Whether it depends on change `on` whether change `at` counts: `on` ends its author, or
+	/// gives them the key, the code or the role that `at` was written with.
+	fn waits_for(&self, at: usize, on: usize) -> bool {
+		let (change, giving) = (&self.case.changes[at], &self.case.changes[on]);
+		let knows = if self.case.members() {
+			self.case.builds_on(at, on)
+		} else {
+			on < at
+		};
+		let names =
+			matches!(change.act, Act::ListByCode(person) if giving.act == Act::NameCode(person));
+		self.ends(on, at)
+			|| (knows
+				&& (names
+					|| (self.listed(on)).is_some_and(|(key, _)| key == change.author)
+					|| (self.given(on)).is_some_and(|(to, _)| self.author(at) == Some(to))))
 	}
 
 	/// Those whom a change ends, if it ends any but its author: a person whose role it lowers,
@@ -513,9 +547,10 @@ impl<'a> Reckoning<'a> {
 		self.lowers(by, at)
 	}
 
+	/// How a key comes among others: by how and when it was listed, one that was not last.
 	fn key_first(&self, key: Key) -> (bool, Option<Added>) {
 		let added = self.added[key as usize];
-		(added.is_some_and(|(through_code, _)| through_code), added)
+		(added.is_none(), added)
 	}
 
 	/// Whether something else than its code lists the author of a change.
@@ -568,16 +603,17 @@ impl<'a> Reckoning<'a> {
 			&& roles.iter().all(|role| *role != Role::Admin)
 	}
 
-	/// Whether a change that does not count would have left the space without an admin when it
-	/// was refused: together with the counting changes, or those of them that it builds on, and
-	/// any of the others that could have counted then.
+	/// Whether a change that does not count would have taken the last admin when it was refused:
+	/// from the counting changes, or those of them that it builds on, with any of the others
+	/// that could have counted then.
 	pub(super) fn would_leave_no_admin(&self, at: usize) -> bool {
 		let others = self.held & !self.counting & !self.never & !(1 << at);
-		let below = self.case.changes[at].below | (1 << at);
+		let takes_the_last =
+			|before: Set| !self.leaves_no_admin(before) && self.leaves_no_admin(before | (1 << at));
 		self.given(at).is_some()
 			&& (0..=others).filter(|some| some & !others == 0).any(|some| {
-				let with = self.counting | some | (1 << at);
-				self.leaves_no_admin(with & below) || self.leaves_no_admin(with)
+				let with = self.counting | some;
+				takes_the_last(with & self.case.changes[at].below) || takes_the_last(with)
 			})
 	}
 }

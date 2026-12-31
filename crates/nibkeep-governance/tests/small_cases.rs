@@ -198,12 +198,9 @@ fn check(world: &mut World, case: &Case) -> Result<(), Broken> {
 				return Err((rule, format!("{at} counts of {:?}", set(counting))));
 			}
 			// Of changes that wait for each other, one counts, though another ends its author:
-			// the one that comes first, or one without which the other would not count. What a
-			// key wrote apart from itself, as no honest device does, ends only itself.
+			// the one that comes first, or one without which the other would not count.
 			let mut first = |by: usize| {
-				reckoning.comes_first(at, by)
-					|| case.changes[by].author == case.changes[at].author
-					|| !holds(world.decide(case, all & !(1 << at)), by)
+				reckoning.counts_first(at, by) || !holds(world.decide(case, all & !(1 << at)), by)
 			};
 			if let Some(by) = enders.iter().copied().find(|&by| !first(by)) {
 				return Err((
@@ -276,7 +273,16 @@ fn check(world: &mut World, case: &Case) -> Result<(), Broken> {
 fn check_with(world: &mut World, case: &Case, group: &Case) -> Result<(), Broken> {
 	let all = case.all();
 	let counting = world.decide_with((case, all), (group, group.all()));
-	let given = ThroughGroup::new(world, case, group, counting);
+	let given = ThroughGroup::new(case, group, counting);
+	let (named, of_group) = given.of_group();
+	let decided = world.decide_group(group, named);
+	if decided != of_group {
+		let (count, not) = (set(decided), set(of_group));
+		return Err((
+			ROLE,
+			format!("of the group's, {count:?} count, not {not:?}"),
+		));
+	}
 	for at in 1..case.changes.len() {
 		let ended = given.ended_by(at);
 		if holds(counting, at) {
@@ -299,8 +305,10 @@ fn check_with(world: &mut World, case: &Case, group: &Case) -> Result<(), Broken
 			));
 		}
 	}
+	if given.without_admin() {
+		return Err((ADMIN, format!("none is left by {:?}", set(counting))));
+	}
 	// What the group did and no counting change names decides nothing.
-	let named = ThroughGroup::named(case, group, counting);
 	let without = world.decide_with((case, all), (group, named));
 	if without != counting {
 		return Err((
@@ -541,7 +549,8 @@ fn claims(days: u64, added: usize) -> Cases {
 }
 
 /// AI agents in a space with members: allowed, stopped and listed, and what their keys write.
-fn agents() -> Cases {
+/// `listed` says whether the founder allowed them and listed one to begin with.
+fn agents(listed: bool) -> Cases {
 	let mut moves = by(
 		&[Key::Desktop, Key::Partners, Key::Sisters],
 		&[Act::AllowAgents(true), Act::AllowAgents(false)],
@@ -564,9 +573,14 @@ fn agents() -> Cases {
 			Act::Give(Person::Founder, Role::None),
 		],
 	));
+	let mut beginning = shared(Role::Admin, Role::Viewer);
+	if listed {
+		beginning.push((Key::Desktop, Act::AllowAgents(true)));
+		beginning.push((Key::Desktop, Act::List(Key::Agent, Person::Founder)));
+	}
 	Cases {
 		step: SECOND,
-		beginning: shared(Role::Admin, Role::Viewer),
+		beginning,
 		moves,
 		group: None,
 	}
@@ -646,7 +660,8 @@ fn every_kind(added: usize, one_in: u64) {
 		("claims at 16 days", claims(16, added)),
 		("claims at 31 days", claims(31, added)),
 		("claims at 61 days", claims(61, added)),
-		("agents", agents()),
+		("agents", agents(false)),
+		("an agent that is listed", agents(true)),
 		("choices", choices()),
 		("a space with a group", with_a_group()),
 	];

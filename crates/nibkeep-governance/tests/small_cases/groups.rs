@@ -3,7 +3,7 @@
 
 use nibkeep_governance::Role;
 
-use super::world::{Act, Case, Change, Key, Person, Set, World, each, holds};
+use super::world::{Act, Case, Change, Key, Person, Set, each, holds};
 
 /// What a governing change does about a group.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -86,18 +86,39 @@ pub(super) struct ThroughGroup<'a> {
 }
 
 impl<'a> ThroughGroup<'a> {
-	pub(super) fn new(world: &mut World, case: &'a Case, group: &'a Case, counting: Set) -> Self {
+	pub(super) fn new(case: &'a Case, group: &'a Case, counting: Set) -> Self {
 		let named = Self::named(case, group, counting);
 		let with_its_own = (0..case.changes.len())
-			.map(|at| world.decide_group(group, named | Self::named(case, group, 1 << at)))
+			.map(|at| Self::count_of(group, named | Self::named(case, group, 1 << at)))
 			.collect();
 		Self {
 			case,
 			group,
 			counting,
-			of_group: world.decide_group(group, named),
+			of_group: Self::count_of(group, named),
 			with_its_own,
 		}
+	}
+
+	/// Those of some of the changes of the group's [`history`] that count. Its admin's all do,
+	/// as nobody may end them. The sister gives no role, and revokes her own key unless she was
+	/// removed without knowing it.
+	fn count_of(group: &Case, held: Set) -> Set {
+		let is_removed =
+			each(held).any(|at| group.changes[at].act == Act::Give(Person::Sister, Role::None));
+		each(held)
+			.filter(|&at| {
+				let change = &group.changes[at];
+				change.author == Key::Partners
+					|| (change.act == Act::Revoke(change.author) && !is_removed)
+			})
+			.fold(0, |set, at| set | (1 << at))
+	}
+
+	/// The group's changes that the space's counting changes name, and those of them that count.
+	pub(super) fn of_group(&self) -> (Set, Set) {
+		let named = Self::named(self.case, self.group, self.counting);
+		(named, self.of_group)
 	}
 
 	/// The group's changes that some of the space's changes name, with those they build on.
@@ -130,9 +151,9 @@ impl<'a> ThroughGroup<'a> {
 			.collect()
 	}
 
-	/// The founder's role in the space at a change, which only the space itself gives.
-	fn founders(&self, at: usize) -> Role {
-		Self::latest(self.case, self.below(at), |act| match act {
+	/// The founder's role in the space by some of its changes, as only the space itself gives it.
+	fn founders(&self, among: Set) -> Role {
+		Self::latest(self.case, among, |act| match act {
 			Act::Found { .. } => Some(Role::Admin),
 			Act::Give(Person::Founder, role) => Some(role),
 			_ => None,
@@ -152,7 +173,13 @@ impl<'a> ThroughGroup<'a> {
 		if !has(Act::Group(GroupAct::Agree)) || has(Act::Group(GroupAct::Withdraw)) {
 			return Role::None;
 		}
-		Self::latest(self.case, self.below(at), |act| match act {
+		self.record(self.below(at))
+	}
+
+	/// The role of the group's record in the space by some of its changes, whatever the group
+	/// says of it.
+	fn record(&self, among: Set) -> Role {
+		Self::latest(self.case, among, |act| match act {
 			Act::Group(GroupAct::Add(role) | GroupAct::Give(role)) => Some(role),
 			_ => None,
 		})
@@ -187,7 +214,7 @@ impl<'a> ThroughGroup<'a> {
 		let author = self.case.changes[at].author;
 		let person = author.owner();
 		if person == Person::Founder {
-			return self.founders(at);
+			return self.founders(self.below(at));
 		}
 		let known = self.known(at);
 		let revoked = each(known).any(|at| self.group.changes[at].act == Act::Revoke(author));
@@ -268,8 +295,35 @@ impl<'a> ThroughGroup<'a> {
 			.map(|change| format!("the group's {change}"))
 	}
 
-	/// Whether a change ends the founder, the only one who can be an admin of the space itself.
+	/// Whether the counting changes leave the space with members and no admin.
+	pub(super) fn without_admin(&self) -> bool {
+		self.leaves_no_admin(self.counting)
+	}
+
+	/// Whether some changes, all taken to count, leave nobody an admin, though there is a
+	/// member, or the group. The group is none, but its record is an admin's where none of the
+	/// changes says that it is a group's.
+	fn leaves_no_admin(&self, among: Set) -> bool {
+		let is_group =
+			each(among).any(|at| matches!(self.case.changes[at].act, Act::Group(GroupAct::Add(_))));
+		let (founders, record) = (self.founders(among), self.record(among));
+		founders != Role::Admin
+			&& (is_group || record != Role::Admin)
+			&& (founders != Role::None || record != Role::None)
+	}
+
+	/// Whether a change that does not count would have taken the last admin when it was refused:
+	/// from the counting changes, or those of them that it builds on, with any of the others
+	/// that an admin made.
 	pub(super) fn would_leave_no_admin(&self, at: usize) -> bool {
-		matches!(self.case.changes[at].act, Act::Give(Person::Founder, role) if role < Role::Admin)
+		let others = each(self.case.all() & !self.counting & !(1 << at))
+			.filter(|&other| self.role(other) == Role::Admin)
+			.fold(0, |set: Set, other| set | (1 << other));
+		let takes_the_last =
+			|before: Set| !self.leaves_no_admin(before) && self.leaves_no_admin(before | (1 << at));
+		(0..=others).filter(|some| some & !others == 0).any(|some| {
+			let with = self.counting | some;
+			takes_the_last(with & self.case.changes[at].below) || takes_the_last(with)
+		})
 	}
 }
