@@ -7,14 +7,15 @@
 use crate::common;
 use nibkeep_testkit::Only as _;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::{DRIFT, Device, add, pair, send, text, texts};
 use nibkeep_base::EntityId;
 use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, Received, SpaceKeys, Status,
+	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, Received, Restated, SpaceKeys,
+	Status,
 };
-use nibkeep_model::storage::Infallibly;
+use nibkeep_model::storage::{Infallibly, told_apart};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::{Clock, Timestamp};
@@ -1500,6 +1501,188 @@ fn a_value_written_before_its_field_was_secret_counts_when_a_purge_states_it_aga
 		["before"]
 	);
 	assert_eq!(space.notes(0), Vec::<String>::new());
+}
+
+/// What a purge says besides its header: a part for each change, with what it states again.
+type Parts<'a> = &'a [(&'a Change, Vec<Operation>)];
+
+impl Space {
+	/// A change of the first device that states `parts` again, and purges these changes.
+	fn states_again(&mut self, parts: Parts<'_>, purges: &[&Change]) -> Parcel {
+		let mut payload = Payload::default();
+		for (from, operations) in parts {
+			let again = Restated {
+				operations: operations.clone(),
+				sealed: BTreeMap::new(),
+			};
+			payload.restated.insert(from.id(), again);
+		}
+		let at = Timestamp::new(self.tick(), 0);
+		let known = parts.iter().map(|(from, _)| from.id());
+		let purges: BTreeSet<ChangeId> = purges.iter().map(|change| change.id()).collect();
+		let parents: BTreeSet<ChangeId> = known.chain(purges.iter().copied()).collect();
+		let mut draft = Draft::new(parents, at, payload);
+		draft.purges.changes = purges;
+		let device = &self.devices[0];
+		Change::create(self.id, &self.keys, &device.key, &draft, &mut self.rng)
+	}
+
+	/// A new device that gets the space's first change, and then these in this order.
+	fn device_with(&mut self, changes: &[&Parcel]) -> Device {
+		let mut other = Device::new(&mut self.rng, self.id);
+		other.log.expect_governed();
+		let wall = self.tick();
+		let first = self.devices[0].log.root().infallible();
+		let first = first.expect("a first change");
+		let first = self.devices[0].log.parcel(first).infallible();
+		for change in first.iter().chain(changes.iter().copied()) {
+			let received = other.log.receive(change.clone(), &self.keys, wall);
+			received.expect("accepts");
+		}
+		other
+	}
+
+	/// A change of the first device's key, made on a device that has these changes alone.
+	fn apart(&mut self, known: &[&Parcel], operations: Vec<Operation>) -> Parcel {
+		let mut other = self.device_with(known);
+		let wall = self.tick();
+		let key = &self.devices[0].key;
+		(other.log)
+			.commit(key, &self.keys, operations, wall, &mut self.rng)
+			.expect("commits")
+	}
+
+	/// What the field of the thing says on a device that gets these changes in this order.
+	fn shown_after(&mut self, changes: &[&Parcel], name: &str) -> Vec<String> {
+		texts(&self.device_with(changes).log, self.thing, name)
+	}
+}
+
+/// Only a purge states anything again: a change that purges nothing and does adds nothing,
+/// whichever comes first, it or the change that makes the field secret.
+#[test]
+fn a_change_that_states_again_what_it_does_not_purge_adds_nothing() {
+	let mut space = Space::new("restated without a purge", 1);
+	let password = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let first = space.commit(0, vec![password]);
+	let planted = ["planted", "planted too"]
+		.map(|value| add(&mut space.rng, space.thing, PASSWORD, text(value)))
+		.to_vec();
+	let again = space.states_again(&[(&first.change, planted)], &[]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first], marking);
+	for order in [[&first, &again, &mark], [&first, &mark, &again]] {
+		assert_eq!(space.shown_after(&order[..2], PASSWORD), ["before"]);
+		assert_eq!(space.shown_after(&order, PASSWORD), ["before"]);
+	}
+}
+
+/// A part that comes to write a secret in plain takes back all that it said, its retractions
+/// too, also where another part says the same values.
+#[test]
+fn a_part_that_is_left_out_takes_back_what_it_retracted() {
+	let mut space = Space::new("a part's retraction", 1);
+	let note = add(&mut space.rng, space.thing, NOTE, text("kept"));
+	let first = space.commit(0, vec![note.clone()]);
+	let same = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let removal = Operation::retract(space.thing, [asserted(&note)]);
+	// Two changes made apart, of which only the second is known to who makes the field secret.
+	let unknown = space.apart(&[&first], vec![same.clone(), removal.clone()]);
+	let known = space.apart(&[&first], vec![same.clone()]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first, &known], marking);
+	let parts = [
+		(&unknown.change, vec![same.clone(), removal]),
+		(&known.change, vec![same]),
+	];
+	let purge = space.states_again(&parts, &[&unknown.change, &known.change]);
+	for order in [
+		[&first, &unknown, &known, &purge, &mark],
+		[&first, &known, &mark, &unknown, &purge],
+	] {
+		assert_eq!(space.shown_after(&order, PASSWORD), ["before"]);
+		assert_eq!(space.shown_after(&order, NOTE), ["kept"]);
+	}
+}
+
+/// The state tells what a purge states again apart by its times. So of two parts of one time
+/// that say one statement, one that writes a secret in plain does not lend its value to the
+/// other's: neither adds anything, nor does a third that says something else of what the
+/// other said too.
+#[test]
+fn a_plain_value_never_takes_the_place_of_one_of_the_same_time() {
+	let mut space = Space::new("two parts of one time", 1);
+	let note = space.note("first");
+	let first = space.commit(0, note);
+	let before = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let mut planted = before.clone();
+	let Operation::Assert { statement, .. } = &mut planted else {
+		panic!("an assertion");
+	};
+	statement.value = text("a planted value");
+	// What was known says one more thing, of which a third change says something else.
+	let beside = add(&mut space.rng, space.thing, ADDRESS, text("1 Old Road"));
+	let mut other = beside.clone();
+	let Operation::Assert { statement, .. } = &mut other else {
+		panic!("an assertion");
+	};
+	statement.value = text("2 New Road");
+	let known = space.apart(&[&first], vec![before.clone(), beside.clone()]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first, &known], marking);
+	let mut at_once = |operation: &Operation| {
+		let payload = Payload::from(vec![operation.clone()]);
+		let draft = Draft::new([first.id()], known.change.timestamp(), payload);
+		let key = &space.devices[0].key;
+		Change::create(space.id, &space.keys, key, &draft, &mut space.rng)
+	};
+	let (plainly, third) = (at_once(&planted), at_once(&other));
+	let parts = [
+		(&known.change, vec![before, beside]),
+		(&plainly.change, vec![planted]),
+		(&third.change, vec![other]),
+	];
+	let purge = space.states_again(&parts, &[&known.change, &plainly.change, &third.change]);
+	for order in [
+		[&first, &known, &plainly, &third, &purge, &mark],
+		[&first, &known, &mark, &third, &plainly, &purge],
+	] {
+		assert_eq!(space.shown_after(&order[..5], NOTE), ["first"]);
+		assert_eq!(space.shown_after(&order, PASSWORD), Vec::<String>::new());
+		assert_eq!(space.shown_after(&order, ADDRESS), Vec::<String>::new());
+	}
+}
+
+/// A purge whose payload adds nothing, as it states again what governs the space, costs no
+/// other value of the change that it states again: the purge of a value states nothing of it
+/// again.
+#[test]
+fn a_purge_states_again_nothing_of_a_change_that_adds_nothing() {
+	let mut space = Space::new("a purge that adds nothing", 1);
+	let secret = add(&mut space.rng, space.thing, NOTE, text("to be purged"));
+	let beside = add(&mut space.rng, space.thing, ADDRESS, text("1 Old Road"));
+	let first = space.commit(0, vec![secret.clone(), beside]);
+	let own = space.commit(0, Vec::new());
+	let mut said = space.listing(0);
+	said.push(secret.clone());
+	let faulty = space.states_again(&[(&first.change, said)], &[&own.change]);
+	let wall = space.tick();
+	let device = &mut space.devices[0];
+	(device.log.receive(faulty.clone(), &space.keys, wall)).expect("accepts");
+	let purge = (device.log)
+		.purge(
+			&device.key,
+			&space.keys,
+			[asserted(&secret)],
+			wall + 1,
+			&mut space.rng,
+		)
+		.expect("purges")
+		.only();
+	assert_eq!(texts(&device.log, space.thing, ADDRESS), ["1 Old Road"]);
+	let after = [&first, &own, &faulty, &purge];
+	assert_eq!(space.shown_after(&after, ADDRESS), ["1 Old Road"]);
+	assert_eq!(space.shown_after(&after, NOTE), Vec::<String>::new());
 }
 
 /// A field that a later version of NibKeep may govern with, which this one does not know.

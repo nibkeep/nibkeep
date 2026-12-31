@@ -222,17 +222,16 @@ fn builds_on_what_is_read(operations: &[Operation]) -> bool {
 }
 
 /// Whether a change's payload fits its kind: an ordinary change holds no statement that
-/// governs the space, and one that restores holds nothing at all; a governing change holds
-/// only such statements, and states nothing again.
+/// governs the space, states nothing again unless it purges a change, and holds nothing at
+/// all if it restores; a governing change holds only such statements, and states nothing again.
 fn fits_its_kind(change: &Change, payload: &Payload) -> bool {
 	match change.kind() {
 		// A change that restores holds nothing else.
 		Kind::Ordinary if !change.restores().is_empty() => *payload == Payload::default(),
 		Kind::Ordinary => {
-			!holds_governing(&payload.operations)
-				&& payload
-					.restated
-					.values()
+			(payload.restated.is_empty() || !change.purges().changes.is_empty())
+				&& !holds_governing(&payload.operations)
+				&& (payload.restated.values())
 					.all(|restated| !holds_governing(&restated.operations))
 		}
 		Kind::Governing => holds_only_governing(&payload.operations) && payload.restated.is_empty(),
@@ -2394,9 +2393,52 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Ok(false)
 		};
 		plain.own = is_plain(&payload.operations, change.id())?;
+		// The statements that these parts assert, each with the time of the part's change.
+		let mut left_out = BTreeSet::new();
+		let asserted = |source: ChangeId, part: &Restated| -> Result<Vec<_>, LogError> {
+			let at = self
+				.read(self.history.change(source))?
+				.map(|from| from.timestamp());
+			let asserted = part
+				.operations
+				.iter()
+				.filter_map(|operation| match operation {
+					Operation::Assert { statement, .. } => {
+						Some((statement.id, statement.entity, at))
+					}
+					_ => None,
+				});
+			Ok(asserted.collect())
+		};
 		for (&source, restated) in &payload.restated {
 			if is_plain(&restated.operations, source)? {
 				plain.restated.insert(source);
+				left_out.extend(asserted(source, restated)?);
+			}
+		}
+		// The state tells what is stated again apart by its time alone. So a part that says
+		// something else of one of these statements, as from the same time, which only a faulty
+		// replica makes, adds nothing either: what it says may be what the other did. Nor does
+		// one that says something else of what that one says, and so on.
+		let mut kept = Vec::new();
+		if !left_out.is_empty() {
+			for (&source, restated) in &payload.restated {
+				if !plain.restated.contains(&source) {
+					kept.push((source, asserted(source, restated)?));
+				}
+			}
+		}
+		loop {
+			let is_same = |(_, says): &mut (ChangeId, Vec<_>)| {
+				says.iter().any(|statement| left_out.contains(statement))
+			};
+			let same: Vec<_> = kept.extract_if(.., is_same).collect();
+			if same.is_empty() {
+				break;
+			}
+			for (source, says) in same {
+				plain.restated.insert(source);
+				left_out.extend(says);
 			}
 		}
 		Ok(plain)
@@ -2416,41 +2458,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			plain.leave_out_of(&mut payload);
 		}
 		Ok(payload)
-	}
-
-	/// Whether the state holds of an applied change's payload just what it adds but for the
-	/// parts `plain`: each statement that one of the others asserts, and none that only those
-	/// do.
-	fn holds_all_but(
-		&self,
-		change: &Change,
-		payload: &Payload,
-		plain: &PlainParts,
-	) -> Result<bool, LogError> {
-		let (mut adding, mut left_out) = (BTreeSet::new(), BTreeSet::new());
-		let own = std::iter::once((plain.own, &payload.operations));
-		let restated = (payload.restated.iter())
-			.map(|(source, part)| (plain.restated.contains(source), &part.operations));
-		for (is_plain, operations) in own.chain(restated) {
-			let statements = if is_plain { &mut left_out } else { &mut adding };
-			for operation in operations {
-				if let Operation::Assert { statement, .. } = operation {
-					statements.insert((statement.id, statement.entity));
-				}
-			}
-		}
-		let storage = self.state.storage().ordinary();
-		let hash = *change.id().hash();
-		for &(id, entity) in adding.union(&left_out) {
-			let id = self.read(storage.goes_by(id, entity))?;
-			let first = self.read(storage.get(id))?.and_then(|held| held.change);
-			let is_held =
-				first == Some(hash) || self.read(storage.asserted_again(id))?.contains(&hash);
-			if is_held != adding.contains(&(self.read(storage.named_by(id))?, entity)) {
-				return Ok(false);
-			}
-		}
-		Ok(true)
 	}
 
 	/// What a listing, a revocation or a change of roles by `author`, made at `at`, builds on:
@@ -3481,7 +3488,7 @@ impl Purging {
 
 /// The parts of a change's payload that write a secret in plain, which add nothing: whether its
 /// own does, and the changes whose parts do that it states again.
-#[derive(Default)]
+#[derive(Default, PartialEq, Eq)]
 struct PlainParts {
 	own: bool,
 	restated: BTreeSet<ChangeId>,

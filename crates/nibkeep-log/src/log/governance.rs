@@ -1451,31 +1451,33 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			walked: BTreeMap::new(),
 		};
 		let mut recount = false;
-		let read_payloads = !built_on.is_empty() || exposed;
+		// All of them too where they were taken in by the rules of an earlier version.
+		let read_payloads = !built_on.is_empty() || exposed || !before.governed();
+		let by = (before, after, read_payloads);
 		for id in candidates {
-			recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
+			recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 		}
 		// Changes that come to count, or no longer, as what restores comes to count too, are
 		// counted again until none does.
 		while recount {
 			recount = false;
 			for id in self.recount_purges()? {
-				recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
+				recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 			}
 		}
 		Ok(())
 	}
 
-	/// Decides again whether an accepted ordinary change counts, and takes it in or sets it
-	/// aside; from what its payload writes too if it was set aside or added nothing, or,
-	/// with `read_payloads`, as a field became secret for good. The parts of one that counts
-	/// that write a secret in plain add nothing, and those that no longer do add what they
-	/// hold. Returns whether it was set aside after its header was acted on, so that what it
-	/// purged is to be counted again.
+	/// Decides again whether an accepted ordinary change counts, by `governance`, where it was
+	/// decided by `before`, and takes it in or sets it aside; from what its payload writes too if
+	/// it was set aside or added nothing, or, with `read_payloads`, as a field became secret for
+	/// good. The parts of one that counts that write a secret in plain add nothing, and those
+	/// that no longer do add what they hold. Returns whether it was set aside after its header
+	/// was acted on, so that what it purged is to be counted again.
 	fn decide_change(
 		&mut self,
 		id: ChangeId,
-		(governance, read_payloads): (&Governance, bool),
+		(before, governance, read_payloads): (&Governance, &Governance, bool),
 		ancestors: &mut Ancestors,
 		keys: &SpaceKeys,
 	) -> Result<bool, LogError> {
@@ -1529,8 +1531,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			None if counts && read => read_payload(&accepted, keys).ok().flatten(),
 			None => None,
 		};
-		// Whether the parts that write a secret in plain leave nothing of it, and whether the
-		// state holds the others alone.
+		// Whether its payload adds anything, without the parts that write a secret in plain, and
+		// whether the state holds what it does, as these are the parts that they were.
 		let mut adds = None;
 		if counts
 			&& read
@@ -1538,10 +1540,11 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		{
 			counts = !ai_agent || fits_an_ai_agent(payload);
 			let plain = self.plain_parts(&accepted.change, payload, governance)?;
-			let nothing = plain.leave_out_of(&mut payload.clone());
+			let nothing = plain.leave_out_of(&mut payload.clone())
+				|| !self.payload_fits(&accepted.change, payload)?;
 			let is_held = accepted.status != Status::Applied
 				|| !states_again
-				|| self.holds_all_but(&accepted.change, payload, &plain)?;
+				|| plain == self.plain_parts(&accepted.change, payload, before)?;
 			adds = Some((!nothing, is_held));
 		}
 		match (counts, accepted.status) {
@@ -1555,12 +1558,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				self.stale = true;
 				Ok(false)
 			}
-			(true, Status::Ignored)
-				if added_nothing
-					&& matches!(adds, Some((true, _)))
-					&& let Some(payload) = &payload
-					&& self.payload_fits(&accepted.change, payload)? =>
-			{
+			(true, Status::Ignored) if added_nothing && matches!(adds, Some((true, _))) => {
 				self.set_status(id, Status::Pending)?;
 				self.complete(id, keys)?;
 				Ok(false)
@@ -1701,7 +1699,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		while recount {
 			recount = false;
 			for id in self.recount_purges()? {
-				recount |= self.decide_change(id, (&governance, false), &mut ancestors, keys)?;
+				let by = (&governance, &governance, false);
+				recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 			}
 		}
 		Ok(())
