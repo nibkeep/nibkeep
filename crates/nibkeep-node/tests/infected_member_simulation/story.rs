@@ -231,15 +231,16 @@ impl Story {
 			.collect()
 	}
 
-	/// The changes that say, truly or not, that the group withdraws, that someone has no role
-	/// in it any more, or that a key is revoked.
+	/// The changes that say, truly or not, that the group withdraws, that someone's role in it
+	/// is too low to write by it, or that a key is revoked.
 	pub(super) fn may_end_someone(&self) -> Vec<usize> {
 		(self.facts.iter().enumerate())
 			.filter(|(_, fact)| fact.governs)
 			.filter(|(_, fact)| {
 				asserted(fact.payload.iter().flat_map(|payload| &payload.operations)).any(|said| {
 					[fields::WITHDRAWN, fields::REVOKED].contains(&said.field)
-						|| (said.field == fields::ROLE && text(&said.value) == Some("none"))
+						|| (said.field == fields::ROLE
+							&& ["none", "viewer"].map(Some).contains(&text(&said.value)))
 				})
 			})
 			.map(|(place, _)| place)

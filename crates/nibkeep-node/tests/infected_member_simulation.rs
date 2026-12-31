@@ -611,8 +611,9 @@ impl Run {
 		content[start..start + 200].copy_from_slice(&noise(&format!("saved at {at}"), 200));
 		std::fs::write(&checkout.path, &content).expect("edits");
 		date(&checkout.path, at);
+		// The infected device may have stated a version since, which this one then replaces.
 		library
-			.record_edits(trip, checkout.checkout, false, at, &mut rng)
+			.record_edits(trip, checkout.checkout, true, at, &mut rng)
 			.expect("records");
 		self.log
 			.push(format!("{at}: {} saves a version", NAMES[LAPTOP]));
@@ -995,8 +996,10 @@ impl Run {
 	fn finish(&mut self) {
 		let honest = self.honest();
 		let mut shared = Vec::new();
+		let mut were_alike = false;
 		// A device may write a change once it synced, such as a pack in place of what it lost.
-		for _ in 0..6 {
+		// What a purge destroyed that was set aside comes back at the sync after that.
+		for _ in 0..8 {
 			for device in &honest {
 				if *device != LAPTOP {
 					self.honest_sync(LAPTOP, *device);
@@ -1006,7 +1009,8 @@ impl Run {
 			let alike = shared.iter().all(|(_, space, held)| {
 				(shared.iter()).all(|(_, other, theirs)| other != space || held == theirs)
 			});
-			if alike {
+			let again = std::mem::replace(&mut were_alike, alike);
+			if alike && again {
 				let sharing: Vec<usize> = (shared.iter())
 					.filter(|(_, space, _)| *space == self.facts.trip)
 					.map(|(device, ..)| *device)

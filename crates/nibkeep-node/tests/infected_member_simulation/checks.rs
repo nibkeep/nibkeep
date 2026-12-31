@@ -315,8 +315,7 @@ impl Run {
 				self,
 				some_blob_went || lacks.is_empty() || lacks.len() == sharing.len(),
 				"rule 9: {lacks:?} do not read {content}, which others read: {}",
-				self.told_of(&seen, |fact| format!("{fact:?}")
-					.contains(&content.to_string()))
+				self.told_of(&seen, |fact| self.states(fact, content))
 			);
 		}
 		let mut keys = Vec::new();
@@ -414,12 +413,14 @@ impl Run {
 
 	/// Rules 9 and 10: a device goes on reading each content that it could read while a change
 	/// that counts states it, unless a purge that came to it took a version with that content,
-	/// or one that counts took a sealed blob, and never reads another for it.
+	/// or a sealed blob, and never reads another for it. What a purge took that is set aside
+	/// comes back at a later sync ([`Run::check_all_came`]).
 	fn check_contents(&mut self, device: usize, seen: &Seen) {
 		let name = NAMES[device];
 		let trip = self.facts.trip;
 		let judge = Judge::new(&self.trip, seen);
-		let some_blob_went = !judge.purged_blobs().is_empty();
+		let some_blob_went = (self.trip.facts.iter().enumerate())
+			.any(|(place, fact)| seen.held.contains(place) && !fact.purges.blobs.is_empty());
 		let contents_of = |fact: &Fact| {
 			(fact.payload.iter())
 				.flat_map(|payload| asserted(payload.all_operations()))
@@ -473,8 +474,7 @@ impl Run {
 					"rule 9: {name} no longer reads {content}, which no purge took (after a \
 					 check, which found it sound {sound:?}, it reads it: {again}; the infected \
 					 device sealed {sealed:?}): {}",
-					self.told_of(seen, |fact| format!("{fact:?}")
-						.contains(&content.to_string()))
+					self.told_of(seen, |fact| self.states(fact, content))
 				));
 			};
 			check!(
@@ -515,6 +515,20 @@ impl Run {
 			}
 		}
 		lines
+	}
+
+	/// Whether a change states a content, purged one that does, or purged a sealed blob.
+	fn states(&self, fact: &Fact, content: &Hash) -> bool {
+		let says = |fact: &Fact| {
+			(fact.payload.iter())
+				.flat_map(|payload| asserted(payload.all_operations()))
+				.any(|statement| statement.value.as_content() == Some(*content))
+		};
+		says(fact)
+			|| !fact.purges.blobs.is_empty()
+			|| (fact.purges.changes.iter())
+				.filter_map(|purged| self.trip.fact(purged))
+				.any(says)
 	}
 
 	/// The changes of the shared space that `says` picks, for a report: who wrote each, what
