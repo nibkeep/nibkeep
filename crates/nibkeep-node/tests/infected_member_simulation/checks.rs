@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
-use nibkeep_log::{ChangeId, Log, Parcel, WrappedKey};
+use nibkeep_log::{ChangeId, Log, Parcel, WrappedBlobKey, WrappedKey};
 use nibkeep_model::FieldName;
 use nibkeep_model::storage::told_apart;
 use nibkeep_node::{MemberRole, SpaceMember, Syncing};
@@ -54,6 +54,7 @@ impl Run {
 		self.check_values(device, &seen);
 		self.check_contents(device, &seen);
 		self.check_keys(device, &seen);
+		self.check_new_blob_keys(&[device]);
 		let spaces: BTreeSet<SpaceId> = self.devices[device].spaces().into_iter().collect();
 		check!(
 			self,
@@ -297,12 +298,18 @@ impl Run {
 
 	/// Rules 8 and 9: once the honest devices synced, each that the space still shares with
 	/// has what any of them has: the keys of the honest ones' passwords that hold there, where
-	/// its secrets are unlocked, and the contents of the files' versions, unless a purge that
-	/// counts took a sealed blob: a device may still have the file that it was sealed from.
+	/// its secrets are unlocked. Each reads the contents of the files' versions that a change
+	/// that counts states, unless a purge that counts took them or a sealed blob: a device may
+	/// still have the file that it was sealed from. One that none reads any more was taken from
+	/// each that read it by a purge that counted there, before it was set aside.
 	pub(super) fn check_all_came(&mut self, sharing: &[usize]) {
 		let trip = self.facts.trip;
 		let seen = self.seen(LAPTOP, trip);
-		let some_blob_went = !Judge::new(&self.trip, &seen).purged_blobs().is_empty();
+		let judge = Judge::new(&self.trip, &seen);
+		let some_blob_went = !judge.purged_blobs().is_empty();
+		let stated = self.stated_contents(|place, _| judge.counts(place));
+		let purged = judge.purged();
+		let taken = self.stated_contents(|_, fact| purged.contains(&fact.id));
 		for content in self.contents.keys() {
 			let lacks: Vec<&str> = (sharing.iter())
 				.filter(|device| {
@@ -313,8 +320,16 @@ impl Run {
 				.collect();
 			check!(
 				self,
-				some_blob_went || lacks.is_empty() || lacks.len() == sharing.len(),
-				"rule 9: {lacks:?} do not read {content}, which others read: {}",
+				some_blob_went
+					|| lacks.is_empty()
+					|| (lacks.len() == sharing.len()
+						&& (taken.contains(content)
+							|| !stated.contains(content)
+							|| sharing.iter().all(|device| {
+								!self.read_once.contains(&(*device, *content))
+									|| self.took(*device, content)
+							}))),
+				"rule 9: {lacks:?} do not read {content}, which no purge took: {}",
 				self.told_of(&seen, |fact| self.states(fact, content))
 			);
 		}
@@ -387,6 +402,63 @@ impl Run {
 		}
 	}
 
+	/// Rule 4: a key of a sealed blob that one of `devices` wrapped since the last check, when
+	/// all of them knew of the infected one's end, is under a key that it does not know.
+	pub(super) fn check_new_blob_keys(&mut self, devices: &[usize]) {
+		let trip = self.facts.trip;
+		let infected = self.infected;
+		let mut of = |device: usize| -> Vec<(Hash, WrappedBlobKey)> {
+			(self.holdings(device, trip).into_iter())
+				.filter_map(|holding| match holding {
+					Holding::BlobKey { sealed, key } => Some((sealed, key)),
+					_ => None,
+				})
+				.collect()
+		};
+		let theirs = of(infected);
+		let held: Vec<_> = devices.iter().flat_map(|device| of(*device)).collect();
+		let made = (self.forger.blob_keys.iter()).map(|(_, sealed, key)| (*sealed, key.clone()));
+		let theirs: Vec<_> = theirs.into_iter().chain(made).collect();
+		for key in theirs {
+			if !self.blob_keys.contains(&key) {
+				self.blob_keys.push(key);
+			}
+		}
+		let knew = devices
+			.iter()
+			.all(|device| self.knew_the_end.contains(device));
+		for (sealed, key) in held {
+			if self
+				.blob_keys
+				.iter()
+				.any(|known| (&known.0, &known.1) == (&sealed, &key))
+			{
+				continue;
+			}
+			if knew {
+				let (_, known) = self.keys_of(self.infected, trip);
+				check!(
+					self,
+					!known.epochs().any(|known| known == key.epoch())
+						&& !self.forger.epochs.contains(&key.epoch()),
+					"rule 4: {:?} wrapped the key of the sealed blob {sealed} after the end with \
+					 a key that the infected device knows",
+					devices
+						.iter()
+						.map(|device| NAMES[*device])
+						.collect::<Vec<_>>()
+				);
+				self.saw("an honest device wrapped the key of a blob after the end");
+			}
+			self.blob_keys.push((sealed, key));
+		}
+		for device in devices {
+			if self.ended.contains_key(&trip) && self.knows_the_end(*device) {
+				self.knew_the_end.insert(*device);
+			}
+		}
+	}
+
 	/// Rule 8: a device that nobody gave the secrets shows no password that others wrote,
 	/// whatever it stated.
 	pub(super) fn check_what_the_infected_one_shows(&mut self) {
@@ -411,38 +483,49 @@ impl Run {
 		}
 	}
 
+	/// The contents that the changes which `of` picks state.
+	fn stated_contents(&self, of: impl Fn(usize, &Fact) -> bool) -> BTreeSet<Hash> {
+		(self.trip.facts.iter().enumerate())
+			.filter(|(place, fact)| of(*place, fact))
+			.flat_map(|(_, fact)| &fact.payload)
+			.flat_map(|payload| asserted(payload.all_operations()))
+			.filter_map(|said| match said.value {
+				nibkeep_model::Value::Blob { hash, .. } => Some(hash),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// Whether a purge that counted on a device at one of its checks took a version with this
+	/// content, or a sealed blob.
+	fn took(&self, device: usize, content: &Hash) -> bool {
+		let counted: Vec<&Fact> = (self.trip.facts.iter())
+			.filter(|fact| self.purges_taken.contains(&(device, fact.id)))
+			.collect();
+		let purged: BTreeSet<ChangeId> = (counted.iter())
+			.flat_map(|fact| fact.purges.changes.iter().copied())
+			.collect();
+		counted.iter().any(|fact| !fact.purges.blobs.is_empty())
+			|| (self.stated_contents(|_, fact| purged.contains(&fact.id))).contains(content)
+	}
+
 	/// Rules 9 and 10: a device goes on reading each content that it could read while a change
-	/// that counts states it, unless a purge that came to it took a version with that content,
-	/// or a sealed blob, and never reads another for it. What a purge took that is set aside
-	/// comes back at a later sync ([`Run::check_all_came`]).
+	/// that counts states it, unless a purge that counted there, now or at an earlier check,
+	/// took a version with that content, or a sealed blob, and never reads another for it.
+	/// What a purge took that is set aside comes back at a later sync
+	/// ([`Run::check_all_came`]).
 	fn check_contents(&mut self, device: usize, seen: &Seen) {
 		let name = NAMES[device];
 		let trip = self.facts.trip;
 		let judge = Judge::new(&self.trip, seen);
-		let some_blob_went = (self.trip.facts.iter().enumerate())
-			.any(|(place, fact)| seen.held.contains(place) && !fact.purges.blobs.is_empty());
-		let contents_of = |fact: &Fact| {
-			(fact.payload.iter())
-				.flat_map(|payload| asserted(payload.all_operations()))
-				.filter_map(|said| match said.value {
-					nibkeep_model::Value::Blob { hash, .. } => Some(hash),
-					_ => None,
-				})
-				.collect::<Vec<_>>()
-		};
-		// What a purge that came here took, whether it counts now or not.
-		let took: BTreeSet<ChangeId> = (self.trip.facts.iter().enumerate())
-			.filter(|(place, _)| seen.held.contains(*place))
-			.flat_map(|(_, fact)| fact.purges.changes.iter().copied())
-			.collect();
-		let taken: BTreeSet<Hash> = (self.trip.facts.iter())
-			.filter(|fact| took.contains(&fact.id))
-			.flat_map(contents_of)
-			.collect();
-		let stated: BTreeSet<Hash> = (self.trip.facts.iter().enumerate())
-			.filter(|(place, _)| judge.counts(*place))
-			.flat_map(|(_, fact)| contents_of(fact))
-			.collect();
+		let purging =
+			|fact: &&Fact| !fact.purges.changes.is_empty() || !fact.purges.blobs.is_empty();
+		self.purges_taken.extend(
+			(self.trip.facts.iter().enumerate())
+				.filter(|(place, fact)| purging(fact) && judge.counts(*place))
+				.map(|(_, fact)| (device, fact.id)),
+		);
+		let stated = self.stated_contents(|place, _| judge.counts(place));
 		let mut read = Vec::new();
 		for content in self.contents.keys().copied().collect::<Vec<_>>() {
 			let content = &content;
@@ -451,8 +534,7 @@ impl Run {
 					self.fail(&format!("rule 9: {name} fails to read {content}: {error}"))
 				});
 			let Some(bytes) = bytes else {
-				let was_taken = some_blob_went || taken.contains(content);
-				if was_taken || !self.could_read.contains(&(device, *content)) {
+				if !self.could_read.contains(&(device, *content)) || self.took(device, content) {
 					continue;
 				}
 				if !stated.contains(content) {
@@ -492,6 +574,7 @@ impl Run {
 				"rule 9: {name} reads something for {content}, which nobody has"
 			);
 		}
+		self.read_once.extend(read.iter().copied());
 		self.could_read.retain(|(of, _)| *of != device);
 		self.could_read.extend(read);
 	}

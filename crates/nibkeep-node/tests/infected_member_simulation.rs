@@ -34,7 +34,7 @@ use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_crypto::VerifyingKey;
 use nibkeep_governance::{Anchor, Role};
 use nibkeep_keys::KeyFile;
-use nibkeep_log::{ChangeId, Parcel, SpaceKeys};
+use nibkeep_log::{ChangeId, Parcel, SpaceKeys, WrappedBlobKey};
 use nibkeep_model::{Value, fields};
 use nibkeep_node::{Edit, Library, NodeError, Syncing};
 use nibkeep_sync::{Holder as _, Holding, Peer};
@@ -59,7 +59,7 @@ const STEPS: usize = 18;
 const FORGED_AT_ONCE: usize = 8;
 
 /// What the runs are to come to, so that no check passes for want of anything to check.
-const SITUATIONS: [&str; 13] = [
+const SITUATIONS: [&str; 14] = [
 	"a change that the infected device made up counted",
 	"a change that the infected device made up was set aside",
 	"a change that the infected device made up was not taken",
@@ -72,6 +72,7 @@ const SITUATIONS: [&str; 13] = [
 	"an honest device synced with the infected one after its end",
 	"an honest device purged something",
 	"an honest device wrote after the end",
+	"an honest device wrapped the key of a blob after the end",
 	"the changes were taken in another order",
 ];
 
@@ -167,6 +168,14 @@ struct Run {
 	/// read which at the last check.
 	contents: BTreeMap<Hash, Vec<u8>>,
 	could_read: BTreeSet<(usize, Hash)>,
+	/// Which device read which of them at any check.
+	read_once: BTreeSet<(usize, Hash)>,
+	/// The purges that counted on each device at one of its checks.
+	purges_taken: BTreeSet<(usize, ChangeId)>,
+	/// The wrapped keys of sealed blobs that any device had at a check.
+	blob_keys: Vec<(Hash, WrappedBlobKey)>,
+	/// The honest devices that held the end of the infected one at their last check.
+	knew_the_end: BTreeSet<usize>,
 	/// The keys of the honest ones' passwords that each device had: which change sealed each.
 	had_keys: BTreeSet<(usize, ChangeId, StatementId)>,
 	/// The copy of the file that Ada's laptop edits.
@@ -239,6 +248,10 @@ impl Run {
 			ended: BTreeMap::new(),
 			contents,
 			could_read: BTreeSet::new(),
+			read_once: BTreeSet::new(),
+			purges_taken: BTreeSet::new(),
+			blob_keys: Vec::new(),
+			knew_the_end: BTreeSet::new(),
 			had_keys: BTreeSet::new(),
 			checkout: None,
 			at: facts.at,
@@ -681,6 +694,7 @@ impl Run {
 				gives.join("")
 			));
 		}
+		self.check_new_blob_keys(&[a, b]);
 		self.check_device(a);
 		self.check_device(b);
 		self.check_alike(a, b);
