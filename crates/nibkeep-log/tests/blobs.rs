@@ -2,6 +2,7 @@
 //! secrets key inside it; opened on other devices, and purged.
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use nibkeep_model::storage::Infallibly;
 
@@ -424,7 +425,8 @@ fn a_value_and_its_content_are_purged_by_one_change() {
 			start() + 1_000,
 			&mut rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert_eq!(purge.change.purges().changes, BTreeSet::from([added.id()]));
 	assert_eq!(purge.change.purges().blobs, BTreeSet::from([photo.sealed]));
 	laptop
@@ -843,7 +845,8 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 			start(),
 			&mut rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert_eq!(
 		ordinary.change.purges().blobs,
 		BTreeSet::from([plain.sealed])
@@ -862,7 +865,8 @@ fn purging_content_purges_the_copies_of_its_own_kind() {
 			start() + 1_000,
 			&mut rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert_eq!(secret.change.purges().blobs, BTreeSet::from([scan.sealed]));
 	assert_eq!(opened(&phone, &scan.content, &keys).len(), 0);
 }
@@ -1203,7 +1207,8 @@ fn a_purge_leaves_a_document_that_a_key_calls_new_text_of_what_it_purges() {
 				start(),
 				&mut rng,
 			)
-			.expect("purges the note");
+			.expect("purges the note")
+			.only();
 		assert_eq!(purge.change.purges().blobs, [note.sealed].into());
 		assert_eq!(opened(&phone, &will.content, &keys), read);
 	}

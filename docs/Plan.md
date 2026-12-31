@@ -241,12 +241,13 @@ Of roles:
 - Nobody acts on a role they did not know they had: `nibkeep-log roles::nobody_acts_on_a_role_they_did_not_know_they_had`, `nibkeep-log roles::nobody_governs_by_a_role_they_did_not_know_they_had`, `nibkeep-log groups::nobody_acts_on_a_role_through_a_group_that_they_did_not_know_they_had`.
 - A role comes from an admin, and a space with members always has one ([Log](spec/log.md#13-what-always-holds)): `nibkeep-governance small_cases::one_added`, `nibkeep-governance small_cases::some_with_two_added`, `nibkeep-governance small_cases::some_rings_of_three_admins`.
 - Only admins accept set-aside changes, and accepting never lifts a role's limits: `nibkeep-log roles::what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it`, `nibkeep-log governance::a_replica_cannot_accept_what_it_keeps_back`, `nibkeep-node leaving::acceptance_never_lifts_what_a_role_did_not_allow`, `nibkeep-log roles::only_an_admins_own_device_accepts_what_was_set_aside`.
+- No change leaves a space without a direct admin: `nibkeep-log roles::no_change_leaves_the_space_without_a_direct_admin`.
+- Nobody hides a value by writing one with its ID about something else: `nibkeep-log roles::a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values`, `nibkeep-model storage::a_statement_hides_none_of_another_entity`.
 
 Of mailboxes:
 
 - A device has a right at a mailbox only while the rules give it one, and a code that was revoked opens nothing: `nibkeep-relay life::every_life_of_four_steps_of_the_owners_holds_to_the_rules`, `nibkeep-relay life::every_life_of_three_steps_of_the_rights_holds_to_the_rules`.
 - A mailbox destroys what it holds only once the wait time has passed, and never what a device objected to: `nibkeep-relay life::every_life_of_two_steps_holds_to_the_rules`, `nibkeep-relay life::every_life_of_four_steps_of_the_plan_holds_to_the_rules`.
-- No change leaves a space without a direct admin: `nibkeep-log roles::no_change_leaves_the_space_without_a_direct_admin`.
 
 ### Benchmarks
 

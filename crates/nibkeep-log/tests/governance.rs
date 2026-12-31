@@ -5,6 +5,7 @@
 //! [technical design: revocation]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#11-revocation-and-new-keys
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use std::collections::BTreeSet;
 
@@ -385,7 +386,8 @@ fn a_purge_by_a_revoked_replica_is_undone_and_its_value_comes_back() {
 	let purge = phone
 		.log
 		.purge(&phone.key, &keys, [statement], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	space.sync(1, 2);
 	assert_eq!(space.notes(2), Vec::<String>::new());
 	assert!(
@@ -412,6 +414,95 @@ fn a_purge_by_a_revoked_replica_is_undone_and_its_value_comes_back() {
 	space.sync(1, 0);
 	assert!(space.set_aside(0, purge.id()));
 	assert_eq!(space.notes(0), ["keep me"]);
+}
+
+const PIN: &str = "org.example.pin";
+const ADDRESS: &str = "org.example.address";
+const PHONE_NUMBER: &str = "org.example.phone";
+
+/// The laptop, device 1, writes a note and an address in one change, and a note, a phone number
+/// and a PIN in plain in another, and purges both notes at once. It does not know that another
+/// device, `marking`, made the PIN's field secret for good. Returns the purge.
+fn purged_beside_a_value_in_plain(space: &mut Space, marking: usize) -> Parcel {
+	let mut notes = Vec::new();
+	for beside in [
+		vec![(ADDRESS, "1 Old Road")],
+		vec![(PHONE_NUMBER, "555 0100"), (PIN, "0451")],
+	] {
+		let mut values = space.note("met at the library");
+		let [Operation::Assert { statement, .. }] = values.as_slice() else {
+			panic!("a note");
+		};
+		notes.push(statement.id);
+		for (name, value) in beside {
+			values.push(add(&mut space.rng, space.thing, name, text(value)));
+		}
+		space.commit(1, values);
+	}
+	let marks = space.making_secret(marking, PIN);
+	space.commit(marking, marks);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let laptop = &mut space.devices[1];
+	let purges = (laptop.log)
+		.purge(&laptop.key, &keys, notes, wall, &mut space.rng)
+		.expect("purges both notes");
+	assert_eq!(texts(&laptop.log, space.thing, PIN), ["0451"]);
+	purges.only()
+}
+
+#[test]
+fn a_purge_of_two_changes_keeps_what_stood_apart_apart() {
+	let mut space = Space::new("purged beside a value in plain", 2);
+	let listing = space.listing(1);
+	space.commit(0, listing);
+	space.sync(0, 1);
+	purged_beside_a_value_in_plain(&mut space, 0);
+	space.sync(0, 1);
+	space.sync(1, 0);
+	for device in &space.devices {
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, NOTE));
+		// What came from the change with the value in plain adds nothing, purged or not.
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, PIN));
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, PHONE_NUMBER));
+		assert_eq!(texts(&device.log, space.thing, ADDRESS), ["1 Old Road"]);
+	}
+	assert_eq!(space.devices[0].log.state(), space.devices[1].log.state());
+}
+
+#[test]
+fn a_part_of_a_purge_adds_what_it_holds_once_its_field_is_secret_no_more() {
+	let mut space = Space::new("no longer beside a value in plain", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for device in [1, 2, 3] {
+		space.sync(0, device);
+	}
+	let purge = purged_beside_a_value_in_plain(&mut space, 2);
+	space.sync(2, 1);
+	let shown = |space: &Space, device: usize| {
+		let log = &space.devices[device].log;
+		[NOTE, ADDRESS, PHONE_NUMBER, PIN].map(|name| texts(log, space.thing, name).concat())
+	};
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "", ""]);
+	// The first device, which has not heard of the field, revokes the one that made it secret.
+	let revoking = space.revoking(2);
+	space.commit(0, revoking);
+	space.sync(0, 1);
+	assert!(!space.set_aside(1, purge.id()));
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "555 0100", "0451"]);
+	// A device that gets everything at once shows the same.
+	space.sync(1, 3);
+	assert_eq!(space.devices[1].log.state(), space.devices[3].log.state());
+	// The first device makes the field secret again, knowing the purge: what was written before
+	// stays. Without knowing it, the PIN would go again.
+	space.sync(1, 0);
+	let marks = space.making_secret(0, PIN);
+	space.commit(0, marks);
+	space.sync(0, 1);
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "555 0100", "0451"]);
 }
 
 #[test]
@@ -850,7 +941,8 @@ fn a_purge_of_a_secret_that_a_set_aside_change_holds_is_taken_alike() {
 	let purge = desk
 		.log
 		.purge(&desk.key, &keys, [secret_id], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	let revoking = space.revoking(1);
 	space.commit(0, revoking);
 	// The laptop gets the sealing change, which it sets aside, then the purge, which it
@@ -1053,7 +1145,8 @@ fn an_ai_agents_purge_is_set_aside_and_never_accepted() {
 	let purge = agent
 		.log
 		.purge(&agent.key, &keys, [statement], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert!(
 		space.set_aside(1, purge.id()),
 		"its own replica sets it aside too"
@@ -1399,7 +1492,8 @@ fn a_value_written_before_its_field_was_secret_counts_when_a_purge_states_it_aga
 	let purge = device
 		.log
 		.purge(&device.key, &keys, [note_id], wall, &mut space.rng)
-		.expect("purges the note");
+		.expect("purges the note")
+		.only();
 	assert!(!space.set_aside(0, purge.id()));
 	assert_eq!(
 		texts(&space.devices[0].log, space.thing, PASSWORD),

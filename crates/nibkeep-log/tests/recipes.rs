@@ -6,6 +6,7 @@ use nibkeep_log::{
 	Change, Draft, Kind, MAX_RECIPE_LEN, Parcel, Payload, Received, Restores, SpaceKeys,
 };
 use nibkeep_model::storage::Infallibly;
+use nibkeep_testkit::Only as _;
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Timestamp;
 
@@ -272,7 +273,8 @@ fn a_purge_of_a_change_takes_its_recipe() {
 	let purge = phone
 		.log
 		.purge(&phone.key, &keys, named, start(), &mut rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	laptop
 		.log
 		.receive(purge, &keys, start())

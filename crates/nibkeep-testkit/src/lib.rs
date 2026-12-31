@@ -16,6 +16,26 @@ use nibkeep_time::Day;
 
 pub mod media;
 
+/// The one item of what may hold several, such as the changes of a purge.
+pub trait Only<T> {
+	/// Its one item.
+	///
+	/// # Panics
+	///
+	/// If it holds none, or more than one.
+	fn only(self) -> T;
+}
+
+impl<T> Only<T> for Vec<T> {
+	fn only(self) -> T {
+		let count = self.len();
+		match self.into_iter().next() {
+			Some(only) if count == 1 => only,
+			_ => panic!("{count} items, and not one"),
+		}
+	}
+}
+
 /// A content of `len` bytes, different for each `seed`, that no compression makes shorter, as
 /// a photo's: for tests that count on how long its sealed blob is, or change bytes in it.
 #[must_use]

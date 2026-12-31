@@ -11,7 +11,7 @@ use nibkeep_base::{EntityId, StatementId};
 use nibkeep_log::{Log, Payload};
 use nibkeep_model::storage::{Infallibly, Statements};
 use nibkeep_model::{Operation, Statement, Value, fields};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{Only as _, TestRng};
 
 const PIN: &str = "org.example.pin";
 const NOTE: &str = "org.example.note";
@@ -214,7 +214,7 @@ impl Plain {
 			Does::Purges(item) => {
 				let key = self.space.key(piece.who);
 				let purge = log.purge(key, keys, [self.items[&item]], at(after), rng);
-				let purge = purge.expect("purges");
+				let purge = purge.expect("purges").only();
 				assert_eq!(
 					purge.change.purges().changes,
 					[self.pieces[FIRST].id()].into()

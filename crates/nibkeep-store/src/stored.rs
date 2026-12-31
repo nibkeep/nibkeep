@@ -1597,11 +1597,11 @@ impl StoredLog {
 		statements: &[StatementId],
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<Parcel, StoreError> {
+	) -> Result<Vec<Parcel>, StoreError> {
 		self.purge_with_blobs(author, keys, statements, (&[], false), wall_millis, rng)
 	}
 
-	/// Purges values as [`StoredLog::purge`] does, and in the same change the blobs with
+	/// Purges values as [`StoredLog::purge`] does, and with them the blobs with
 	/// the content hashes `contents`, as [`Log::purge_with_blobs`] does: deletes their
 	/// wrapped keys from the disk, then the files of their sealed copies, which the caller
 	/// opened first ([`StoredLog::check_opened_blob`]).
@@ -1617,7 +1617,7 @@ impl StoredLog {
 		contents: (&[Hash], bool),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
-	) -> Result<Parcel, StoreError> {
+	) -> Result<Vec<Parcel>, StoreError> {
 		self.check_not_in_batch()?;
 		self.changing(keys, |stored| {
 			stored.waiting.last_wall = Some(wall_millis);
@@ -1625,7 +1625,7 @@ impl StoredLog {
 			let ordinary = named.iter().copied().filter(|_| !of_secrets).collect();
 			let going = stored.going(statements, &ordinary, keys)?;
 			let naming = stored.recipes_naming(&going, keys)?;
-			let parcel = stored.log.purge_with_blobs(
+			let parcels = stored.log.purge_with_blobs(
 				author,
 				keys,
 				statements.iter().copied(),
@@ -1635,13 +1635,13 @@ impl StoredLog {
 			)?;
 			let applied = stored.log.take_applied();
 			let mut writes = Writes {
-				changes: vec![parcel.clone()],
+				changes: parcels.clone(),
 				purged_recipes: stored.naming_gone(naming)?,
 				..Writes::default()
 			};
 			let purged_blobs = stored.save_destroyed(&mut writes, &applied, keys)?;
 			stored.remove_blob_files(&purged_blobs);
-			Ok(parcel)
+			Ok(parcels)
 		})
 	}
 

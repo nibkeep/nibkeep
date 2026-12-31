@@ -4,6 +4,7 @@
 //!
 //! [technical design: copies that wait]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#911-copies-that-wait
 
+use nibkeep_testkit::Only as _;
 use std::collections::BTreeSet;
 
 use crate::common::{Device, add, field, items, set, text, texts};
@@ -143,7 +144,8 @@ fn a_purged_value_comes_back_as_it_was_once_restored() {
 			start() + 120_000,
 			&mut space.rng,
 		)
-		.expect("purges the old address");
+		.expect("purges the old address")
+		.only();
 	space
 		.desktop
 		.log
@@ -260,7 +262,8 @@ fn a_purge_after_a_restore_purges_again() {
 			start() + 120_000,
 			&mut space.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	space
 		.desktop
 		.log
@@ -311,7 +314,8 @@ fn a_purge_after_a_restore_purges_again() {
 			start() + 240_000,
 			&mut space.rng,
 		)
-		.expect("purges again");
+		.expect("purges again")
+		.only();
 	space
 		.desktop
 		.log
@@ -345,7 +349,8 @@ fn a_restore_does_not_undo_a_purge_it_does_not_build_on() {
 			start() + 120_000,
 			&mut space.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	space
 		.desktop
 		.log
@@ -374,7 +379,8 @@ fn a_restore_does_not_undo_a_purge_it_does_not_build_on() {
 			start() + 130_000,
 			&mut space.rng,
 		)
-		.expect("purges too");
+		.expect("purges too")
+		.only();
 	space
 		.desktop
 		.log
@@ -467,7 +473,8 @@ fn a_purged_secret_and_a_purged_blob_key_come_back_once_restored() {
 			start() + 60_000,
 			&mut space.rng,
 		)
-		.expect("purges the password");
+		.expect("purges the password")
+		.only();
 	let blob = space
 		.phone
 		.log

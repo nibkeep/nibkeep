@@ -11,6 +11,7 @@
 //! [technical design: claims]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#139-claims-to-the-admin-role
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use crate::common::{DRIFT, counts_in, pair, send, text, texts};
 use nibkeep_base::{EntityId, SpaceId, StatementId};
@@ -194,6 +195,7 @@ impl Family {
 			.log
 			.purge(&key, &keys, [statement], wall, &mut self.rng)
 			.expect("makes the purge")
+			.only()
 	}
 
 	/// The statement that a change of one operation asserts.

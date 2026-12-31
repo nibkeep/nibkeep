@@ -478,7 +478,8 @@ impl Library {
 		let deleted = self
 			.settle_checkouts_in(space, &known, wall_millis, rng)
 			.unwrap_or_default();
-		Ok((deleted, purged.change.purges().blobs.len()))
+		let blobs = purged.iter().map(|purge| purge.change.purges().blobs.len());
+		Ok((deleted, blobs.sum()))
 	}
 }
 

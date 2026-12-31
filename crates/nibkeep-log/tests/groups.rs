@@ -12,6 +12,7 @@
 //! [technical design: groups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#138-groups
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use crate::common::{DRIFT, counts_in, pair, send, text, texts};
 use nibkeep_base::{EntityId, SpaceId, StatementId};
@@ -354,6 +355,7 @@ impl Families {
 			.space
 			.purge(&key, &keys, [statement], wall, &mut self.rng)
 			.expect("makes the purge")
+			.only()
 	}
 
 	/// Device `by` names an entity of the space.

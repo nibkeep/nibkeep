@@ -9,6 +9,7 @@
 //! [technical design: sharing]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#13-sharing
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use crate::common::{Device, add, counts_in, pair, send, text, texts};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -19,7 +20,7 @@ use nibkeep_governance::{
 	revoke_recovery_code, state_recovery_code, state_recovery_entry,
 };
 use nibkeep_log::{ChangeId, LogError, Parcel, SpaceKeys};
-use nibkeep_model::storage::Infallibly;
+use nibkeep_model::storage::{Infallibly, Statements as _};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
 
@@ -383,7 +384,8 @@ fn an_editor_purges_what_their_member_signed_and_only_an_admin_purges_content() 
 	let own = device
 		.log
 		.purge(&device.key, &keys, [partners_caption], wall, rng)
-		.expect("purges its own");
+		.expect("purges its own")
+		.only();
 	let wall = family.tick();
 	let device = &mut family.devices[1];
 	let others = device
@@ -395,7 +397,8 @@ fn an_editor_purges_what_their_member_signed_and_only_an_admin_purges_content() 
 			wall,
 			&mut family.rng,
 		)
-		.expect("makes the purge");
+		.expect("makes the purge")
+		.only();
 	// Content: the partner holds a blob's key, and purges it.
 	let content = Hash::of(b"a scanned print");
 	let sealed = Hash::of(b"its sealed copy");
@@ -440,7 +443,8 @@ fn who_may_purge_something_may_restore_it_and_nobody_else() {
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges both");
+		.expect("purges both")
+		.only();
 	family.sync_all();
 	assert!(family.counts(&purge));
 	nibkeep_testkit::assert_empty!(family.captions());
@@ -502,7 +506,8 @@ fn a_restore_set_aside_leaves_what_it_restored_purged_again() {
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	family.sync_all();
 	// The partner restores their own caption, while the founder, who has not seen it,
 	// makes them a viewer.
@@ -559,7 +564,8 @@ fn a_purge_that_comes_to_count_late_leaves_what_a_restore_after_it_brought_back(
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	family.sync_all();
 	assert!(!family.counts(&purge));
 	assert_eq!(family.captions(), ["the partner's"]);
@@ -1617,10 +1623,126 @@ fn a_viewer_who_names_a_secret_hides_it_from_nobody_and_keeps_nobody_from_purgin
 	let purge = (partner
 		.log
 		.purge(&partner.key, &keys, [id], wall, &mut family.rng))
-	.expect("purges");
+	.expect("purges")
+	.only();
 	family.sync_all();
 	assert!(family.counts(&purge));
 	for device in &family.devices {
 		assert_eq!(texts(&device.log, login, PASSWORD), Vec::<String>::new());
+	}
+}
+
+/// A viewer may write on their own record, and chooses the IDs of what they write there: also
+/// those of a caption and of a password. Both stay as they are, for whoever got the viewer's
+/// statements before them or after, and can be replaced and purged alone.
+#[test]
+fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
+	const PASSWORD: &str = "org.example.password";
+	let mut family = Family::new("a viewer's IDs", &[FOUNDER, PARTNER, SISTER, FOUNDER]);
+	let secrets = family.rng.key();
+	family.keys.insert_secrets(0, secrets);
+	for device in &mut family.devices {
+		device.log.set_secret_fields([common::field(PASSWORD)]);
+	}
+	family.invite(0, 1, EDITOR);
+	family.invite(0, 2, VIEWER);
+	family.list(0, 3);
+	family.sync_all();
+	let (login, sister) = (family.rng.entity_id(), family.members[SISTER]);
+	let password = Statement::new(
+		family.rng.statement_id(),
+		login,
+		common::field(PASSWORD),
+		text("hunter2"),
+	);
+	let secret = password.id;
+	let (_, caption) = family.caption(1, "Grandma at the lake");
+	family.commit(1, vec![Operation::assert(password)]);
+	family.sync(1, 2);
+	let named = [caption, secret].map(|id| {
+		let name = Statement::new(id, sister, fields::NAME, text("the sister"));
+		Operation::assert(name)
+	});
+	let viewers = named.map(|operation| family.commit(2, vec![operation]));
+	// The founder's second device gets the viewer's before the partner's, by itself.
+	let wall = family.tick();
+	let keys = family.keys.clone();
+	for parcel in &viewers {
+		let _ = family.devices[3].log.receive(parcel.clone(), &keys, wall);
+	}
+	family.sync_all();
+	assert!(viewers.iter().all(|change| family.counts(change)));
+	for device in &family.devices {
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the lake"]
+		);
+		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
+		let names = texts(&device.log, sister, "org.nibkeep.name");
+		assert_eq!(names, ["the sister"; 2]);
+	}
+
+	// The partner corrects the caption, and the founder purges the sister's two names, which
+	// takes neither the first caption from the history nor the password.
+	let corrected = Statement::new(
+		family.rng.statement_id(),
+		family.photo,
+		common::field(CAPTION),
+		text("Grandma at the sea"),
+	);
+	family.commit(1, vec![Operation::replace(corrected, [caption])]);
+	family.sync_all();
+	let state = family.devices[0].log.state();
+	let names = state.current(sister, &fields::NAME).infallible();
+	let names: Vec<StatementId> = names.iter().map(|name| name.id).collect();
+	assert_eq!(names.len(), 2);
+	let wall = family.tick();
+	let founder = &mut family.devices[0];
+	(founder.log)
+		.purge(&founder.key, &keys, names, wall, &mut family.rng)
+		.expect("purges");
+	family.sync_all();
+	for device in &family.devices {
+		assert_eq!(
+			texts(&device.log, sister, "org.nibkeep.name"),
+			Vec::<String>::new()
+		);
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the sea"]
+		);
+		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
+		let first = device.log.state().storage().goes_by(caption, family.photo);
+		let first = device
+			.log
+			.state()
+			.statement(first.infallible())
+			.infallible();
+		assert_eq!(
+			first.expect("in the history").value,
+			text("Grandma at the lake")
+		);
+	}
+
+	// Purging the password leaves everything else.
+	let wall = family.tick();
+	let partner = &mut family.devices[1];
+	let its = partner.log.state().storage().goes_by(secret, login);
+	(partner.log)
+		.purge(
+			&partner.key,
+			&keys,
+			[its.infallible()],
+			wall,
+			&mut family.rng,
+		)
+		.expect("purges");
+	family.sync_all();
+	for device in &family.devices {
+		assert_eq!(texts(&device.log, login, PASSWORD), Vec::<String>::new());
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the sea"]
+		);
 	}
 }

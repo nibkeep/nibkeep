@@ -39,16 +39,6 @@ impl Coming<'_> {
 	}
 }
 
-/// The ordinary statements that the operations of a payload state.
-fn stated<'a>(
-	operations: impl IntoIterator<Item = &'a Operation>,
-) -> impl Iterator<Item = StatementId> {
-	(operations.into_iter()).filter_map(|operation| match operation {
-		Operation::Assert { statement, .. } => Some(statement.id),
-		_ => None,
-	})
-}
-
 impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// The purges that may come to count as the log takes a change in, as what it holds now
 	/// tells, each with what is there of it: the change itself, those that wait and that it
@@ -209,7 +199,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					continue;
 				}
 				if let Some(payload) = read_payload(&accepted, keys).ok().flatten() {
-					going.extend(stated(payload.all_operations()));
+					going.extend(self.stated(payload.all_operations())?);
 				}
 			}
 		}
@@ -227,15 +217,28 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 						.ok()
 				})
 				.flatten();
-			for statement in payload
-				.iter()
-				.flat_map(|payload| stated(payload.all_operations()))
-			{
+			let operations = payload.iter().flat_map(Payload::all_operations);
+			for statement in self.stated(operations)? {
 				going.remove(&statement);
 			}
 		}
 		let going = self.stated_only_by(going, &changes, keys)?;
 		Ok((changes, going))
+	}
+
+	/// The ordinary statements that operations state, by the IDs that they go by in the state.
+	fn stated<'a>(
+		&self,
+		operations: impl IntoIterator<Item = &'a Operation>,
+	) -> Result<BTreeSet<StatementId>, LogError> {
+		let storage = self.state.storage();
+		let mut stated = BTreeSet::new();
+		for operation in operations {
+			if let Operation::Assert { statement, .. } = operation {
+				stated.insert(self.read(storage.goes_by(statement.id, statement.entity))?);
+			}
+		}
+		Ok(stated)
 	}
 
 	/// Of these ordinary statements, those that no change states whose payload stays once those
@@ -270,7 +273,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 					&& let Ok(Some(payload)) = read_payload(&accepted, keys)
 				{
 					let restated = payload.restated.values();
-					elsewhere.extend(stated(restated.flat_map(|part| &part.operations)));
+					elsewhere.extend(self.stated(restated.flat_map(|part| &part.operations))?);
 				}
 			}
 		}

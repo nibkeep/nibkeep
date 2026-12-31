@@ -499,7 +499,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			false
 		} else if let Some(payload) = &payload
 			&& ((ai_agent && !fits_an_ai_agent(payload))
-				|| self.writes_secret_plainly(change, payload, &governance)?)
+				|| self.plain_parts(change, payload, &governance)?.any())
 		{
 			false
 		} else {
@@ -1322,7 +1322,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		let built_on = self.ancestors_of_marks(after, before)?;
 		// One that no longer counts: those whose payloads added nothing, as they wrote the
 		// field in plain, may add what they hold again; and if another still makes the field
-		// secret, those that only the first built on add nothing any more.
+		// secret, those that only the first built on add nothing any more. A purge may add only
+		// some of what it states again, so it is decided again either way.
 		let (unmarked, exposed) = lost_marks(before, after);
 		if newly_governed || !losing.is_empty() || !built_on.is_empty() || unmarked || purges_again
 		{
@@ -1334,7 +1335,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				let unseen = ordinary && built_on.iter().any(|ancestors| !ancestors.contains(&id));
 				let added_nothing = ordinary
 					&& (unmarked || !built_on.is_empty())
-					&& self.read(self.history.status(id))? == Some(Status::Ignored);
+					&& (!change.purges().changes.is_empty()
+						|| self.read(self.history.status(id))? == Some(Status::Ignored));
 				if newly_governed
 					|| losing.contains(change.author().as_bytes())
 					|| (purges_again && change.purges_or_restores())
@@ -1375,10 +1377,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// Decides again whether an accepted ordinary change counts, and takes it in or sets it
 	/// aside; from what its payload writes too if it was set aside or added nothing, or,
-	/// with `read_payloads`, as a field became secret for good. One that counts and writes
-	/// plainly what its author knew to be secret adds nothing, and one that no longer does
-	/// adds what it holds. Returns whether it was set aside after its header was acted on, so
-	/// that what it purged is to be counted again.
+	/// with `read_payloads`, as a field became secret for good. The parts of one that counts
+	/// that write a secret in plain add nothing, and those that no longer do add what they
+	/// hold. Returns whether it was set aside after its header was acted on, so that what it
+	/// purged is to be counted again.
 	fn decide_change(
 		&mut self,
 		id: ChangeId,
@@ -1417,39 +1419,54 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Err(error);
 		}
 		// An AI agent's change that writes what an AI agent may not is set aside, once its
-		// payload can be read; one that writes plainly what its author knew to be secret
-		// counts by its header, and its payload adds nothing. One that cannot be read yet is
-		// decided when it is completed, as is one set aside that comes to count.
+		// payload can be read; one that writes a secret in plain counts by its header, and that
+		// part of its payload adds nothing. One that cannot be read yet is decided when it is
+		// completed, as is one set aside that comes to count.
 		let ai_agent = governance.is_ai_agent(accepted.change.author().as_bytes());
 		// What added nothing for good stays so: a purged change has no payload left, and one
 		// that does not fit never will.
 		let added_nothing =
 			accepted.status == Status::Ignored && !self.read(self.history.is_change_purged(id))?;
-		let read =
-			ai_agent || read_payloads || accepted.status == Status::SetAside || added_nothing;
+		let states_again = !accepted.change.purges().changes.is_empty();
+		let read = ai_agent
+			|| read_payloads
+			|| states_again
+			|| accepted.status == Status::SetAside
+			|| added_nothing;
 		let payload = match payload {
 			Some(payload) => Some(payload),
 			None if counts && read => read_payload(&accepted, keys).ok().flatten(),
 			None => None,
 		};
-		let mut plainly = None;
+		// Whether the parts that write a secret in plain leave nothing of it, and whether the
+		// state holds the others alone.
+		let mut adds = None;
 		if counts
 			&& read
 			&& let Some(payload) = &payload
 		{
 			counts = !ai_agent || fits_an_ai_agent(payload);
-			plainly = Some(self.writes_secret_plainly(&accepted.change, payload, governance)?);
+			let plain = self.plain_parts(&accepted.change, payload, governance)?;
+			let nothing = plain.leave_out_of(&mut payload.clone());
+			let is_held = accepted.status != Status::Applied
+				|| !states_again
+				|| self.holds_all_but(&accepted.change, payload, &plain)?;
+			adds = Some((!nothing, is_held));
 		}
 		match (counts, accepted.status) {
 			// What its header says stays acted on.
-			(true, Status::Applied) if plainly == Some(true) => {
+			(true, Status::Applied) if matches!(adds, Some((false, _))) => {
 				self.set_status(id, Status::Ignored)?;
+				self.stale = true;
+				Ok(false)
+			}
+			(true, Status::Applied) if matches!(adds, Some((_, false))) => {
 				self.stale = true;
 				Ok(false)
 			}
 			(true, Status::Ignored)
 				if added_nothing
-					&& plainly == Some(false)
+					&& matches!(adds, Some((true, _)))
 					&& let Some(payload) = &payload
 					&& self.payload_fits(&accepted.change, payload)? =>
 			{

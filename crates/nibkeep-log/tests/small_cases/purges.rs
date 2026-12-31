@@ -20,6 +20,10 @@ const ADDRESS: &str = "org.example.address";
 const PHONE: &str = "org.example.phone";
 const NOTE: &str = "org.example.note";
 
+/// The most changes of a case that arrive in every order. Of more, those of one act come
+/// together.
+const ALL_ORDERS: usize = 5;
+
 /// What an act does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 enum Deed {
@@ -164,8 +168,6 @@ struct Doing {
 	restores: BTreeSet<usize>,
 	restores_password: bool,
 	demotes: bool,
-	/// The values that its author meant to purge.
-	taking: BTreeSet<Item>,
 }
 
 impl Doing {
@@ -197,12 +199,26 @@ struct Right {
 	current: BTreeSet<Item>,
 }
 
+/// What an act came to.
+#[derive(Clone, Debug)]
+struct Done {
+	/// The numbers of its changes, in their order: one, or, of a purge, one more where two
+	/// changes that it purges each sealed the password, which stays.
+	changes: Vec<usize>,
+	/// The values that its author meant to purge.
+	taking: BTreeSet<Item>,
+	/// The values that were gone before, by purges that it took over, and so are gone for good
+	/// by it too.
+	gone_before: BTreeSet<Item>,
+}
+
 /// The changes of a case, as they are reckoned with, without a log.
 struct Reckoning {
 	members: bool,
 	changes: Vec<Doing>,
 	/// How many of them the case starts with.
 	first: usize,
+	acts: Vec<Done>,
 }
 
 impl Reckoning {
@@ -219,7 +235,6 @@ impl Reckoning {
 				restores: BTreeSet::new(),
 				restores_password: false,
 				demotes: false,
-				taking: BTreeSet::new(),
 			}
 		};
 		let written = [Item::Address, Item::Phone, Item::Password].map(Part::Has);
@@ -236,6 +251,7 @@ impl Reckoning {
 			members,
 			changes: vec![doing(Who::Editor, 10, &[], &written), second],
 			first: 2,
+			acts: Vec::new(),
 		}
 	}
 
@@ -304,7 +320,7 @@ impl Reckoning {
 		for &change in counting.difference(&purged) {
 			for &(first, part) in &doing(change).says {
 				match part {
-					Part::Has(Item::Password) if password_purged => {}
+					Part::Has(Item::Password) => {}
 					Part::Has(item) => {
 						let at = doing(first).at;
 						let known = shown.entry(item).or_insert(at);
@@ -315,6 +331,13 @@ impl Reckoning {
 					}
 				}
 			}
+		}
+		// A sealed value opens from the first change that seals it, by the changes' own times.
+		let sealing = (counting.difference(&purged).map(|&change| doing(change)))
+			.flat_map(|by| by.says.iter().map(move |said| (by.at, said)))
+			.filter(|(_, (_, part))| !password_purged && *part == Part::Has(Item::Password));
+		if let Some((_, (first, _))) = sealing.min() {
+			shown.insert(Item::Password, doing(*first).at);
 		}
 		let current = (shown.keys().copied())
 			.filter(|item| !replaced.contains(item))
@@ -328,13 +351,44 @@ impl Reckoning {
 		}
 	}
 
-	/// Adds the act of this number, and returns its values to purge; `None` where there is
-	/// nothing for it to do. A purge names every change it knows that says one of the values,
-	/// and says again what else they said.
-	fn add(&mut self, number: usize, act: &Act) -> Option<BTreeSet<Item>> {
-		let knows: BTreeSet<usize> = (0..self.first)
-			.chain(act.knows.iter().map(|known| known + self.first))
-			.collect();
+	/// The orders in which the changes of each act come together, in their order or the other
+	/// way round: every order of the acts, after what the case starts with, or, if `shuffled`,
+	/// with each change that it starts with anywhere among them.
+	fn orders_by_act(&self, shuffled: bool) -> Vec<Vec<usize>> {
+		let acts = self.acts.iter().map(|act| act.changes.clone());
+		let (before, apart): (Vec<usize>, Vec<Vec<usize>>) = if shuffled {
+			let first = (0..self.first).map(|change| vec![change]);
+			(Vec::new(), first.chain(acts).collect())
+		} else {
+			((0..self.first).collect(), acts.collect())
+		};
+		let ways: &[bool] = if apart.iter().any(|changes| changes.len() > 1) {
+			&[false, true]
+		} else {
+			&[false]
+		};
+		let in_order = |order: &[usize], back: bool| {
+			let changes = order.iter().flat_map(|&at| {
+				let mut changes = apart[at].clone();
+				if back {
+					changes.reverse();
+				}
+				changes
+			});
+			before.iter().copied().chain(changes).collect()
+		};
+		(orders(apart.len()).iter())
+			.flat_map(|order| ways.iter().map(|&back| in_order(order, back)))
+			.collect()
+	}
+
+	/// Adds the act of this number, and returns whether there is anything for it to do.
+	fn add(&mut self, number: usize, act: &Act) -> bool {
+		let known = act
+			.knows
+			.iter()
+			.flat_map(|&known| &self.acts[known].changes);
+		let knows: BTreeSet<usize> = (0..self.first).chain(known.copied()).collect();
 		let change = self.changes.len();
 		let right = self.right(&knows);
 		let mut doing = Doing {
@@ -347,7 +401,6 @@ impl Reckoning {
 			restores: BTreeSet::new(),
 			restores_password: false,
 			demotes: act.deed == Deed::Demotes,
-			taking: BTreeSet::new(),
 		};
 		let is_address = |item: &Item| item.field() == ADDRESS;
 		let current = right.current.iter().copied();
@@ -381,37 +434,108 @@ impl Reckoning {
 			}
 			Deed::Demotes => {}
 		}
-		for &known in right.counting.difference(&right.purged) {
-			let says = &self.changes[known].says;
-			let ordinary = |item: &Item| *item != Item::Password && purging.contains(item);
-			if says
-				.iter()
-				.any(|(_, part)| matches!(part, Part::Has(item) if ordinary(item)))
-			{
-				doing.purges.insert(known);
-				let again = says.iter().copied();
-				doing.says.extend(again.filter(
-					|(_, part)| !matches!(part, Part::Has(item) if purging.contains(item)),
-				));
-			}
-		}
 		doing.purges_password |= purging.contains(&Item::Password);
+		let first = self.changes.len();
+		let apart = self.purge(&mut doing, &purging, &right);
 		let nothing = doing.says.is_empty()
 			&& doing.purges.is_empty()
 			&& !doing.purges_password
 			&& doing.restores.is_empty()
 			&& !doing.restores_password
 			&& !doing.demotes;
-		doing.taking.clone_from(&purging);
-		self.changes.push(doing);
-		(!nothing).then_some(purging)
+		if !nothing {
+			self.changes.push(doing);
+		}
+		for mut next in apart {
+			// Each builds on those before it.
+			next.knows.extend(first..self.changes.len());
+			self.changes.push(next);
+		}
+		let named = self.changes[first..].iter().flat_map(|doing| &doing.purges);
+		let gone_before = (named.filter(|named| right.purged.contains(named)))
+			.flat_map(|&named| self.changes[named].says.iter())
+			.filter_map(|&(_, part)| match part {
+				Part::Has(item) if !right.shown.contains_key(&item) => Some(item),
+				_ => None,
+			})
+			.collect();
+		self.acts.push(Done {
+			changes: (first..self.changes.len()).collect(),
+			taking: purging,
+			gone_before,
+		});
+		self.changes.len() > first
+	}
+
+	/// Has `doing` purge every change it knows that says one of the values, and say again what
+	/// else each said, and what was taken away in it. Returns a purge apart of each whose
+	/// password another of them sealed too, as one change says again one sealing of it.
+	fn purge(&self, doing: &mut Doing, purging: &BTreeSet<Item>, right: &Right) -> Vec<Doing> {
+		let mut apart: Vec<Doing> = Vec::new();
+		let mut all: Vec<usize> = right.counting.difference(&right.purged).copied().collect();
+		all.sort_by_key(|&known| self.changes[known].at);
+		for known in all {
+			let says = &self.changes[known].says;
+			let is_taken = |part: &Part| matches!(part, Part::Has(item) if purging.contains(item));
+			let ordinary = |part: &Part| is_taken(part) && *part != Part::Has(Item::Password);
+			if !says.iter().any(|(_, part)| ordinary(part)) {
+				continue;
+			}
+			// What an earlier purge that says it again had purged stays purged without it.
+			let first = (says.iter().filter(|(_, part)| ordinary(part)))
+				.map(|&(first, _)| first)
+				.filter(|&first| first != known);
+			for first in first {
+				(doing.purges).extend(self.purges_of(known, first));
+			}
+			let rest: BTreeSet<(usize, Part)> = (says.iter().copied())
+				.filter(|(_, part)| !is_taken(part))
+				.collect();
+			let sealed = |says: &BTreeSet<(usize, Part)>| {
+				says.iter()
+					.find(|(_, part)| *part == Part::Has(Item::Password))
+					.map(|&(first, _)| first)
+			};
+			let its = sealed(&rest);
+			let mut others = std::iter::once(&mut *doing).chain(&mut apart);
+			let taking = others.find(|other| {
+				its.is_none() || sealed(&other.says).is_none_or(|sealed| its == Some(sealed))
+			});
+			if let Some(taking) = taking {
+				taking.purges.insert(known);
+				taking.says.extend(rest);
+			} else {
+				let mut one = doing.clone();
+				(one.purges, one.says) = ([known].into(), rest);
+				one.purges_password = false;
+				apart.push(one);
+			}
+		}
+		apart
+	}
+
+	/// The change `first`, and every purge of it that `purge` purged, or that one of those did.
+	fn purges_of(&self, purge: usize, first: usize) -> BTreeSet<usize> {
+		let mut found: BTreeSet<usize> = [first].into();
+		let mut next: Vec<usize> = self.changes[purge].purges.iter().copied().collect();
+		while let Some(earlier) = next.pop() {
+			let its = &self.changes[earlier].purges;
+			if its.contains(&first) {
+				found.insert(earlier);
+			}
+			next.extend(its);
+		}
+		found
 	}
 
 	/// Checks by the words of rule 10 alone what shows in the end: a value that a counting change
 	/// wrote stays unless a counting one took it, and one that was taken is gone, unless
-	/// something was restored or another change that says it was not known as it was taken.
+	/// something was restored or another change that says it was not known as it was taken. What
+	/// a purge took that another took over stays gone with that one.
 	fn follows_the_rule(&self, right: &Right, shown: &Shown) -> Result<(), String> {
 		let counting: Vec<&Doing> = right.counting.iter().map(|&at| &self.changes[at]).collect();
+		// An act of which only a part counts took what that part could.
+		let counts = |change: &usize| right.counting.contains(change);
 		for item in Item::all(self.changes.len() - self.first) {
 			let is_there = shown.shown.contains_key(&item);
 			let written = (right.counting.iter()).any(|&change| {
@@ -419,19 +543,24 @@ impl Reckoning {
 					.says
 					.contains(&(change, Part::Has(item)))
 			});
-			let mut taking = counting.iter().filter(|doing| doing.taking.contains(&item));
-			if written && taking.clone().next().is_none() && !is_there {
+			let taking = || self.acts.iter().filter(|act| act.taking.contains(&item));
+			let mut gone = (self.acts.iter())
+				.filter(|act| act.taking.contains(&item) || act.gone_before.contains(&item));
+			if written && !gone.any(|act| act.changes.iter().any(counts)) && !is_there {
 				return Err(format!("{item:?} is gone, though nobody took it"));
 			}
 			let restored = counting
 				.iter()
 				.any(|doing| doing.restores_password || !doing.restores.is_empty());
-			let every_saying = |by: &Doing| {
+			let every_saying = |act: &Done| {
+				let last = act.changes.last().expect("it does something");
 				(right.counting.iter()).all(|&change| {
-					by.knows.contains(&change) || !self.says(change, Part::Has(item))
+					self.changes[*last].knows.contains(&change)
+						|| !self.says(change, Part::Has(item))
 				})
 			};
-			if !restored && is_there && taking.any(|by| every_saying(by)) {
+			let took = |act: &&Done| act.changes.iter().all(counts) && every_saying(act);
+			if !restored && is_there && taking().any(|act| took(&act)) {
 				return Err(format!("{item:?} shows, though it was purged"));
 			}
 		}
@@ -521,17 +650,18 @@ impl Purging {
 		}
 	}
 
-	/// Makes the change of an act, whose author has the changes that it knows: as a replica
-	/// makes it, but for one that a replica would not make. An error if what a replica makes
-	/// is not as reckoned: `purging` are the values that it is to purge.
+	/// Makes the changes of the act of this number, the last that was reckoned, whose author
+	/// has the changes that it knows: as a replica makes them, but for one that a replica would
+	/// not make. An error if what a replica makes is not as reckoned.
 	fn make(
 		&self,
 		act: &Act,
-		reckoning: &Reckoning,
-		(made, purging): (&[Made], &BTreeSet<Item>),
+		(reckoning, nth): (&Reckoning, usize),
+		made: &[Made],
 		rng: &mut TestRng,
-	) -> Result<Made, String> {
-		let number = reckoning.changes.len() - 1;
+	) -> Result<Vec<Made>, String> {
+		let done = &reckoning.acts[nth];
+		let number = done.changes[0];
 		let doing = &reckoning.changes[number];
 		let known: Vec<Made> = doing
 			.knows
@@ -561,7 +691,7 @@ impl Purging {
 					Part::Replaced(item) => Some(*item),
 					Part::Has(_) => None,
 				});
-				let item = Item::Written(number - reckoning.first);
+				let item = Item::Written(nth);
 				let operations = vec![self.write(item, replacing)];
 				(self.space).commit(act.who, (&mut log, keys), operations, doing.at, rng)
 			}
@@ -599,17 +729,22 @@ impl Purging {
 			| Deed::PurgesPhone
 			| Deed::PurgesPassword
 			| Deed::PurgesAll => {
-				let statements: Vec<StatementId> =
-					purging.iter().map(|item| self.items[item]).collect();
+				let taking = done.taking.iter();
+				let statements: Vec<StatementId> = taking.map(|item| self.items[item]).collect();
 				let key = self.space.key(act.who);
-				(log.purge(key, keys, statements, at(doing.at), rng))
-					.map_err(|error| format!("purging gives {error}"))?
+				let purges = (log.purge(key, keys, statements, at(doing.at), rng))
+					.map_err(|error| format!("purging gives {error}"))?;
+				let named: Vec<&BTreeSet<ChangeId>> = (purges.iter())
+					.map(|purge| &purge.change.purges().changes)
+					.collect();
+				let right = (done.changes.iter()).map(|&at| changes(&reckoning.changes[at].purges));
+				if !right.eq(named.iter().copied().cloned()) {
+					return Err(format!("{} purges name other changes", purges.len()));
+				}
+				return Ok(purges.into_iter().map(Made::from).collect());
 			}
 		};
-		if parcel.change.purges().changes != changes(&doing.purges) {
-			return Err("a purge names other changes".to_owned());
-		}
-		Ok(parcel.into())
+		Ok(vec![parcel.into()])
 	}
 
 	/// What a log shows.
@@ -629,7 +764,8 @@ impl Purging {
 	}
 
 	/// Checks a case in every order of arrival, but that what the case starts with comes first
-	/// unless `shuffled`. Returns in how many, or `None` if one of its acts has nothing to do.
+	/// unless `shuffled`, and that the changes of one act come together where there are many.
+	/// Returns in how many, or `None` if one of its acts has nothing to do.
 	fn check(
 		&self,
 		case: &Case,
@@ -640,23 +776,19 @@ impl Purging {
 		let mut reckoning = Reckoning::new(case.members, case.start);
 		let mut made = self.first.clone();
 		for (number, act) in case.acts.iter().enumerate() {
-			let purging = reckoning.add(number, act)?;
-			match self.make(act, &reckoning, (&made, &purging), rng) {
-				Ok(next) => made.push(next),
+			if !reckoning.add(number, act) {
+				return None;
+			}
+			match self.make(act, (&reckoning, number), &made, rng) {
+				Ok(next) => made.extend(next),
 				Err(wrong) => return Some(Err(format!("act {number}: {wrong}"))),
 			}
 		}
 		let mut ran = 0;
-		let every_order: Vec<Vec<usize>> = if shuffled {
+		let every_order = if shuffled && made.len() <= ALL_ORDERS {
 			orders(made.len())
 		} else {
-			let first = 0..reckoning.first;
-			(orders(case.acts.len()).into_iter())
-				.map(|acts| {
-					let acts = acts.into_iter().map(|act| act + reckoning.first);
-					first.clone().chain(acts).collect()
-				})
-				.collect()
+			reckoning.orders_by_act(shuffled)
 		};
 		for order in every_order {
 			for arrival in [Arrival::Whole, Arrival::PartsLate, Arrival::KeysLate] {
@@ -862,8 +994,10 @@ fn everyones() -> Vec<(Who, Deed)> {
 			[
 				Deed::Writes,
 				Deed::PurgesAddress,
+				Deed::PurgesOldAddress,
 				Deed::PurgesPhone,
 				Deed::PurgesPassword,
+				Deed::PurgesAll,
 				Deed::Restores,
 			]
 			.map(|deed| (who, deed)),
@@ -878,16 +1012,16 @@ fn everyones() -> Vec<(Who, Deed)> {
 fn a_purge_takes_what_it_names_and_nothing_else() {
 	let menu = anyones(&DEEDS[..5]);
 	check(&cases(false, Start::Edited, &menu, 2), true, 2_160);
-	check(&cases(false, Start::Twice, &menu, 2), true, 2_160);
+	check(&cases(false, Start::Twice, &menu, 2), true, 5_688);
 }
 
-/// 4,802 cases in 777,600 arrivals: about five minutes in a release build.
+/// 4,802 cases in 1,004,040 arrivals: about five minutes in a release build.
 #[test]
 #[ignore = "long: every order of three acts and what they start with, run by hand in release"]
 fn a_purge_takes_what_it_names_and_nothing_else_in_three_acts() {
 	let menu = anyones(&DEEDS);
 	check(&cases(false, Start::Edited, &menu, 3), true, 487_800);
-	check(&cases(false, Start::Twice, &menu, 3), true, 289_800);
+	check(&cases(false, Start::Twice, &menu, 3), true, 516_240);
 }
 
 #[test]
@@ -904,9 +1038,19 @@ fn a_purge_counts_only_from_whoever_may_purge() {
 	check(&cases(true, Start::Edited, &menu, 2), false, 420);
 }
 
-/// 19,208 cases in 216,468 arrivals: about ten minutes in a release build.
+#[test]
+fn what_an_admin_purged_stays_purged_without_an_earlier_purge() {
+	let menu = [
+		(Who::Admin, Deed::Demotes),
+		(Who::Admin, Deed::PurgesAll),
+		(Who::Editor, Deed::PurgesAddress),
+	];
+	check(&cases(true, Start::Edited, &menu, 3), false, 2_232);
+}
+
+/// 19,208 cases in 485,820 arrivals: about five minutes in a release build.
 #[test]
 #[ignore = "long: every order of three acts of five people, run by hand in release"]
 fn a_purge_counts_only_from_whoever_may_purge_in_three_acts() {
-	check(&cases(true, Start::Edited, &everyones(), 3), false, 216_468);
+	check(&cases(true, Start::Edited, &everyones(), 3), false, 485_820);
 }

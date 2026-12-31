@@ -1,6 +1,7 @@
 //! Secret fields: two layers of encryption, locking, and purging.
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use nibkeep_model::storage::{Infallibly, Statements as _};
 use std::collections::BTreeSet;
@@ -526,7 +527,8 @@ fn a_purged_value_is_gone_everywhere_and_what_it_replaced_stays_replaced() {
 		.phone
 		.log
 		.purge(&space.phone.key, &space.keys, [new], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	for (device, keys) in [
 		(&mut space.laptop, &space.keys),
 		(&mut space.archive, &space.archive_keys),
@@ -734,6 +736,7 @@ fn two_purges_of_one_changes_values_at_the_same_time_count_everywhere() {
 		(device.log)
 			.purge(&device.key, &space.keys, [id], at, &mut space.rng)
 			.expect("purges")
+			.only()
 	};
 	let first = purge(&mut space.phone, username_id, wall + 1_000);
 	let second = purge(&mut space.laptop, password_id, wall + 2_000);
