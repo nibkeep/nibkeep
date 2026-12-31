@@ -43,7 +43,7 @@ A secret file's content is in `std.secret-content`, a secret field ([Data model]
 - An entity that any statement, current or past, gave the type `std.secret-file` is a secret file for good, whatever its types are now.
 - A new file is secret, unless the person names it as ordinary, if:
   - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`. The names count in any case, as `SERVER.KEY` does, but those that are not secret only as they are spelled here;
-  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file: of the lines that match a path, the last one of the nearest file decides, and all in a secret folder is secret, whatever a line says of it by itself. A line and a path are each read in two ways, as they are spelled and with every letter in one case, in every language, and the line matches if any reading of it matches any of the path; one that begins with `!` matches only as both are spelled. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
+  - or a line of a `.nibsecret` file in the place matches it, whatever the case of that file's name, read as Git reads a `.gitignore` file: of the lines that match a path, the last one of the nearest file decides, and all in a secret folder is secret, whatever a line says of it by itself. A line and a path are each read in two ways, as they are spelled and with every letter in one case, in every language, and the line matches if any reading of it matches any of the path; one that begins with `!` matches only as both are spelled. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
   - or a secret file has or had its path.
 
 ### Git repositories
@@ -330,7 +330,7 @@ A place on demand is a live place whose files take no space on the disk until a 
 - **What is a placeholder.** A replica writes a file there as one, whether or not it holds the content. It writes whole:
   - a secret file;
   - a text that it merged from branches, as no version holds that;
-  - a `.nibignore` or `.nibsecret` file, as programs read these unasked;
+  - a `.nibignore` or `.nibsecret` file, in any case of its name, as programs read these unasked;
   - an empty file, as it has no content to ask for; one whose hash is not that of nothing is not empty, whatever length its version states;
   - a file that the person keeps on the device, if the replica holds its content.
 - **The name of a placeholder** says what it stands for, so that no program reads one to find out. It is text in three lines, with a line feed between them: `nibkeep-files/1`, the entity's ID, and the content hash of the version. The last line is empty for a folder, and for a file whose content only the disk or the space's secrets have.

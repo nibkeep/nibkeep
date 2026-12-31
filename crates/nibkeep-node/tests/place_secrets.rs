@@ -795,6 +795,28 @@ fn a_nibsecret_that_cannot_be_read_makes_every_new_file_beside_and_below_it_secr
 	}
 }
 
+/// Windows and macOS open `.nibsecret` where a folder holds `.NibSecret`. So it is one on every
+/// system, as the devices of a space differ in that.
+#[test]
+fn a_nibsecret_names_what_is_secret_in_whatever_case_its_name_is() {
+	let files: &[(&str, &[u8])] = &[("sub/.NibSecret", RULES.as_bytes()), ("a.txt", b"a")];
+	let mut devices = Devices::with_secrets("rules, another case", 2, files);
+	devices.write(LAPTOP, "sub/deeper/prod.tfvars", b"password = 1");
+	devices.write(LAPTOP, "prod.tfvars", b"not below it");
+	devices.commit(LAPTOP);
+	let personal = devices.libraries[LAPTOP].personal_space();
+	let secrets = devices.libraries[LAPTOP]
+		.folder_secrets(personal, devices.folder)
+		.expect("lists");
+	assert_eq!(secrets.secret, ["sub/deeper/prod.tfvars"]);
+	// What could make a file ordinary waits for a yes, as for one in lower case.
+	devices.edit(DESK, "sub/.NibSecret", b"*.pass\n");
+	devices.sync_all();
+	let held = devices.update(LAPTOP).held;
+	assert!(held.contains(&"sub/.NibSecret".to_owned()), "{held:?}");
+	assert_eq!(devices.read(LAPTOP, "sub/.NibSecret"), RULES);
+}
+
 #[test]
 fn a_diff_shows_that_a_secret_file_changed_and_its_lines_only_when_asked() {
 	let mut rng = TestRng::new("place secret diff");

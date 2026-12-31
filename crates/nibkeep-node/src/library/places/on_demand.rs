@@ -289,7 +289,7 @@ fn moment_of(nanos: i64) -> Option<SystemTime> {
 /// Whether programs read the file at `path` of a place unasked, so that it is never away:
 /// `.nibignore` and `.nibsecret` files.
 fn is_read_unasked(path: &str) -> bool {
-	split(path).1 == NIBIGNORE || is_nibsecret(path)
+	split(path).1.eq_ignore_ascii_case(NIBIGNORE) || is_nibsecret(path)
 }
 
 /// Whether anything in the folder at `root` has no content on the disk.

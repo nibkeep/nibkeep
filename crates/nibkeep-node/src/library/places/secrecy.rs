@@ -5,8 +5,10 @@
 //!
 //! [technical design: secrets in folders]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#157-secrets-in-folders
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::Read;
+use std::path::Path;
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -131,14 +133,11 @@ impl Rules {
 	pub(crate) fn of_copy(found: &BTreeMap<String, Found>) -> Self {
 		let mut files = Vec::new();
 		for (path, at) in found {
-			let folder = match path.rsplit_once('/') {
-				Some((folder, NIBSECRET)) => folder.to_owned(),
-				None if path == NIBSECRET => String::new(),
-				_ => continue,
-			};
-			if at.kind != FoundKind::File {
+			if at.kind != FoundKind::File || !is_nibsecret(path) {
 				continue;
 			}
+			let folder = path.rsplit_once('/').map_or("", |(folder, _)| folder);
+			let folder = folder.to_owned();
 			let text = read_text(at);
 			files.push((
 				folder,
@@ -156,20 +155,21 @@ impl Rules {
 	/// The built-in names and the `.nibsecret` files in the folders of these files, up to the
 	/// place's, each file by its path there: what says whether they are secret.
 	pub(crate) fn above(files: &[(&str, &Found)]) -> Self {
-		let mut found = BTreeMap::new();
+		let (mut found, mut looked) = (BTreeMap::new(), BTreeSet::new());
 		for (path, at) in files {
 			let mut folder = *path;
 			for on_disk in at.on_disk.ancestors().skip(1) {
-				let (above, name) = match folder.rsplit_once('/') {
-					Some((above, _)) => (above, format!("{above}/{NIBSECRET}")),
-					None => ("", NIBSECRET.to_owned()),
-				};
-				if !found.contains_key(&name)
-					&& let Ok(at) = look(&on_disk.join(NIBSECRET))
-				{
-					found.insert(name, at);
+				folder = folder.rsplit_once('/').map_or("", |(above, _)| above);
+				// Those above it were looked for with it.
+				if !looked.insert(folder.to_owned()) {
+					break;
 				}
-				folder = above;
+				for name in nibsecrets_in(on_disk) {
+					if let Ok(at) = look(&on_disk.join(&name)) {
+						let below = if folder.is_empty() { "" } else { "/" };
+						found.insert(format!("{folder}{below}{name}"), at);
+					}
+				}
 				if folder.is_empty() {
 					break;
 				}
@@ -200,6 +200,20 @@ impl Rules {
 			names.say(relative, is_folder)
 		})
 	}
+}
+
+/// The names of the `.nibsecret` files in a folder on the disk, in whatever case they are.
+fn nibsecrets_in(folder: &Path) -> Vec<String> {
+	let entries = fs::read_dir(folder).into_iter().flatten().flatten();
+	let mut names: Vec<String> = entries
+		.filter_map(|entry| entry.file_name().into_string().ok())
+		.filter(|name| is_nibsecret(name))
+		.collect();
+	// It is looked for by its name also in a folder that cannot be listed.
+	if names.is_empty() {
+		names.push(NIBSECRET.to_owned());
+	}
+	names
 }
 
 /// Whether a `.nibsecret` file that holds `becomes` could leave a file ordinary that it makes
