@@ -81,12 +81,15 @@ impl Names {
 	fn say(&self, path: &str, is_folder: bool) -> Option<bool> {
 		let folded = fold(path);
 		(self.turns.iter().rev()).find_map(|turn| {
-			let at = if turn.is_exception { path } else { &folded };
-			match turn.names.matched(at, is_folder) {
-				Match::Ignore(_) => Some(true),
-				Match::Whitelist(_) => Some(false),
-				Match::None => None,
-			}
+			// What is secret is so as it is spelled too: `[!a-z]` names an upper case alone.
+			let folded = (!turn.is_exception && folded != path).then_some(folded.as_str());
+			([Some(path), folded].into_iter().flatten()).find_map(|at| {
+				match turn.names.matched(at, is_folder) {
+					Match::Ignore(_) => Some(true),
+					Match::Whitelist(_) => Some(false),
+					Match::None => None,
+				}
+			})
 		})
 	}
 }
@@ -230,7 +233,7 @@ fn matcher<'a>(lines: impl Iterator<Item = &'a str>) -> Names {
 		if is_exception {
 			patterns::add(builder, line);
 		} else {
-			// A range such as `[Z-a]` holds more as it is spelled, and no name has an upper case.
+			// A range such as `[Z-a]` holds more as it is spelled.
 			patterns::add(builder, line);
 			patterns::add(builder, &fold(line).replace("[:upper:]", "[:lower:]"));
 		}
@@ -421,6 +424,8 @@ mod tests {
 			let (mut more, mut less) = (Vec::new(), Vec::new());
 			for (path, is_secret, lines) in asked {
 				match (is_secret, ignored.contains(path.as_str())) {
+					// The case of a letter keeps no name from being secret.
+					(true, false) if path.chars().any(char::is_uppercase) => {}
 					(true, false) => more.push((path, lines)),
 					(false, true) => less.push((path, lines)),
 					_ => {}
@@ -502,7 +507,7 @@ mod tests {
 		const PATHS: &str = concat!(
 			"b.a|x.a|1.a|_.a|-.a|].a|:.a|[.a|\\.a|!b.a|#b.a|{.a|é.a|ba|bxa|bb.a|c|{c}|[b.a|",
 			"b[.a|b.a]|b.a | b.a|in/b.a|in/x.a|in/deep/b.a|in/deep/c|inb.a|inxb.a|out/b.a|",
-			"out/in/b.a| .a|p]|!.a|^.a|#.a|+.a|c.a|"
+			"out/in/b.a| .a|p]|!.a|^.a|#.a|+.a|c.a|B.a|X.a|Z.a|É.a|B.A|BA|C|in/X.a|IN/b.a|"
 		);
 		let Some(git) = LikeGit::new("lines") else {
 			return;
