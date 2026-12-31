@@ -969,17 +969,19 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		self.rotate_revoking(space, revoking, &[], roster, wall_millis, rng)
+		let ending = Ending {
+			replicas: revoking,
+			..Ending::default()
+		};
+		self.rotate_ending(space, &ending, roster, wall_millis, rng)
 	}
 
 	/// Gives a space a new key, as [`Library::rotate`] does, and revokes in the same change
-	/// the replicas' keys of `revoking` and the recovery codes of `codes`, each by its record
-	/// and its recovery key: none of them is given the new key.
-	pub(crate) fn rotate_revoking(
+	/// what `ending` says: nothing that it names is given the new key.
+	pub(crate) fn rotate_ending(
 		&mut self,
 		space: SpaceId,
-		revoking: &[(EntityId, VerifyingKey)],
-		codes: &[(EntityId, VerifyingKey)],
+		ending: &Ending<'_>,
 		roster: &Roster,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
@@ -989,12 +991,15 @@ impl Library {
 		let mut known: BTreeSet<u64> = open.keys.epochs().collect();
 		known.extend(roster.numbers());
 		let (epoch, key, hash) = fresh_key(&known, rng);
-		let mut operations = nibkeep_governance::revoke(revoking, rng);
-		for (record, key) in codes {
+		let mut operations = nibkeep_governance::revoke(ending.replicas, rng);
+		for (record, key) in ending.codes {
 			operations.push(nibkeep_governance::revoke_recovery_code(*record, key, rng));
 		}
-		let leaving: Vec<(EntityId, VerifyingKey)> =
-			revoking.iter().chain(codes).cloned().collect();
+		let leaving: Vec<(EntityId, VerifyingKey)> = (ending.replicas.iter())
+			.chain(ending.codes)
+			.chain(ending.without)
+			.cloned()
+			.collect();
 		for (replica, encryption) in self.key_recipients(space, roster, &leaving)? {
 			let sealed =
 				SealedSpaceKey::seal(&encryption, space, replica, (epoch, &key, hash), rng);
@@ -1039,6 +1044,17 @@ impl Library {
 		}
 		Ok(())
 	}
+}
+
+/// What a new key of a space is made without, each by its record and its key.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ending<'a> {
+	/// The replicas' keys that the same change revokes.
+	pub(crate) replicas: &'a [(EntityId, VerifyingKey)],
+	/// The recovery codes that it revokes, by their recovery keys.
+	pub(crate) codes: &'a [(EntityId, VerifyingKey)],
+	/// The replicas that a later change is to end.
+	pub(crate) without: &'a [(EntityId, VerifyingKey)],
 }
 
 /// Which of a space's changes that give keys out a member's replica made, by the changes

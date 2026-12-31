@@ -222,6 +222,7 @@ Of new devices and members:
 - A pairing or invitation code allows three tries and expires: `nibkeep-node sync::a_code_takes_three_tries_and_the_last_that_fails_spends_it`, `nibkeep-node sync::a_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node invitations::an_invitation_takes_three_tries_and_expires`, `nibkeep-node invitations::an_invitation_code_that_a_person_typed_is_guessed_three_times_at_most`, `nibkeep-node sync::the_right_code_typed_after_its_time_ran_out_pairs_nothing`, `nibkeep-node invitations::the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody`. A wrong one shows on both sides: `nibkeep-node sync::a_mistyped_code_is_typed_again_while_it_has_tries_left`.
 - A new device tries the devices that announce its code's first two digits, three at most: `nibkeep-node sync::a_new_replica_tries_each_device_that_announces_the_digits_of_its_code`.
 - Changes from a revoked device that the revoker had not received are set aside: `nibkeep-log governance::a_revoked_replicas_changes_that_the_revoker_lacked_are_set_aside`.
+- A revocation ends a device and what it listed, whatever governing change came without its payload: `nibkeep-log governance::a_revocation_counts_on_what_is_read_where_that_lists_what_it_revokes`, `nibkeep-node unread_changes::a_lost_device_is_revoked_in_a_space_with_what_it_listed_whatever_it_left_out`.
 
 Of AI agents:
 

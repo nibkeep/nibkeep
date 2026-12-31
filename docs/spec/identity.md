@@ -300,7 +300,7 @@ No entry of a space goes to a replica whose newest choice of it in the personal 
 
 A replica syncs a space it holds but has nothing of yet with the user's other replicas that the personal space lists and that are neither revoked nor AI agents' ([Sync](sync.md#4-who-syncs)). Pairing grants only the personal space's keys ([Sync](sync.md#2-pairing)). A new replica takes the spaces its records give it after its first sync, whatever it says of new spaces, and asks to be listed in each as every replica does.
 
-**Revoking.** A user's replica that revokes another (section 4) revokes it too in every space where it is listed, each with a new key, and again where that makes a revocation there final (section 4). Where it could not, the user's other replicas listed there do so after their next sync (step 3 above), which revoke no key that is revoked there already.
+**Revoking.** A user's replica that revokes another (section 4) revokes it too in every space where it is listed, each with a new key, and again where that makes a revocation there final (section 4). Of several keys, it first revokes those whose revocation counts on what it has read ([Log](log.md#8-which-changes-count)), and gives the new key to none of the others. Then it revokes those of the others that are still listed. Where it could not, the user's other replicas listed there do so after their next sync (step 3 above), which revoke no key that is revoked there already.
 
 **Secrets.** Each space has secrets keys of its own, set up and given as section 6 says ("Another space's secrets").
 

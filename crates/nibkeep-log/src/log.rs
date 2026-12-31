@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_crypto::{Envelope, Key, KeyId, SigningKey, key_hash};
+use nibkeep_crypto::{Envelope, Key, KeyId, SigningKey, VerifyingKey, key_hash};
 use nibkeep_governance::rules::{Fact, Governance};
 use nibkeep_governance::{Followed, Role};
 use nibkeep_model::storage::{AsOf, Layers, Memory, Origin, Statements};
@@ -209,13 +209,15 @@ impl Held {
 	}
 }
 
-/// Whether governing operations revoke a replica or set a role: what a replica would undo so,
-/// by revoking back or taking a role away, may revoke it or take its role away itself, sent
-/// without its payload, so such a change builds on no governing change it has not read.
-fn defends(operations: &[Operation]) -> bool {
+/// Whether governing operations revoke a replica, set a role or list a replica in a space with
+/// members. What a replica would undo by revoking back or taking a role away may revoke it or
+/// take its role away itself, sent without its payload, so such a change builds on no
+/// governing change it has not read; and nor does a listing, as revoking the replica and what
+/// the replica does need one that they build on.
+fn builds_on_what_is_read(operations: &[Operation]) -> bool {
 	operations.iter().any(|operation| {
 		matches!(operation, Operation::Assert { statement, .. }
-			if statement.field == fields::REVOKED || statement.field == fields::ROLE)
+			if [fields::REVOKED, fields::ROLE, fields::LISTING].contains(&statement.field))
 	})
 }
 
@@ -527,9 +529,10 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// wrapped with the newest secrets key, and what they supersede retracted in the
 	/// ordinary layer. Statements of the fields that govern the space make a change of
 	/// their own ([`Kind::Governing`]), wrapped with the space's first key, which every
-	/// replica holds; one that revokes a replica or sets a role builds on no governing
-	/// change whose payload this replica has not read. Returns the change with its payload
-	/// and key, for other replicas.
+	/// replica holds; one that lists or revokes a replica or sets a role builds on no
+	/// governing change whose payload this replica has not read, unless it would count only on
+	/// every change that the replica holds. Returns the change with its payload and key, for
+	/// other replicas.
 	///
 	/// # Errors
 	///
@@ -567,7 +570,6 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.applied.clear();
 		self.destroyed = Destroyed::default();
 		let kind = self.kind_of(&operations)?;
-		let defends = kind == Kind::Governing && defends(&operations);
 		let first_key;
 		let keys = if kind == Kind::Governing {
 			first_key = keys.get(0).map(|_| keys.writing_with(0));
@@ -668,13 +670,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				wrapped.push((id, key));
 			}
 		}
-		let heads = if defends {
-			self.defending_parents()?
+		let timestamp = self.clock.now(wall_millis)?;
+		let parents = if kind == Kind::Governing && builds_on_what_is_read(&payload.operations) {
+			let author = author.verifying_key().id();
+			self.parents_for((author, timestamp), &payload.operations, keys)?
 		} else {
 			self.read(self.history.heads())?
 		};
-		let timestamp = self.clock.now(wall_millis)?;
-		let mut draft = Draft::new(heads, timestamp, payload);
+		let mut draft = Draft::new(parents, timestamp, payload);
 		draft.recipe = recipe;
 		draft.kind = kind;
 		draft.record_keys = record_keys;
@@ -2449,14 +2452,56 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(true)
 	}
 
-	/// What a revocation, or a change of roles, of this replica builds on: its heads, but
-	/// for what builds on a governing change whose payload it has not read, or is one. Such
-	/// a change may revoke this replica, sent without its payload by a replica that it
-	/// revoked, and this replica's own revocation of that one would otherwise build on it,
-	/// and be set aside, though it would stay by revoking that one back
+	/// What a listing, a revocation or a change of roles by `author`, made at `at`, builds on:
+	/// what is read ([`Log::read_heads`]), unless it would count only on every change that the
+	/// replica holds, as where its author was itself listed on a governing change that the
+	/// replica has not read (`docs/spec/log.md`, section 8).
+	fn parents_for(
+		&self,
+		(author, at): (KeyId, Timestamp),
+		operations: &[Operation],
+		keys: &SpaceKeys,
+	) -> Result<BTreeSet<ChangeId>, LogError> {
+		let read = self.read_heads()?;
+		let heads = self.read(self.history.heads())?;
+		if read != heads
+			&& !self.would_count((author, at), operations, &read, keys)?
+			&& self.would_count((author, at), operations, &heads, keys)?
+		{
+			return Ok(heads);
+		}
+		Ok(read)
+	}
+
+	/// Whether a listing, a revocation or a change of roles by `author` would count now on what
+	/// this replica has read, leaving out what builds on a governing change whose payload it has
+	/// not read. One that would not is best left out of a change that would.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn counts_on_what_is_read(
+		&self,
+		author: &VerifyingKey,
+		operations: &[Operation],
+		wall_millis: u64,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		let read = self.read_heads()?;
+		if read == self.read(self.history.heads())? {
+			return Ok(true);
+		}
+		let at = self.clock.clone().now(wall_millis)?;
+		self.would_count((author.id(), at), operations, &read, keys)
+	}
+
+	/// This replica's heads, but for what builds on a governing change whose payload it has not
+	/// read, or is one. Such a change may revoke this replica, sent without its payload by a
+	/// replica that it revoked, and this replica's own revocation of that one would otherwise
+	/// build on it, and be set aside, though it would stay by revoking that one back
 	/// (`docs/spec/log.md`, section 8). Where nothing is left, as when the space's first
-	/// change is unread, it builds on the heads.
-	fn defending_parents(&self) -> Result<BTreeSet<ChangeId>, LogError> {
+	/// change is unread, the heads.
+	fn read_heads(&self) -> Result<BTreeSet<ChangeId>, LogError> {
 		let heads = self.read(self.history.heads())?;
 		let unread = self.unread_governing()?;
 		if unread.is_empty() {

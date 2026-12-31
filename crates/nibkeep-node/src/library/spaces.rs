@@ -20,6 +20,7 @@ use nibkeep_model::{Operation, fields};
 use nibkeep_store::log_path;
 
 use super::entities::{Listed, display_name};
+use super::revocation::Ending;
 use super::{Library, Space, code_types};
 use crate::NodeError;
 
@@ -982,7 +983,11 @@ impl Library {
 		// the member's path through, leaves those on the others standing.
 		for revoked in revoking {
 			let roster = self.roster(space)?;
-			self.rotate_revoking(space, &[], &[revoked], &roster, wall_millis, rng)?;
+			let ending = Ending {
+				codes: &[revoked],
+				..Ending::default()
+			};
+			self.rotate_ending(space, &ending, &roster, wall_millis, rng)?;
 		}
 		Ok(())
 	}
@@ -1074,8 +1079,39 @@ impl Library {
 				}
 			}
 		}
-		if !revoking.is_empty() {
-			self.rotate(space, &revoking, &roster, wall_millis, rng)?;
+		// Those whose revocation counts on what this replica has read go first, as one that does
+		// not would take the others with it. Then those still listed, as most that a revoked
+		// replica added are not: none of them is given the first one's new key either.
+		let own = self.replica.signing.verifying_key();
+		let (mut first, mut then) = (Vec::new(), Vec::new());
+		for revoked in revoking {
+			let open = self.space(space)?;
+			let operations = nibkeep_governance::revoke(std::slice::from_ref(&revoked), rng);
+			let counts = (open.stored.log()).counts_on_what_is_read(
+				&own,
+				&operations,
+				wall_millis,
+				&open.keys,
+			)?;
+			if counts { &mut first } else { &mut then }.push(revoked);
+		}
+		if !first.is_empty() {
+			let ending = Ending {
+				replicas: &first,
+				without: &then,
+				..Ending::default()
+			};
+			self.rotate_ending(space, &ending, &roster, wall_millis, rng)?;
+		}
+		let mut listed = Vec::new();
+		for revoked in then {
+			if self.listing_owner(space, &revoked.1)? == Some(member) {
+				listed.push(revoked);
+			}
+		}
+		if !listed.is_empty() {
+			let roster = self.roster(space)?;
+			self.rotate(space, &listed, &roster, wall_millis, rng)?;
 		}
 		Ok(unknown)
 	}

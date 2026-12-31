@@ -48,6 +48,40 @@ impl Header for Change {
 	}
 }
 
+/// The header of a governing change that is not made yet, to ask whether it would count.
+struct Planned {
+	author: KeyId,
+	at: Timestamp,
+	space: SpaceId,
+}
+
+impl Header for Planned {
+	/// No other change's, as none has a header with this hash.
+	fn id(&self) -> ChangeId {
+		ChangeId::from_hash(Hash::of(b"a planned change"))
+	}
+
+	fn author(&self) -> KeyId {
+		self.author
+	}
+
+	fn timestamp(&self) -> Timestamp {
+		self.at
+	}
+
+	fn is_root(&self) -> bool {
+		false
+	}
+
+	fn space(&self) -> SpaceId {
+		self.space
+	}
+
+	fn purges_or_seals(&self) -> bool {
+		false
+	}
+}
+
 /// Whether the space's first change governs it, the governing changes that the replica can
 /// read, in their order, and their statuses.
 type Facts = (bool, Vec<Fact>, BTreeMap<ChangeId, Status>);
@@ -1003,6 +1037,63 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			}
 		}
 		Ok((governed, facts, statuses))
+	}
+
+	/// Whether a governing change that `author` made at `at` of these operations would count on
+	/// these parents, by the governing changes that this replica can read.
+	pub(super) fn would_count(
+		&self,
+		(author, at): (KeyId, Timestamp),
+		operations: &[Operation],
+		parents: &BTreeSet<ChangeId>,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		let (governed, mut facts, _) = self.read_facts(keys)?;
+		if !governed {
+			return Ok(true);
+		}
+		let planned = Planned {
+			author,
+			at,
+			space: self.space,
+		};
+		let mut ancestry = self.fact_ancestry(&facts)?;
+		if let Some(ancestry) = &mut ancestry {
+			let mut known = BTreeSet::new();
+			for (index, fact) in facts.iter().enumerate() {
+				if self.had_by_any(fact.id(), parents)? {
+					known.insert(index);
+				}
+			}
+			ancestry.push(known);
+		}
+		let mut fact = Fact::read(&planned, operations);
+		fact.keep_signed();
+		// The clock is past every accepted change, so it comes last, as in the ancestry.
+		facts.push(fact);
+		let counting = decide(
+			&facts,
+			ancestry.as_deref(),
+			(self.space, Some(&self.following)),
+			|ancestor, of| {
+				if of == planned.id() {
+					Ok(ancestor == of || self.had_by_any(ancestor, parents)?)
+				} else {
+					self.had(ancestor, of)
+				}
+			},
+		)?;
+		Ok(counting.contains(&planned.id()))
+	}
+
+	/// Whether a change is one of these or an ancestor of one.
+	fn had_by_any(&self, change: ChangeId, of: &BTreeSet<ChangeId>) -> Result<bool, LogError> {
+		for &of in of {
+			if self.had(change, of)? {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	}
 
 	/// A governing change's status and what it says, if the replica can read it and it has

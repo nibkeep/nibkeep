@@ -1756,6 +1756,112 @@ fn a_revocation_builds_on_no_governing_change_whose_payload_is_missing() {
 	assert_eq!(parents(&revocation), BTreeSet::from([ordinary.id()]));
 }
 
+/// A space with members, whose one member has the desktop, which founded it, and the phone; and
+/// in which the phone sent the desktop a governing change without its payload, and listed the
+/// tablet in a change that builds on it. With the first of the two, whole.
+fn with_an_unread_change(seed: &str) -> (Space, Parcel) {
+	let mut space = Space::founded(seed, 4, Some("admin"));
+	let listing = space.listing(1);
+	space.commit(0, listing);
+	space.sync(0, 1);
+	let marking = space.making_secret(1, PASSWORD);
+	let unread = space.commit(1, marking);
+	let listing = space.listing(2);
+	let listing = space.commit(1, listing);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let mut without = unread.clone();
+	without.payload = None;
+	for parcel in [without, listing] {
+		let desktop = &mut space.devices[0].log;
+		desktop.receive(parcel, &keys, wall).expect("takes it");
+	}
+	(space, unread)
+}
+
+/// Whether device `on` counts device `of`'s replica as revoked.
+fn revoked_on(space: &Space, on: usize, of: usize) -> bool {
+	let key = space.devices[of].key.verifying_key();
+	(space.devices[on].log.is_revoked(&key, &space.keys)).expect("reads")
+}
+
+/// Whether device `on` counts device `of`'s replica as listed.
+fn listed_on(space: &Space, on: usize, of: usize) -> bool {
+	let key = space.devices[of].key.verifying_key();
+	(space.devices[on].log.is_listed(&key, &space.keys)).expect("reads")
+}
+
+#[test]
+fn a_revocation_counts_on_what_is_read_where_that_lists_what_it_revokes() {
+	let (mut space, unread) = with_an_unread_change("counts on what is read");
+	assert!(listed_on(&space, 0, 2));
+	let counts = |space: &mut Space, by: usize, revoked: &[usize]| {
+		let operations: Vec<Operation> = (revoked.iter())
+			.flat_map(|&revoked| space.revoking(revoked))
+			.collect();
+		let author = space.devices[by].key.verifying_key();
+		let wall = space.now + 1_000;
+		(space.devices[by].log)
+			.counts_on_what_is_read(&author, &operations, wall, &space.keys)
+			.expect("reads")
+	};
+	// What the desktop read lists the phone, and not the tablet.
+	assert!(counts(&mut space, 0, &[1]));
+	assert!(!counts(&mut space, 0, &[2]));
+	assert!(!counts(&mut space, 0, &[1, 2]));
+	// Once the phone is revoked, nothing lists the tablet any more.
+	let revoking = space.revoking(1);
+	space.commit(0, revoking);
+	assert!(revoked_on(&space, 0, 1));
+	assert!(!listed_on(&space, 0, 2));
+	// And so it stays once the desktop reads the phone's change.
+	let (keys, wall) = (space.keys.clone(), space.tick());
+	let desktop = &mut space.devices[0].log;
+	desktop.receive(unread, &keys, wall).expect("takes it");
+	assert!(revoked_on(&space, 0, 1));
+	assert!(!listed_on(&space, 0, 2));
+}
+
+#[test]
+fn a_device_listed_after_an_unread_change_may_revoke() {
+	let (mut space, unread) = with_an_unread_change("listed after an unread change");
+	let listing = space.listing(3);
+	let listing = space.commit(0, listing);
+	assert!(!listing.change.parents().contains(&unread.id()));
+	space.sync(0, 3);
+	let revoking = space.revoking(1);
+	let revocation = space.commit(3, revoking);
+	assert!(!space.set_aside(3, revocation.id()));
+	assert!(revoked_on(&space, 3, 1));
+	space.sync(3, 0);
+	assert!(revoked_on(&space, 0, 1));
+}
+
+#[test]
+fn a_revocation_that_counts_only_on_every_change_builds_on_them_all() {
+	let (mut space, _) = with_an_unread_change("counts only on every change");
+	// The desktop lists the laptop on every change that it holds, as an earlier version did.
+	let operations = space.listing(3);
+	let (keys, wall) = (space.keys.clone(), space.tick());
+	let listing =
+		space.devices[0].forge_on_heads(&keys, Kind::Governing, operations, wall, &mut space.rng);
+	space.sync(0, 3);
+	let revoking = space.revoking(1);
+	let revocation = space.commit(3, revoking);
+	assert_eq!(
+		revocation
+			.change
+			.parents()
+			.iter()
+			.copied()
+			.collect::<Vec<_>>(),
+		[listing.id()]
+	);
+	assert!(revoked_on(&space, 3, 1));
+	space.sync(3, 0);
+	assert!(revoked_on(&space, 0, 1));
+}
+
 #[test]
 fn an_older_replica_sent_its_revocation_without_the_payload_stays_by_revoking_back() {
 	let mut space = Space::new("withheld", 3);
