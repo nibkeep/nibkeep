@@ -450,11 +450,13 @@ impl Run {
 					self.fail(&format!("rule 9: {name} fails to read {content}: {error}"))
 				});
 			let Some(bytes) = bytes else {
-				let lost = !some_blob_went
-					&& stated.contains(content)
-					&& !taken.contains(content)
-					&& self.could_read.contains(&(device, *content));
-				if !lost {
+				let was_taken = some_blob_went || taken.contains(content);
+				if was_taken || !self.could_read.contains(&(device, *content)) {
+					continue;
+				}
+				if !stated.contains(content) {
+					// A change that states it may count again, and then it must be readable.
+					read.push((device, *content));
 					continue;
 				}
 				// Whether it reads again once the device checked its files, as where a copy
