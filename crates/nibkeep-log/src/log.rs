@@ -3086,12 +3086,14 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			Opened::Payload(payload) => payload,
 		};
 		let mut payload = payload;
-		if !self.payload_fits(&accepted.change, &payload)? {
+		let fits = self.payload_fits(&accepted.change, &payload)?;
+		if !fits && accepted.change.kind() == Kind::Governing {
 			accepted.status = Status::Ignored;
 			return self.store(&accepted);
 		}
-		// An AI agent's change counts only if it writes what an AI agent may. One of which every
-		// part writes a secret in plain counts by its header alone.
+		// An AI agent's change counts only if it writes what an AI agent may. One that does not
+		// fit, or of which every part writes a secret in plain, counts by its header alone.
+		// Whether it counts comes first, as where all changes are decided again.
 		if accepted.change.kind() == Kind::Ordinary {
 			let (set_aside, plain) = {
 				let governance = self.governance(keys)?;
@@ -3110,7 +3112,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				let set_aside = !by_role
 					|| (governance.is_ai_agent(accepted.change.author().as_bytes())
 						&& !fits_an_ai_agent(&payload));
-				let plain = if set_aside {
+				let plain = if set_aside || !fits {
 					PlainParts::default()
 				} else {
 					self.plain_parts(&accepted.change, &payload, &governance)?
@@ -3119,7 +3121,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			};
 			// What its header says was acted on as it was accepted, and stays so: a replica
 			// that never reads the payload, which a purge may destroy first, decides alike.
-			if plain.leave_out_of(&mut payload) {
+			if !set_aside && (!fits || plain.leave_out_of(&mut payload)) {
 				if self.covered.remove(&id) {
 					self.stale = true;
 				}

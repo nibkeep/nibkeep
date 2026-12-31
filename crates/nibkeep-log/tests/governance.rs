@@ -1213,6 +1213,28 @@ fn an_ai_agents_secret_is_set_aside() {
 }
 
 #[test]
+fn an_ai_agents_change_of_no_form_is_set_aside_whenever_it_is_decided() {
+	let mut space = Space::with_ai_agent("ai agent malformed", 2);
+	// The agent puts a statement that governs the space into an ordinary change.
+	let role = add(
+		&mut space.rng,
+		space.thing,
+		"org.nibkeep.role",
+		text("admin"),
+	);
+	let (wall, keys) = (space.tick(), space.keys.clone());
+	let heads = space.devices[1].log.heads().infallible();
+	let on = (Kind::Ordinary, heads.into_iter().collect());
+	let forged = space.devices[1].forge(&keys, on, vec![role], wall, &mut space.rng);
+	space.sync(1, 0);
+	assert_eq!(space.status(0, forged.id()), Status::SetAside);
+	// A field that becomes secret has the changes that do not build on its mark decided again.
+	let marking = space.making_secret(0, PASSWORD);
+	space.commit(0, marking);
+	assert_eq!(space.status(0, forged.id()), Status::SetAside);
+}
+
+#[test]
 fn an_ai_agent_writes_the_data_and_not_the_librarys_records() {
 	let mut space = Space::with_ai_agent("ai agent records", 2);
 	let thing = space.thing;
