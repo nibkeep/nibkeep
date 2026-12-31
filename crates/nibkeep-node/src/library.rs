@@ -14,7 +14,7 @@ use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
 use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::{Kept, Overlay};
+use nibkeep_model::storage::{Kept, Overlay, Statements as _};
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
@@ -1716,11 +1716,13 @@ impl Library {
 					));
 				}
 			};
-			for id in taken {
-				if let Some(statement) = state.statement(*id)?
-					&& (!fields::ai_agent_may_take_away(&statement) || kept(statement.entity)?)
-				{
-					return Err(NodeError::AiAgentMayNot(RECORDS));
+			for &id in taken {
+				for id in state.storage().going_by(id)? {
+					if let Some(statement) = state.statement(id)?
+						&& (!fields::ai_agent_may_take_away(&statement) || kept(statement.entity)?)
+					{
+						return Err(NodeError::AiAgentMayNot(RECORDS));
+					}
 				}
 			}
 		}
@@ -2392,10 +2394,12 @@ impl Space {
 				}
 			}
 			for &id in removed {
-				if let Some(statement) = state.statement(id)?
-					&& defines(statement.entity)?
-				{
-					return Ok(true);
+				for id in state.storage().going_by(id)? {
+					if let Some(statement) = state.statement(id)?
+						&& defines(statement.entity)?
+					{
+						return Ok(true);
+					}
 				}
 			}
 		}

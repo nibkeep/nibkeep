@@ -877,15 +877,16 @@ impl StoredLog {
 		keys: &SpaceKeys,
 	) -> Result<Vec<(StatementId, Hash)>, StoreError> {
 		let payload = self.log.payload(ChangeId::from_hash(change), keys)?;
-		let operations = payload.into_iter().flat_map(|payload| payload.operations);
-		Ok(operations
-			.filter_map(|operation| match operation {
-				Operation::Assert { statement, .. } => {
-					Some((statement.id, statement.value.as_content()?))
-				}
-				_ => None,
-			})
-			.collect())
+		let mut stated = Vec::new();
+		for operation in payload.into_iter().flat_map(|payload| payload.operations) {
+			if let Operation::Assert { statement, .. } = operation
+				&& let Some(content) = statement.value.as_content()
+			{
+				let storage = self.log.state().storage();
+				stated.push((storage.goes_by(statement.id, statement.entity)?, content));
+			}
+		}
+		Ok(stated)
 	}
 
 	/// The versions that a pack covers, and whether each change that it names made one of them.

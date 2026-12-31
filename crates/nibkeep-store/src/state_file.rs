@@ -13,7 +13,9 @@ use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
 use nibkeep_crypto::rand_core::CryptoRng;
-use nibkeep_model::storage::{About, Held, Origin, Recorded, Removal, Scope, Statements};
+use nibkeep_model::storage::{
+	About, Held, Origin, Recorded, Removal, Scope, Statements, is_told_apart, told_apart,
+};
 use nibkeep_model::{FieldName, Qualifiers, Statement, TypeName, Value, fields};
 use nibkeep_std::{CONTENT, PACK};
 use nibkeep_time::Timestamp;
@@ -25,7 +27,7 @@ use crate::{EncryptedDatabase, StoreError};
 
 /// The version of the state file's format, which SQLite keeps as the database's
 /// `user_version`. A new file has version 0 until its tables are made.
-const FORMAT: i64 = 8;
+const FORMAT: i64 = 9;
 
 /// How much of the state file SQLite keeps in memory, in KiB, taken as it is used: SQLite's
 /// default of 2,000 KiB holds the index of statement IDs of some 20,000 statements, and
@@ -71,8 +73,11 @@ const CHECKPOINT_PAGES: i64 = 10_000;
 ///
 /// An operation that superseded a statement that had not arrived, or that was held of another
 /// entity, or one of the earlier form, which names no entity, is noted apart, with the entity
-/// it named, so that a statement that arrives later, or again with another entity, is
-/// superseded as the operations about its entity say. So is every retraction of secret
+/// it named, so that a statement that arrives later is superseded as the operations about its
+/// entity say. Where statements of several entities have one ID, which only a faulty replica
+/// makes, each goes by an ID of its own, which `apart` tells with the one that operations name:
+/// `supersessions`, `replaced` and `removed` hold what operations name, and the other tables
+/// what the statements go by. So is every retraction of secret
 /// statements, which supersedes none of the statements the file holds, all ordinary ones, and
 /// only secret statements opened beside it: its entity is the single byte 1, which no entity's
 /// 16 bytes are. A change that asserted a statement besides the one it is recorded by, as two
@@ -127,6 +132,10 @@ const TABLES: &str = "
 		id BLOB NOT NULL,
 		change INTEGER NOT NULL,
 		PRIMARY KEY (id, change)
+	) WITHOUT ROWID;
+	CREATE TABLE apart (
+		goes_by BLOB PRIMARY KEY NOT NULL,
+		id BLOB NOT NULL
 	) WITHOUT ROWID;
 	CREATE TABLE supersessions (
 		id BLOB NOT NULL,
@@ -215,6 +224,7 @@ const INDEXES: &str = "
 		WHERE replaced_by IS NOT NULL;
 	CREATE INDEX IF NOT EXISTS replaced_by ON replaced (replaced);
 	CREATE INDEX IF NOT EXISTS removed_of_entity ON removed (entity);
+	CREATE INDEX IF NOT EXISTS apart_by_id ON apart (id);
 	CREATE INDEX IF NOT EXISTS indexed_by_value ON indexed (field, value);
 	CREATE INDEX IF NOT EXISTS indexed_by_shown ON indexed (shown);
 	CREATE INDEX IF NOT EXISTS indexed_by_name ON indexed (name) WHERE name IS NOT NULL;
@@ -256,6 +266,9 @@ const KEPT: &str = "s.id, s.field, r.id, t.name, s.change, s.millis, s.counter, 
 const FROM_KEPT: &str = "FROM statements s LEFT JOIN entities r ON r.n = s.reference
 	LEFT JOIN types t ON t.n = s.type
 	LEFT JOIN contents c ON c.n = s.n";
+
+/// The ID that operations name the statement by which goes by `?1`.
+const NAMED: &str = "coalesce((SELECT id FROM apart WHERE goes_by = ?1), ?1)";
 
 /// The entity of each statement found, looked up by number. A number that no entity has reads
 /// as null, which is damage, rather than leaving the statement out.
@@ -1340,15 +1353,16 @@ impl StateFile {
 			statement
 		} else if kept.superseded.is_some() {
 			let of = Of {
-				id: kept.id,
+				id: self.named_by(kept.id)?,
 				entity: kept.entity,
 				field: &field,
 				from: kept.at,
 			};
 			let made = self.changes.statement(kept.change, of);
-			let Some(made) = made.map_err(|error| self.ending(error))? else {
+			let Some(mut made) = made.map_err(|error| self.ending(error))? else {
 				return Ok(None);
 			};
+			made.id = kept.id;
 			made
 		} else {
 			return Err(self.ending(damaged("a statement has no content")));
@@ -1380,6 +1394,60 @@ impl StateFile {
 			Some(at) => Origin::restated(at, made, Some(change)),
 			None => Origin::new(made, Some(change)),
 		})
+	}
+
+	/// Has the statement of `entity` with the ID `id` go by one of its own, whether it is held
+	/// or to come. What replaced it is noted by the ID that operations name.
+	fn go_apart(&self, id: StatementId, entity: EntityId) -> Result<StatementId, StoreError> {
+		let own = told_apart(id, entity);
+		self.write(
+			"INSERT OR IGNORE INTO apart (goes_by, id) VALUES (?1, ?2)",
+			params![own.as_bytes(), id.as_bytes()],
+		)?;
+		let number = self.held_number(entity)?;
+		if let Some(held) = self.held(id)?
+			&& Some(held.entity) == number
+			&& !is_told_apart(id)
+		{
+			self.write(
+				"INSERT OR IGNORE INTO replaced (statement, replaced)
+					SELECT replaced_by, ?2 FROM statements WHERE n = ?1 AND replaced_by IS NOT NULL",
+				params![held.number, id.as_bytes()],
+			)?;
+			self.write(
+				"UPDATE statements SET id = ?2, replaced_by = NULL WHERE n = ?1",
+				params![held.number, own.as_bytes()],
+			)?;
+			self.write(
+				"UPDATE asserted_again SET id = ?2 WHERE id = ?1",
+				params![id.as_bytes(), own.as_bytes()],
+			)?;
+		}
+		Ok(own)
+	}
+
+	/// What the rows hold of the statements that operations name by `id`: of one, but where
+	/// statements of several entities have it.
+	fn held_named(&self, id: StatementId) -> Result<Vec<HeldRow>, StoreError> {
+		if !is_told_apart(id)
+			&& let Some(held) = self.held(id)?
+		{
+			return Ok(vec![held]);
+		}
+		let mut all = Vec::new();
+		for own in self.apart_of(id)? {
+			all.extend(self.held(own)?);
+		}
+		Ok(all)
+	}
+
+	/// The IDs that statements go by which have the ID `id`, where several entities' do.
+	fn apart_of(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		self.query(
+			"SELECT goes_by FROM apart WHERE id = ?1 ORDER BY goes_by",
+			[id.as_bytes()],
+			|row| statement_id(row, 0),
+		)
 	}
 
 	/// Notes that the change with the number `by`, made at `at`, superseded a statement that
@@ -1806,6 +1874,51 @@ impl Statements for StateFile {
 		.transpose()
 	}
 
+	/// In one query, which tells of nearly every statement that no other has its ID.
+	fn tell_apart(&mut self, id: StatementId, entity: EntityId) -> Result<StatementId, StoreError> {
+		let (other, shared) = self
+			.query(
+				"SELECT (SELECT e.id FROM statements s JOIN entities e ON e.n = s.entity
+						WHERE s.id = ?1),
+					EXISTS (SELECT 1 FROM apart WHERE id = ?1)",
+				[id.as_bytes()],
+				|row| {
+					let held: Option<Vec<u8>> = row.get(0).map_err(database_error)?;
+					let held = held.map(|bytes| id_from(bytes).map(EntityId::from_bytes));
+					let shared: bool = row.get(1).map_err(database_error)?;
+					Ok((held.transpose()?, shared))
+				},
+			)?
+			.pop()
+			.unwrap_or_default();
+		let other = other.filter(|held| *held != entity && !is_told_apart(id));
+		if other.is_none() && !shared && !is_told_apart(id) {
+			return Ok(id);
+		}
+		self.writing()?;
+		if let Some(other) = other {
+			self.go_apart(id, other)?;
+		}
+		self.go_apart(id, entity)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		let apart = self.apart_of(id)?;
+		Ok(if apart.is_empty() { vec![id] } else { apart })
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, StoreError> {
+		if !is_told_apart(id) {
+			return Ok(id);
+		}
+		let named = self.query(
+			"SELECT id FROM apart WHERE goes_by = ?1",
+			[id.as_bytes()],
+			|row| statement_id(row, 0),
+		)?;
+		Ok(named.into_iter().next().unwrap_or(id))
+	}
+
 	fn contains(&self, id: StatementId) -> Result<bool, StoreError> {
 		self.exists("SELECT 1 FROM statements WHERE id = ?1", [id.as_bytes()])
 	}
@@ -1834,7 +1947,8 @@ impl Statements for StateFile {
 			"SELECT 1 FROM statements WHERE id = ?1 AND superseded IS NOT NULL
 				UNION ALL
 				SELECT 1 FROM supersessions WHERE id = ?1
-					AND NOT EXISTS (SELECT 1 FROM statements WHERE id = ?1)",
+					AND NOT EXISTS (SELECT 1 FROM statements WHERE id = ?1)
+					AND NOT EXISTS (SELECT 1 FROM apart WHERE id = ?1)",
 			[id.as_bytes()],
 		)
 	}
@@ -1849,9 +1963,11 @@ impl Statements for StateFile {
 			.pop();
 		let by: Vec<i64> = match held {
 			Some(superseded) => Option::into_iter(superseded).collect(),
-			// Not arrived yet: superseded by any operation, if at all.
+			// Not arrived yet: superseded by any operation, if at all. No statement goes by an ID
+			// that several have.
 			None => self.query(
-				"SELECT change FROM supersessions WHERE id = ?1",
+				"SELECT change FROM supersessions WHERE id = ?1
+					AND NOT EXISTS (SELECT 1 FROM apart WHERE id = ?1)",
 				[id.as_bytes()],
 				|row| row.get(0).map_err(database_error),
 			)?,
@@ -1866,8 +1982,10 @@ impl Statements for StateFile {
 		secret: bool,
 	) -> Result<Option<Timestamp>, StoreError> {
 		let by: Vec<i64> = self.query(
-			"SELECT change FROM supersessions
-				WHERE id = ?1 AND (entity = X'' OR entity = ?2 OR (?3 AND entity = ?4))",
+			&format!(
+				"SELECT change FROM supersessions WHERE id = {NAMED}
+					AND (entity = X'' OR entity = ?2 OR (?3 AND entity = ?4))"
+			),
 			params![id.as_bytes(), entity.as_bytes(), secret, SECRET_SCOPE],
 			|row| row.get(0).map_err(database_error),
 		)?;
@@ -2198,14 +2316,16 @@ impl Statements for StateFile {
 		);
 		// A statement is superseded from the earliest operation about its entity, or of the
 		// earlier form, that superseded it, before or after it arrived; one asserted anew
-		// keeps the time it has, and one that comes again with another entity takes the time
-		// of the operations kept apart about that one.
+		// keeps the time it has.
 		let held = self.held(statement.id)?;
 		let superseded = match &held {
-			Some(held) if held.entity == entity => held.superseded,
-			_ => {
+			Some(held) => held.superseded,
+			None => {
 				let apart: Vec<i64> = self.query(
-					"SELECT change FROM supersessions WHERE id = ?1 AND entity IN (X'', ?2)",
+					&format!(
+						"SELECT change FROM supersessions
+							WHERE id = {NAMED} AND entity IN (X'', ?2)"
+					),
 					params![statement.id.as_bytes(), statement.entity.as_bytes()],
 					|row| row.get(0).map_err(database_error),
 				)?;
@@ -2302,20 +2422,21 @@ impl Statements for StateFile {
 			Scope::Any | Scope::Secret => None,
 		};
 		for id in ids {
-			let held = self.held(id)?.filter(|held| match &scope {
+			let mut held = self.held_named(id)?;
+			held.retain(|held| match &scope {
 				Scope::Entity(_) => Some(held.entity) == entity,
 				Scope::Any => true,
 				Scope::Secret => false,
 			});
-			if let Some(held) = &held {
+			for held in &held {
 				self.supersede_held(held, by)?;
 			}
 			// Kept apart, with the earliest time of each scope, unless it holds for a
 			// statement held of that entity alone: one that has not arrived, and one held of
-			// another entity, which a statement of this one with its ID may replace; and,
+			// another entity, beside which a statement of this one with its ID may arrive; and,
 			// whatever the file holds, one of the earlier form, which holds for any statement,
 			// and a retraction of secret statements, which holds for none it holds.
-			if held.is_none() || !matches!(scope, Scope::Entity(_)) {
+			if held.is_empty() || !matches!(scope, Scope::Entity(_)) {
 				self.supersede_apart(id, named(&scope), by)?;
 			}
 		}
@@ -2323,26 +2444,57 @@ impl Statements for StateFile {
 	}
 
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
-		self.query(
-			"SELECT before.id FROM statements s JOIN statements before
+		let rows = self.query(
+			"SELECT before.id, 0, NULL FROM statements s JOIN statements before
 					ON before.replaced_by = s.n
 					WHERE s.id = ?1
-				UNION SELECT r.replaced FROM statements s JOIN replaced r ON r.statement = s.n
+				UNION SELECT r.replaced, EXISTS (SELECT 1 FROM apart WHERE id = r.replaced), e.id
+					FROM statements s JOIN replaced r ON r.statement = s.n
+					LEFT JOIN entities e ON e.n = s.entity
 					WHERE s.id = ?1
 				ORDER BY 1",
 			[id.as_bytes()],
-			|row| statement_id(row, 0),
-		)
+			|row| {
+				let before = statement_id(row, 0)?;
+				let shared: bool = row.get(1).map_err(database_error)?;
+				Ok((
+					before,
+					if shared {
+						Some(entity_id(row, 2)?)
+					} else {
+						None
+					},
+				))
+			},
+		)?;
+		let mut replaced = Vec::with_capacity(rows.len());
+		let mut shared = false;
+		for (before, entity) in rows {
+			shared |= entity.is_some();
+			replaced.push(match entity {
+				Some(entity) => self.goes_by(before, entity)?,
+				None => before,
+			});
+		}
+		if shared {
+			replaced.sort_unstable();
+			replaced.dedup();
+		}
+		Ok(replaced)
 	}
 
+	/// Of a statement that shares its ID, those of its own entity.
 	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
-			"SELECT later.id FROM statements s JOIN statements later ON later.n = s.replaced_by
-					WHERE s.id = ?1
-				UNION SELECT later.id FROM replaced r JOIN statements later
-					ON later.n = r.statement
-					WHERE r.replaced = ?1
-				ORDER BY 1",
+			&format!(
+				"SELECT later.id FROM statements s JOIN statements later ON later.n = s.replaced_by
+						WHERE s.id = ?1
+					UNION SELECT later.id FROM replaced r JOIN statements later
+						ON later.n = r.statement
+						WHERE r.replaced = {NAMED} AND ({NAMED} = ?1
+							OR later.entity = (SELECT entity FROM statements WHERE id = ?1))
+					ORDER BY 1"
+			),
 			[id.as_bytes()],
 			|row| statement_id(row, 0),
 		)
@@ -2363,16 +2515,20 @@ impl Statements for StateFile {
 						.ok_or_else(|| self.ending(StoreError::NoChange))?,
 				),
 			};
-			let noted = self.write_counting(
-				"UPDATE statements SET replaced_by = ?2 WHERE id = ?1 AND replaced_by IS NULL",
-				params![before.as_bytes(), number],
-			)?;
-			// Replaced by another too, or not arrived.
-			if noted == 0
-				&& !self.exists(
-					"SELECT 1 FROM statements WHERE id = ?1 AND replaced_by = ?2",
+			// None goes by an ID of this form that an operation names.
+			let is_apart = is_told_apart(before);
+			let noted = !is_apart
+				&& self.write_counting(
+					"UPDATE statements SET replaced_by = ?2 WHERE id = ?1 AND replaced_by IS NULL",
 					params![before.as_bytes(), number],
-				)? {
+				)? > 0;
+			// Replaced by another too, or not arrived, or one of several that share an ID.
+			if !noted
+				&& (is_apart
+					|| !self.exists(
+						"SELECT 1 FROM statements WHERE id = ?1 AND replaced_by = ?2",
+						params![before.as_bytes(), number],
+					)?) {
 				self.write(
 					"INSERT OR IGNORE INTO replaced (statement, replaced) VALUES (?1, ?2)",
 					params![number, before.as_bytes()],
@@ -2384,7 +2540,7 @@ impl Statements for StateFile {
 
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, StoreError> {
 		let rows: Vec<(Scope, i64)> = self.query(
-			"SELECT entity, change FROM removed WHERE id = ?1",
+			&format!("SELECT entity, change FROM removed WHERE id = {NAMED}"),
 			[id.as_bytes()],
 			|row| {
 				let named: Vec<u8> = row.get(0).map_err(database_error)?;
@@ -2421,16 +2577,20 @@ impl Statements for StateFile {
 	}
 
 	/// In one query, which looks at the retractions that named the entity, and at those of the
-	/// earlier form. One of secret statements takes away none that the file holds.
+	/// earlier form, and then at what they name of the statements that share an ID. One of
+	/// secret statements takes away none that the file holds.
 	fn removed_of_field(
 		&self,
 		entity: EntityId,
 		field: &FieldName,
 	) -> Result<Vec<StatementId>, StoreError> {
 		self.query(
-			"SELECT DISTINCT s.id FROM removed r CROSS JOIN statements s ON s.id = r.id
-				WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
-				ORDER BY s.id",
+			"SELECT s.id FROM removed r CROSS JOIN statements s ON s.id = r.id
+					WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
+				UNION SELECT s.id FROM apart a CROSS JOIN removed r ON r.id = a.id
+					CROSS JOIN statements s ON s.id = a.goes_by
+					WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
+				ORDER BY 1",
 			params![
 				entity.as_bytes(),
 				self.held_number(entity)?,
@@ -2453,7 +2613,13 @@ impl Statements for StateFile {
 				WHERE r.entity IN (?1, X'')
 					AND (s.replaced_by IS NOT NULL
 						OR EXISTS (SELECT 1 FROM replaced WHERE replaced.replaced = r.id))
-					AND s.entity = ?2 AND s.field = ?3",
+					AND s.entity = ?2 AND s.field = ?3
+				UNION ALL SELECT 1 FROM apart a CROSS JOIN removed r ON r.id = a.id
+					CROSS JOIN statements s ON s.id = a.goes_by
+					WHERE r.entity IN (?1, X'') AND s.entity = ?2 AND s.field = ?3
+						AND EXISTS (SELECT 1 FROM replaced p JOIN statements later
+							ON later.n = p.statement
+							WHERE p.replaced = a.id AND later.entity = s.entity)",
 			params![
 				entity.as_bytes(),
 				self.held_number(entity)?,

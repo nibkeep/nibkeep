@@ -528,7 +528,11 @@ where
 		let replaced = storage.replaced(id)?;
 		let mut changes = storage.asserted_again(id)?;
 		changes.extend(storage.get(id)?.and_then(|recorded| recorded.change));
+		let mut going = Vec::with_capacity(from.len());
 		for from in from {
+			going.extend(storage.going_by(from)?);
+		}
+		for from in going {
 			if statements.contains(&from) || state.statement(from)?.is_none() {
 				continue;
 			}

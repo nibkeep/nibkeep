@@ -12,7 +12,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_crypto::Key;
-use nibkeep_model::storage::{About, AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements};
+use nibkeep_model::storage::{
+	About, AsOf, Infallibly, Kept, Layers, Origin, Scope, Statements, told_apart,
+};
 use nibkeep_model::{FieldName, Operation, Qualifiers, State, Statement, Value, fields};
 use nibkeep_std::{CONTENT, PACK};
 use nibkeep_store::{Changes, EncryptedDatabase, MemoryChanges, StateFile, StoreError};
@@ -96,6 +98,15 @@ fn bytes(n: u16) -> [u8; 16] {
 
 fn statement_id(n: u16) -> StatementId {
 	StatementId::from_random_bytes(bytes(n))
+}
+
+/// The IDs of statements 0 to 12, and those that they go by where statements of several of
+/// the entities 0 to 3 have one of them.
+fn every_id() -> impl Iterator<Item = StatementId> {
+	(0..13).flat_map(|n| {
+		let apart = (0..4).map(move |of| told_apart(statement_id(n), entity(of)));
+		std::iter::once(statement_id(n)).chain(apart)
+	})
 }
 
 fn entity(n: u16) -> EntityId {
@@ -312,8 +323,7 @@ where
 			other.storage().holding(&content(n)).infallible()
 		);
 	}
-	for n in 0..10 {
-		let id = statement_id(n);
+	for id in every_id() {
 		prop_assert_eq!(read(one.statement(id)), other.statement(id).infallible());
 		prop_assert_eq!(read(one.recorded(id)), other.recorded(id).infallible());
 		prop_assert_eq!(read(one.is_current(id)), other.is_current(id).infallible());
@@ -455,8 +465,8 @@ fn same_unseen_removals(
 	builds_on: bool,
 ) -> Result<(), TestCaseError> {
 	let storage = other.storage();
-	let replaced: BTreeSet<StatementId> = (0..10)
-		.flat_map(|n| storage.replaced(statement_id(n)).infallible())
+	let replaced: BTreeSet<StatementId> = every_id()
+		.flat_map(|id| storage.replaced(id).infallible())
 		.collect();
 	for (n, field) in (0..4).flat_map(|n| FIELDS.map(|field| (n, field))) {
 		let (entity, field) = (entity(n), field.parse().expect("a field name"));
@@ -532,8 +542,8 @@ fn open_secrets(
 ) {
 	for (secret, recorded) in secrets {
 		let layers = state.storage_mut();
-		layers.open(secret, Origin::new(*recorded, None));
-		layers.open_replaced(secret.id, sealed(seals, secret.id));
+		let origin = Origin::new(*recorded, None);
+		read(layers.open(secret, origin, sealed(seals, secret.id)));
 	}
 }
 
@@ -618,10 +628,10 @@ proptest! {
 		for (operation, origin) in &operations {
 			written.apply_from(operation, *origin).infallible();
 		}
-		for n in 0..13 {
+		for id in every_id() {
 			prop_assert_eq!(
-				read(on_disk.storage().removals(statement_id(n))),
-				written.storage().removals(statement_id(n)).infallible()
+				read(on_disk.storage().removals(id)),
+				written.storage().removals(id).infallible()
 			);
 		}
 		// Each statement keeps when and by which change it was recorded and restated.
@@ -638,10 +648,10 @@ proptest! {
 			origins(in_memory.storage().all().infallible())
 		);
 		// And every other change that asserted it, which a purge of it takes too.
-		for n in 0..13 {
+		for id in every_id() {
 			prop_assert_eq!(
-				read(on_disk.storage().asserted_again(statement_id(n))),
-				in_memory.storage().asserted_again(statement_id(n)).infallible()
+				read(on_disk.storage().asserted_again(id)),
+				in_memory.storage().asserted_again(id).infallible()
 			);
 		}
 		// So do they as they stood at each time, which the state file knows from when each
@@ -667,10 +677,10 @@ proptest! {
 		same_answers(&reopened, &ordinary)?;
 		same_unseen_removals(&reopened, &ordinary, builds_on)?;
 		same_entities(reopened.storage(), ordinary.storage())?;
-		for n in 0..13 {
+		for id in every_id() {
 			prop_assert_eq!(
-				read(reopened.storage().asserted_again(statement_id(n))),
-				ordinary.storage().asserted_again(statement_id(n)).infallible()
+				read(reopened.storage().asserted_again(id)),
+				ordinary.storage().asserted_again(id).infallible()
 			);
 		}
 	}

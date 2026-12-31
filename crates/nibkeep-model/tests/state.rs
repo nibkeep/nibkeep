@@ -5,7 +5,6 @@ use nibkeep_model::storage::{Infallibly, Statements};
 use std::collections::BTreeSet;
 
 use crate::common::{at, entity, field, set, statement, statement_id, text, values};
-use nibkeep_base::cbor;
 use nibkeep_model::{
 	FieldDef, Operation, Qualifiers, Resolution, State, Statement, TypeName, Value, ValueKind,
 	fields,
@@ -274,28 +273,41 @@ fn fields_that_no_type_defines_show_all_their_values() {
 	assert_eq!(current.len(), 2);
 }
 
+/// Two statements with one ID about two entities, which only a faulty device writes, are two
+/// statements: neither hides the other, and operations mean the one of their own entity.
 #[test]
-fn two_statements_with_one_id_resolve_the_same_way_in_any_order() {
+fn a_statement_with_the_id_of_another_entitys_hides_nothing() {
 	let ada = set(1, 1, NAME, text("Ada"), &[]);
 	let impostor = set(1, 2, NAME, text("Impostor"), &[]);
 	let first = apply(&[(&ada, 1), (&impostor, 2)]);
 	let second = apply(&[(&impostor, 2), (&ada, 1)]);
 	assert_eq!(first, second);
+	let shown = |state: &State, n| values(state.current(entity(n), &field(NAME)).infallible());
+	assert_eq!(shown(&first, 1), [text("Ada")]);
+	assert_eq!(shown(&first, 2), [text("Impostor")]);
+
+	let replaced = set(2, 1, NAME, text("Ada Lovelace"), &[1]);
+	let state = apply(&[(&ada, 1), (&impostor, 2), (&replaced, 3)]);
+	assert_eq!(shown(&state, 1), [text("Ada Lovelace")]);
+	assert_eq!(shown(&state, 2), [text("Impostor")]);
+	let retracted = Operation::retract(entity(2), [statement_id(1)]);
+	let state = apply(&[(&retracted, 3), (&ada, 1), (&impostor, 2)]);
+	assert_eq!(shown(&state, 1), [text("Ada")]);
+	nibkeep_testkit::assert_empty!(shown(&state, 2));
+}
+
+#[test]
+fn two_statements_of_an_entity_with_one_id_resolve_the_same_way_in_any_order() {
+	let ada = set(1, 1, NAME, text("Ada"), &[]);
+	let other = set(1, 1, NAME, text("Impostor"), &[]);
+	let first = apply(&[(&ada, 1), (&other, 2)]);
+	let second = apply(&[(&other, 2), (&ada, 1)]);
+	assert_eq!(first, second);
 	// The statement with the smaller encoding counts.
-	let encoded = |operation: &Operation| match operation {
-		Operation::Assert { statement, .. } => cbor::to_vec(statement),
-		_ => unreachable!("both are assertions"),
-	};
-	let expected = if encoded(&ada) < encoded(&impostor) {
-		(entity(1), entity(2))
-	} else {
-		(entity(2), entity(1))
-	};
 	assert_eq!(
-		values(first.current(expected.0, &field(NAME)).infallible()).len(),
-		1
+		values(first.current(entity(1), &field(NAME)).infallible()),
+		[text("Ada")]
 	);
-	nibkeep_testkit::assert_empty!(first.current(expected.1, &field(NAME)).infallible());
 }
 
 #[test]

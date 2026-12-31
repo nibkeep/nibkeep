@@ -10,6 +10,7 @@ use nibkeep_base::{EntityId, StatementId};
 use nibkeep_files::{Changes, Notes, Start, Touched};
 use nibkeep_log::{ChangeId, History as _, Log, Status};
 use nibkeep_model::Operation;
+use nibkeep_model::storage::Statements as _;
 
 use crate::StoreError;
 use crate::file::LogFile;
@@ -71,20 +72,25 @@ impl<'a, E: From<StoreError>> LogChanges<'a, E> {
 			&& let Some(keys) = self.log.history().known_keys()
 			&& let Some(payload) = self.log.payload(purge, &keys)?
 		{
+			// By the IDs that the statements go by in the state.
+			let storage = self.log.state().storage();
 			for (from, restated) in payload.restated {
-				again
-					.statements
-					.extend(restated.sealed.keys().map(|&id| (id, from)));
+				for &id in restated.sealed.keys() {
+					let id = storage.opened_as(id).unwrap_or(id);
+					again.statements.insert(id, from);
+				}
 				for operation in &restated.operations {
 					match operation {
 						Operation::Assert { statement, .. } => {
-							again.statements.insert(statement.id, from);
+							let id = storage.goes_by(statement.id, statement.entity)?;
+							again.statements.insert(id, from);
 						}
 						Operation::Retract { statements, .. }
 						| Operation::RetractSecret { statements } => {
-							again
-								.retractions
-								.extend(statements.iter().map(|&id| (id, from)));
+							for &id in statements {
+								let going = storage.going_by(id)?;
+								(again.retractions).extend(going.into_iter().map(|id| (id, from)));
+							}
 						}
 						Operation::Unknown(_) => {}
 					}

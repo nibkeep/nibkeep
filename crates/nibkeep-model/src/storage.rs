@@ -160,7 +160,36 @@ pub struct Held<'a> {
 	pub is_secret: bool,
 }
 
-/// The storage of a state's statements. Reading and writing may fail where the storage is
+/// The ID that a statement of `entity` goes by where statements of other entities have its ID
+/// too: of both, so that every replica that holds the same statements gives it the same. Its
+/// version is one that no program gives an ID, so that nobody can write a statement under it
+/// ([`is_told_apart`]).
+#[must_use]
+pub fn told_apart(id: StatementId, entity: EntityId) -> StatementId {
+	let mut both = b"NibKeep statement of an entity".to_vec();
+	both.extend_from_slice(id.as_bytes());
+	both.extend_from_slice(entity.as_bytes());
+	let mut own = [0; 16];
+	own.copy_from_slice(&Hash::of(&both).digest()[..16]);
+	own[6] |= 0xF0;
+	own[8] = own[8] & 0x3F | 0x80;
+	StatementId::from_bytes(own)
+}
+
+/// Whether an ID has the form of those that [`told_apart`] makes. A statement that an operation
+/// asserts under one, as only a faulty replica does, never goes by it.
+#[must_use]
+pub fn is_told_apart(id: StatementId) -> bool {
+	id.as_bytes()[6] >> 4 == 0xF
+}
+
+/// The storage of a state's statements. Operations name statements by their IDs, and what they
+/// name counts for the entity that they name: [`Statements::supersede`],
+/// [`Statements::note_removed`] and what [`Statements::note_replaced`] notes take those IDs.
+/// Every other method takes and gives the IDs that the statements go by here, which are the
+/// same but where statements of several entities share one ([`Statements::tell_apart`]).
+///
+/// Reading and writing may fail where the storage is
 /// on disk: [`Statements::Error`] says why, and is [`Infallible`] in memory.
 pub trait Statements {
 	/// Why reading or writing failed.
@@ -200,6 +229,49 @@ pub trait Statements {
 	/// Returns an error if the storage cannot be read.
 	fn written(&self, id: StatementId) -> Result<Option<Recorded<'_>>, Self::Error> {
 		self.get(id)
+	}
+
+	/// The ID that the statement of `entity` with the ID `id` goes by here, asked before it is
+	/// put: `id` itself, or, where statements of several entities have that one ID, which only
+	/// a faulty replica makes, one of its own for each ([`told_apart`]). A statement held under
+	/// that ID that is of another entity goes by its own from then on. So no statement hides
+	/// one of another entity, whoever wrote them, and whichever came first.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read or written.
+	fn tell_apart(&mut self, id: StatementId, entity: EntityId)
+	-> Result<StatementId, Self::Error>;
+
+	/// The IDs that the statements go by here that operations name by `id`: that one, or, where
+	/// [`Statements::tell_apart`] told several apart, those of their own.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error>;
+
+	/// The ID that operations name the statement by which goes by `id` here: another only where
+	/// [`Statements::tell_apart`] told several apart.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn named_by(&self, id: StatementId) -> Result<StatementId, Self::Error>;
+
+	/// The ID that the statement of `entity` goes by here that operations name by `id`, if it
+	/// is held; `id` where it is not.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage cannot be read.
+	fn goes_by(&self, id: StatementId, entity: EntityId) -> Result<StatementId, Self::Error> {
+		let going = self.going_by(id)?;
+		if going == [id] {
+			return Ok(id);
+		}
+		let own = told_apart(id, entity);
+		Ok(if going.contains(&own) { own } else { id })
 	}
 
 	/// Every statement, current or superseded, ordered by ID.
@@ -903,13 +975,21 @@ pub struct Memory {
 	replaced_by: BTreeMap<StatementId, BTreeSet<StatementId>>,
 	/// The retractions that named each statement, of those that any named.
 	removals: BTreeMap<StatementId, BTreeSet<Removal>>,
+	/// The IDs that statements of several entities have, with those entities.
+	shared: BTreeMap<StatementId, BTreeSet<EntityId>>,
+	/// The ID that operations name each statement by that goes by one of its own.
+	named: BTreeMap<StatementId, StatementId>,
 }
 
 impl Memory {
 	/// When an operation first superseded a statement, as [`Statements::superseded_at`]
 	/// says.
+	/// None for an ID that several share, which no statement goes by.
 	fn superseded_time(&self, id: StatementId) -> Option<Timestamp> {
-		let supersessions = self.superseded.get(&id)?;
+		if self.shared.contains_key(&id) {
+			return None;
+		}
+		let supersessions = self.superseded.get(&self.named(id))?;
 		earliest(
 			supersessions,
 			self.statements
@@ -955,6 +1035,52 @@ impl Memory {
 				self.by_reference.remove(&target);
 			}
 		}
+	}
+
+	/// The ID that operations name the statement by that goes by `id`.
+	fn named(&self, id: StatementId) -> StatementId {
+		self.named.get(&id).copied().unwrap_or(id)
+	}
+
+	/// The ID that a statement with the ID `id` goes by which a statement of `entity` names.
+	fn of_entity_named(&self, id: StatementId, entity: EntityId) -> StatementId {
+		let is_shared = (self.shared.get(&id)).is_some_and(|entities| entities.contains(&entity));
+		if is_shared {
+			told_apart(id, entity)
+		} else {
+			id
+		}
+	}
+
+	/// Has the statement of `entity` with the ID `id` go by one of its own, whether it is held
+	/// or to come.
+	fn go_apart(&mut self, id: StatementId, entity: EntityId) -> StatementId {
+		let own = told_apart(id, entity);
+		self.shared.entry(id).or_default().insert(entity);
+		self.named.insert(own, id);
+		if is_told_apart(id)
+			|| (self.statements.get(&id)).is_none_or(|(held, _)| held.entity != entity)
+		{
+			return own;
+		}
+		if let Some((mut held, origin)) = self.statements.remove(&id) {
+			self.unindex(&held);
+			held.id = own;
+			self.index(&held);
+			self.statements.insert(own, (held, origin));
+		}
+		if let Some(again) = self.again.remove(&id) {
+			self.again.insert(own, again);
+		}
+		if let Some(replaced) = self.replaced.remove(&id) {
+			for before in &replaced {
+				let later = self.replaced_by.entry(*before).or_default();
+				later.remove(&id);
+				later.insert(own);
+			}
+			self.replaced.insert(own, replaced);
+		}
+		own
 	}
 
 	/// Forgets every statement, keeping nothing.
@@ -1009,6 +1135,33 @@ impl Statements for Memory {
 		Ok(self.superseded_time(id))
 	}
 
+	fn tell_apart(&mut self, id: StatementId, entity: EntityId) -> Result<StatementId, Infallible> {
+		let other = (self.statements.get(&id))
+			.map(|(held, _)| held.entity)
+			.filter(|held| *held != entity && !is_told_apart(id));
+		if let Some(other) = other {
+			self.go_apart(id, other);
+		}
+		Ok(if self.shared.contains_key(&id) || is_told_apart(id) {
+			self.go_apart(id, entity)
+		} else {
+			id
+		})
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, Infallible> {
+		Ok(match self.shared.get(&id) {
+			Some(entities) => (entities.iter())
+				.map(|entity| told_apart(id, *entity))
+				.collect(),
+			None => vec![id],
+		})
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, Infallible> {
+		Ok(self.named(id))
+	}
+
 	fn superseded_at_of(
 		&self,
 		id: StatementId,
@@ -1017,7 +1170,7 @@ impl Statements for Memory {
 	) -> Result<Option<Timestamp>, Infallible> {
 		Ok(self
 			.superseded
-			.get(&id)
+			.get(&self.named(id))
 			.and_then(|supersessions| earliest(supersessions, Some(entity), secret)))
 	}
 
@@ -1136,17 +1289,34 @@ impl Statements for Memory {
 	}
 
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, Infallible> {
-		Ok(self
-			.replaced
-			.get(&id)
-			.map_or_else(Vec::new, |replaced| replaced.iter().copied().collect()))
+		let Some(replaced) = self.replaced.get(&id) else {
+			return Ok(Vec::new());
+		};
+		if self.shared.is_empty() {
+			return Ok(replaced.iter().copied().collect());
+		}
+		let entity = self.statements.get(&id).map(|(held, _)| held.entity);
+		let goes_by = |before: &StatementId| {
+			entity.map_or(*before, |entity| self.of_entity_named(*before, entity))
+		};
+		let replaced: BTreeSet<StatementId> = replaced.iter().map(goes_by).collect();
+		Ok(replaced.into_iter().collect())
 	}
 
 	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, Infallible> {
-		Ok(self
-			.replaced_by
-			.get(&id)
-			.map_or_else(Vec::new, |later| later.iter().copied().collect()))
+		let named = self.named(id);
+		let Some(later) = self.replaced_by.get(&named) else {
+			return Ok(Vec::new());
+		};
+		if named == id {
+			return Ok(later.iter().copied().collect());
+		}
+		// One that names an ID that several share means that of its own entity.
+		let entity = |id: &StatementId| self.statements.get(id).map(|(held, _)| held.entity);
+		let own = entity(&id);
+		Ok((later.iter().copied())
+			.filter(|later| entity(later) == own)
+			.collect())
 	}
 
 	fn note_replaced(
@@ -1165,7 +1335,7 @@ impl Statements for Memory {
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, Infallible> {
 		Ok(self
 			.removals
-			.get(&id)
+			.get(&self.named(id))
 			.map_or_else(Vec::new, |removals| removals.iter().copied().collect()))
 	}
 
@@ -1188,7 +1358,8 @@ impl Statements for Memory {
 /// Secret statements are only asserted and never supersede: what supersedes one is an
 /// ordinary operation, such as a retraction of secret statements, which supersedes no
 /// ordinary statement. Opening secrets only adds statements: an opened secret with the ID
-/// of an ordinary statement, which only a faulty replica makes, does not count.
+/// and the entity of an ordinary statement, which only a faulty replica makes, does not count.
+/// Of an ordinary statement of another entity, both do ([`Statements::goes_by`]).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Layers<S> {
 	ordinary: S,
@@ -1214,34 +1385,35 @@ impl<S> Layers<S> {
 		&mut self.ordinary
 	}
 
-	/// Adds a secret statement that this replica opened, recorded as `origin` says.
-	pub fn open(&mut self, statement: &Statement, origin: Origin) {
-		let Ok(()) = self.opened.put(statement, origin);
-	}
-
-	/// Notes what an opened secret statement replaced, which only those who open it learn,
-	/// as it is sealed with it: kept with the opened statements, and forgotten with it.
-	pub fn open_replaced(
-		&mut self,
-		id: StatementId,
-		replaced: impl IntoIterator<Item = StatementId>,
-	) {
-		let Ok(()) = self.opened.note_replaced(id, replaced);
+	/// The ID that the opened secret statement goes by which operations name by `id`, if it is
+	/// opened.
+	#[must_use]
+	pub fn opened_as(&self, id: StatementId) -> Option<StatementId> {
+		if self.opened.statements.contains_key(&id) && self.opened.named(id) == id {
+			return Some(id);
+		}
+		let entity = self.opened.shared.get(&id)?.first()?;
+		Some(told_apart(id, *entity))
 	}
 
 	/// Forgets one opened secret statement, if it is opened, and what it replaced.
 	pub fn forget(&mut self, id: StatementId) {
-		if let Some((statement, _)) = self.opened.statements.remove(&id) {
+		let Some(own) = self.opened_as(id) else {
+			return;
+		};
+		if let Some((statement, _)) = self.opened.statements.remove(&own) {
 			self.opened.unindex(&statement);
 		}
-		for before in self.opened.replaced.remove(&id).into_iter().flatten() {
+		for before in self.opened.replaced.remove(&own).into_iter().flatten() {
 			if let Some(later) = self.opened.replaced_by.get_mut(&before) {
-				later.remove(&id);
+				later.remove(&own);
 				if later.is_empty() {
 					self.opened.replaced_by.remove(&before);
 				}
 			}
 		}
+		self.opened.shared.remove(&id);
+		self.opened.named.remove(&own);
 	}
 
 	/// Forgets every opened secret statement.
@@ -1252,7 +1424,7 @@ impl<S> Layers<S> {
 	/// Whether a secret statement is opened.
 	#[must_use]
 	pub fn is_open(&self, id: StatementId) -> bool {
-		self.opened.statements.contains_key(&id)
+		self.opened_as(id).is_some()
 	}
 
 	/// The opened secret statements, ordered by ID.
@@ -1265,6 +1437,36 @@ impl<S> Layers<S> {
 }
 
 impl<S: Statements> Layers<S> {
+	/// Adds a secret statement that this replica opened, recorded as `origin` says, with what
+	/// it replaced, which only those who open it learn, as it is sealed with it: kept with the
+	/// opened statements, and forgotten with it.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the storage of the ordinary statements cannot be read.
+	pub fn open(
+		&mut self,
+		statement: &Statement,
+		origin: Origin,
+		replaced: impl IntoIterator<Item = StatementId>,
+	) -> Result<(), S::Error> {
+		let mut statement = statement.clone();
+		let is_of_others = match self.ordinary.about(statement.id)? {
+			Some(about) => about.entity != statement.entity,
+			None => {
+				is_told_apart(statement.id)
+					|| self.ordinary.going_by(statement.id)? != [statement.id]
+			}
+		};
+		if is_of_others {
+			statement.id = self.opened.go_apart(statement.id, statement.entity);
+		}
+		let own = statement.id;
+		self.opened.insert(statement, origin);
+		let Ok(()) = self.opened.note_replaced(own, replaced);
+		Ok(())
+	}
+
 	/// Current statements of the ordinary ones, with those opened that are current and that
 	/// `wanted` keeps, ordered by ID.
 	fn with_opened<'a>(
@@ -1391,11 +1593,43 @@ impl<S: Statements> Statements for Layers<S> {
 		Ok(all)
 	}
 
+	fn tell_apart(&mut self, id: StatementId, entity: EntityId) -> Result<StatementId, S::Error> {
+		let own = self.ordinary.tell_apart(id, entity)?;
+		// An opened secret that has the ID of an ordinary statement of another entity goes by
+		// one of its own, also where that one came later.
+		let opened = (self.opened.statements.get(&id)).map(|(held, _)| held.entity);
+		if let Some(of) = opened
+			&& (own != id || of != entity)
+			&& !is_told_apart(id)
+		{
+			self.opened.go_apart(id, of);
+		}
+		Ok(own)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		let mut going = self.ordinary.going_by(id)?;
+		if let Some(opened) = self.opened_as(id)
+			&& !going.contains(&opened)
+		{
+			going.push(opened);
+		}
+		Ok(going)
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, S::Error> {
+		match self.opened.named.get(&id) {
+			Some(named) => Ok(*named),
+			None => self.ordinary.named_by(id),
+		}
+	}
+
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, S::Error> {
 		if !self.ordinary.contains(id)?
 			&& let Some((statement, _)) = self.opened.statements.get(&id)
 		{
-			return self.ordinary.superseded_at_of(id, statement.entity, true);
+			let named = self.opened.named(id);
+			return (self.ordinary).superseded_at_of(named, statement.entity, true);
 		}
 		self.ordinary.superseded_at(id)
 	}
@@ -1406,7 +1640,7 @@ impl<S: Statements> Statements for Layers<S> {
 		entity: EntityId,
 		secret: bool,
 	) -> Result<Option<Timestamp>, S::Error> {
-		self.ordinary.superseded_at_of(id, entity, secret)
+		(self.ordinary).superseded_at_of(self.opened.named(id), entity, secret)
 	}
 
 	fn is_secret(&self, id: StatementId) -> Result<bool, S::Error> {
@@ -1468,7 +1702,7 @@ impl<S: Statements> Statements for Layers<S> {
 			let id = held.id;
 			if !self.ordinary.contains(id)? {
 				whole.push(Held {
-					superseded: self.ordinary.superseded_at_of(id, entity, true)?,
+					superseded: self.superseded_at(id)?,
 					asserted_again: self.ordinary.asserted_again(id)?,
 					is_secret: true,
 					..held
@@ -1680,33 +1914,48 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	/// What the ordinary statements' notes say, with what an opened secret statement's seal
-	/// says it replaced ([`Layers::open_replaced`]), unless an ordinary statement has its ID:
-	/// such a secret does not count.
+	/// says it replaced ([`Layers::open`]), unless an ordinary statement of its entity has its
+	/// ID: such a secret does not count.
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		let mut replaced: BTreeSet<StatementId> = self.ordinary.replaced(id)?.into_iter().collect();
 		let Ok(opened) = self.opened.replaced(id);
-		let ordinary = self.ordinary.replaced(id)?;
-		if opened.is_empty() || self.ordinary.contains(id)? {
-			return Ok(ordinary);
+		if !opened.is_empty()
+			&& !self.ordinary.contains(id)?
+			&& let Some((statement, _)) = self.opened.statements.get(&id)
+		{
+			for before in opened {
+				replaced.insert(self.ordinary.goes_by(before, statement.entity)?);
+			}
 		}
-		Ok(merged(ordinary, opened))
+		if !self.opened.shared.is_empty()
+			&& let Some(about) = self.about(id)?
+		{
+			replaced = (replaced.into_iter())
+				.map(|before| self.opened.of_entity_named(before, about.entity))
+				.collect();
+		}
+		Ok(replaced.into_iter().collect())
 	}
 
 	/// What the ordinary statements' notes say, with the opened secret statements whose seals
-	/// say that they replaced it, but for those whose ID an ordinary statement has.
+	/// say that they replaced it, but for those whose ID an ordinary statement of their entity
+	/// has.
 	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
-		let ordinary = self.ordinary.replaced_by(id)?;
-		let Ok(opened) = self.opened.replaced_by(id);
+		let named = self.named_by(id)?;
+		let is_opened = self.opened.named.contains_key(&id);
+		let ordinary = self
+			.ordinary
+			.replaced_by(if is_opened { named } else { id })?;
+		let Ok(opened) = self.opened.replaced_by(named);
 		let mut counting = Vec::with_capacity(opened.len());
 		for later in opened {
 			if !self.ordinary.contains(later)? {
 				counting.push(later);
 			}
 		}
-		Ok(merged(ordinary, counting))
+		of_its_entity(self, id, merged(ordinary, counting))
 	}
 
-	/// Notes it with the ordinary statements: what an assertion superseded, which a change's
-	/// payload shows to everyone who reads it.
 	fn note_replaced(
 		&mut self,
 		id: StatementId,
@@ -1716,7 +1965,7 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
-		self.ordinary.removals(id)
+		self.ordinary.removals(self.opened.named(id))
 	}
 
 	/// Notes it with the ordinary statements, as [`Statements::note_replaced`] does.
@@ -1740,7 +1989,7 @@ impl<S: Statements> Statements for Layers<S> {
 			if self.ordinary.contains(id)? {
 				continue;
 			}
-			let mut removals = self.ordinary.removals(id)?.into_iter();
+			let mut removals = self.removals(id)?.into_iter();
 			if removals.any(|removal| removal.scope.covers(Some(entity), true)) {
 				removed.push(id);
 			}
@@ -1767,9 +2016,32 @@ impl<S: Statements> Statements for Layers<S> {
 	}
 }
 
+/// Of the statements that say they replaced one with the ID that operations name the statement
+/// `id` by, those that mean it: of its own entity, where statements of several have that ID.
+fn of_its_entity<S: Statements>(
+	storage: &S,
+	id: StatementId,
+	mut later: Vec<StatementId>,
+) -> Result<Vec<StatementId>, S::Error> {
+	if storage.named_by(id)? != id
+		&& let Some(about) = storage.about(id)?
+	{
+		let mut own = Vec::with_capacity(later.len());
+		for each in later {
+			if (storage.about(each)?).is_some_and(|each| each.entity == about.entity) {
+				own.push(each);
+			}
+		}
+		later = own;
+	}
+	Ok(later)
+}
+
 /// A storage that reads through to another, `base`, and keeps what is written to it in
 /// memory, leaving `base` as it is: to try operations on a state, such as the edits of a
-/// change before it is made, without copying the state.
+/// change before it is made, without copying the state. Those operations may name statements by
+/// the IDs that they go by in `base`. A statement of another entity than the one that `base`
+/// holds under its ID goes by one of its own, and the one in `base` stays as it is.
 #[derive(Debug)]
 pub struct Overlay<'a, S> {
 	base: &'a S,
@@ -1809,7 +2081,8 @@ impl<S: Statements> Overlay<'_, S> {
 		for recorded in base {
 			let id = recorded.statement.id;
 			if self.top.statements.contains_key(&id)
-				|| (self.top.superseded.contains_key(&id) && self.is_superseded(id)?)
+				|| (self.top.superseded.contains_key(&self.named_by(id)?)
+					&& self.is_superseded(id)?)
 			{
 				continue;
 			}
@@ -1820,6 +2093,14 @@ impl<S: Statements> Overlay<'_, S> {
 			current.sort_by_key(|recorded| recorded.statement.id);
 		}
 		Ok(current)
+	}
+
+	/// The IDs that operations name these statements by.
+	fn named(
+		&self,
+		ids: impl IntoIterator<Item = StatementId>,
+	) -> Result<Vec<StatementId>, S::Error> {
+		ids.into_iter().map(|id| self.named_by(id)).collect()
 	}
 
 	/// Whether an entity has a current statement, as the overlay shows it.
@@ -1844,6 +2125,43 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 			Some(recorded) => Ok(Some(recorded)),
 			None => self.base.get(id),
 		}
+	}
+
+	fn tell_apart(&mut self, id: StatementId, entity: EntityId) -> Result<StatementId, S::Error> {
+		let own = self.base.goes_by(id, entity)?;
+		if own != id {
+			return Ok(own);
+		}
+		let is_of_others = match self.base.about(id)? {
+			Some(about) => about.entity != entity,
+			None => self.base.going_by(id)? != [id],
+		};
+		if is_of_others {
+			return Ok(self.top.go_apart(id, entity));
+		}
+		let Ok(own) = self.top.tell_apart(id, entity);
+		Ok(own)
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, S::Error> {
+		match self.top.named.get(&id) {
+			Some(named) => Ok(*named),
+			None => self.base.named_by(id),
+		}
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		if !self.top.shared.contains_key(&id) {
+			return self.base.going_by(id);
+		}
+		let Ok(mut going) = self.top.going_by(id);
+		if self.base.contains(id)? {
+			going.push(id);
+		}
+		going.extend((self.base.going_by(id)?.into_iter()).filter(|own| *own != id));
+		going.sort_unstable();
+		going.dedup();
+		Ok(going)
 	}
 
 	fn contains(&self, id: StatementId) -> Result<bool, S::Error> {
@@ -1873,11 +2191,12 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 	fn superseded_at(&self, id: StatementId) -> Result<Option<Timestamp>, S::Error> {
 		// The statement as the overlay shows it: written to it, which makes it an ordinary
 		// one, or in the base, which says how its operations supersede it.
+		let named = self.named_by(id)?;
 		let (entity, secret, base) = match self.top.statements.get(&id) {
 			Some((statement, _)) => (
 				Some(statement.entity),
 				false,
-				self.base.superseded_at_of(id, statement.entity, false)?,
+				(self.base).superseded_at_of(named, statement.entity, false)?,
 			),
 			None => (
 				self.base.get(id)?.map(|recorded| recorded.statement.entity),
@@ -1888,7 +2207,7 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		let top = self
 			.top
 			.superseded
-			.get(&id)
+			.get(&named)
 			.and_then(|supersessions| earliest(supersessions, entity, secret));
 		Ok(top.into_iter().chain(base).min())
 	}
@@ -1899,10 +2218,11 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		entity: EntityId,
 		secret: bool,
 	) -> Result<Option<Timestamp>, S::Error> {
-		let Ok(top) = self.top.superseded_at_of(id, entity, secret);
+		let named = self.named_by(id)?;
+		let Ok(top) = self.top.superseded_at_of(named, entity, secret);
 		Ok(top
 			.into_iter()
-			.chain(self.base.superseded_at_of(id, entity, secret)?)
+			.chain(self.base.superseded_at_of(named, entity, secret)?)
 			.min())
 	}
 
@@ -1998,8 +2318,10 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 			touched.insert(statement.entity);
 		}
 		for &id in self.top.statements.keys().chain(self.top.superseded.keys()) {
-			if let Some(recorded) = self.base.get(id)? {
-				touched.insert(recorded.statement.entity);
+			for id in self.base.going_by(id)? {
+				if let Some(about) = self.base.about(id)? {
+					touched.insert(about.entity);
+				}
 			}
 		}
 		let mut entities: BTreeSet<EntityId> = self
@@ -2032,18 +2354,32 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		ids: impl IntoIterator<Item = StatementId>,
 		by: Origin,
 	) -> Result<(), S::Error> {
+		let ids = self.named(ids)?;
 		let Ok(()) = self.top.supersede(scope, ids, by);
 		Ok(())
 	}
 
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
 		let Ok(top) = self.top.replaced(id);
-		Ok(merged(self.base.replaced(id)?, top))
+		let mut replaced = self.base.replaced(id)?;
+		if (!top.is_empty() || !self.top.shared.is_empty())
+			&& let Some(about) = self.about(id)?
+		{
+			let of_entity: Result<BTreeSet<StatementId>, S::Error> = (replaced.into_iter())
+				.chain(top)
+				.map(|before| self.goes_by(before, about.entity))
+				.collect();
+			replaced = of_entity?.into_iter().collect();
+		}
+		Ok(replaced)
 	}
 
 	fn replaced_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
-		let Ok(top) = self.top.replaced_by(id);
-		Ok(merged(self.base.replaced_by(id)?, top))
+		let named = self.named_by(id)?;
+		let is_new = self.top.named.contains_key(&id);
+		let base = self.base.replaced_by(if is_new { named } else { id })?;
+		let Ok(top) = self.top.replaced_by(named);
+		of_its_entity(self, id, merged(base, top))
 	}
 
 	fn note_replaced(
@@ -2051,13 +2387,17 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		id: StatementId,
 		replaced: impl IntoIterator<Item = StatementId>,
 	) -> Result<(), S::Error> {
+		let replaced = self.named(replaced)?;
 		let Ok(()) = self.top.note_replaced(id, replaced);
 		Ok(())
 	}
 
 	fn removals(&self, id: StatementId) -> Result<Vec<Removal>, S::Error> {
-		let Ok(top) = self.top.removals(id);
-		Ok(merged(self.base.removals(id)?, top))
+		let named = self.named_by(id)?;
+		let is_new = self.top.named.contains_key(&id);
+		let base = self.base.removals(if is_new { named } else { id })?;
+		let Ok(top) = self.top.removals(named);
+		Ok(merged(base, top))
 	}
 
 	fn note_removed(
@@ -2065,6 +2405,7 @@ impl<S: Statements> Statements for Overlay<'_, S> {
 		ids: impl IntoIterator<Item = StatementId>,
 		removal: Removal,
 	) -> Result<(), S::Error> {
+		let ids = self.named(ids)?;
 		let Ok(()) = self.top.note_removed(ids, removal);
 		Ok(())
 	}
@@ -2191,6 +2532,18 @@ impl<S: Statements> Statements for AsOf<'_, S> {
 			}
 		}
 		Ok(entities.into_iter().collect())
+	}
+
+	fn tell_apart(&mut self, id: StatementId, _: EntityId) -> Result<StatementId, S::Error> {
+		Ok(id)
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, S::Error> {
+		self.base.named_by(id)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.going_by(id)
 	}
 
 	fn put(&mut self, _: &Statement, _: Origin) -> Result<(), S::Error> {

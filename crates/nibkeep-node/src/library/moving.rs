@@ -16,7 +16,7 @@ use std::fs::File;
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_log::list::MEMBERSHIP;
-use nibkeep_model::storage::Statements as _;
+use nibkeep_model::storage::{Statements as _, told_apart};
 use nibkeep_model::{FieldName, Operation, Statement, TypeName, Value, fields};
 use nibkeep_std::{
 	ALSO_IN, ATTACHED_TO, CHECKED_OUT_ON, CHECKOUT_OF, CONTENT, FILE, FOUND_ON, IN_FOLDER,
@@ -1284,7 +1284,9 @@ fn carried_operations(
 	for (each, id) in carried.into_iter().zip(ids) {
 		let mut qualifiers = each.statement.qualifiers.clone();
 		if let Some(first) = qualifiers.alternative()
-			&& let Some(new) = renamed.get(&first)
+			&& let Some(new) = renamed
+				.get(&first)
+				.or_else(|| renamed.get(&told_apart(first, each.statement.entity)))
 		{
 			let alternative: FieldName = fields::ALTERNATIVE;
 			qualifiers.insert(alternative, Value::Text(new.to_string()));

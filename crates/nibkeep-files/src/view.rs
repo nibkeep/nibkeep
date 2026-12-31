@@ -175,6 +175,18 @@ where
 		}
 	}
 
+	fn tell_apart(&mut self, id: StatementId, _: EntityId) -> Result<StatementId, C::Error> {
+		Ok(id)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, C::Error> {
+		Ok(self.state.storage().going_by(id)?)
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, C::Error> {
+		Ok(self.state.storage().named_by(id)?)
+	}
+
 	fn contains(&self, id: StatementId) -> Result<bool, C::Error> {
 		Ok(self.state.storage().contains(id)? && self.made(id)?)
 	}

@@ -414,7 +414,9 @@ impl StoredLog {
 				if let Operation::Assert { statement, .. } = operation
 					&& matches!(statement.value, Value::Blob { .. })
 				{
-					current |= self.log.state().is_current(statement.id)?;
+					let state = self.log.state();
+					let id = (state.storage()).goes_by(statement.id, statement.entity)?;
+					current |= state.is_current(id)?;
 				}
 			}
 			if current {

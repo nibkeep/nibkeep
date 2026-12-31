@@ -7,9 +7,9 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 
 use crate::common::{at, entity, field, statement, statement_id, text, values};
-use nibkeep_base::{Hash, StatementId};
+use nibkeep_base::{EntityId, Hash, StatementId};
 use nibkeep_model::storage::{
-	About, AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements,
+	About, AsOf, Infallibly, Kept, Layers, Memory, Origin, Overlay, Statements, told_apart,
 };
 use nibkeep_model::{Operation, State, Statement, Value};
 use nibkeep_time::Timestamp;
@@ -27,6 +27,15 @@ const FIELDS: [&str; 6] = [
 ];
 
 const TYPES: [&str; 3] = ["org.example.a", "org.example.b", "org.example.c"];
+
+/// The IDs of statements 0 to 11, and those that they go by where statements of several of
+/// the entities 0 to 2 have one of them.
+fn every_id() -> impl Iterator<Item = StatementId> {
+	(0..12).flat_map(|n| {
+		let apart = (0..3).map(move |of| told_apart(statement_id(n), entity(of)));
+		std::iter::once(statement_id(n)).chain(apart)
+	})
+}
 
 /// One of a few contents.
 fn content(n: u16) -> Hash {
@@ -230,8 +239,7 @@ where
 			);
 		}
 	}
-	for n in 0..12 {
-		let id = statement_id(n);
+	for id in every_id() {
 		prop_assert_eq!(
 			one.statement(id).infallible(),
 			other.statement(id).infallible()
@@ -255,8 +263,7 @@ where
 	A: Statements<Error = Infallible>,
 	B: Statements<Error = Infallible>,
 {
-	for n in 0..12 {
-		let id = statement_id(n);
+	for id in every_id() {
 		prop_assert_eq!(
 			one.storage().replaced(id).infallible(),
 			other.storage().replaced(id).infallible()
@@ -264,7 +271,11 @@ where
 		// The same notes, from the other end.
 		let replaced_by = one.storage().replaced_by(id).infallible();
 		prop_assert_eq!(&replaced_by, &other.storage().replaced_by(id).infallible());
-		for later in (0..12).map(statement_id) {
+		// None goes by an ID that several share.
+		if one.storage().going_by(id).infallible() != [id] {
+			continue;
+		}
+		for later in every_id() {
 			if one.storage().contains(later).infallible() {
 				let replaced = one.storage().replaced(later).infallible();
 				prop_assert_eq!(replaced_by.contains(&later), replaced.contains(&id));
@@ -309,8 +320,7 @@ where
 	A: Statements<Error = Infallible>,
 	B: Statements<Error = Infallible>,
 {
-	for n in 0..12 {
-		let id = statement_id(n);
+	for id in every_id() {
 		prop_assert_eq!(
 			one.storage().removals(id).infallible(),
 			other.storage().removals(id).infallible()
@@ -367,7 +377,7 @@ where
 	S: Statements<Error = Infallible>,
 {
 	let storage = state.storage();
-	for id in (0..12).flat_map(|n| storage.replaced(statement_id(n)).infallible()) {
+	for id in every_id().flat_map(|id| storage.replaced(id).infallible()) {
 		let Some(recorded) = storage.get(id).infallible() else {
 			continue;
 		};
@@ -399,18 +409,22 @@ proptest! {
 				.find(|(n, _)| statement_id(*n) == id)
 				.map_or_default(|(_, seal)| seal.iter().map(|&n| statement_id(n)).collect())
 		};
-		// A secret with the ID of an ordinary statement does not count, whatever arrived
-		// first.
-		let asserted: BTreeSet<StatementId> = operations
-			.iter()
-			.filter_map(|(operation, _)| match operation {
-				Operation::Assert { statement, .. } => Some(statement.id),
-				_ => None,
+		// A secret with the ID of an ordinary statement of its entity does not count, whatever
+		// arrived first. One with that of another entity's goes by an ID of its own, which the
+		// ordinary one does not (below).
+		let asserted: BTreeSet<(StatementId, EntityId)> = asserted(&operations);
+		let shared: BTreeSet<StatementId> = asserted.iter().map(|(id, _)| *id).collect();
+		let secrets: Vec<(Statement, Timestamp)> = (secrets.into_iter())
+			.filter(|(secret, _)| {
+				asserted.contains(&(secret.id, secret.entity)) || !shared.contains(&secret.id)
+			})
+			.filter(|(secret, _)| {
+				asserted.iter().filter(|(id, _)| *id == secret.id).count() < 2
 			})
 			.collect();
 		let counting: Vec<&(Statement, Timestamp)> = secrets
 			.iter()
-			.filter(|(secret, _)| !asserted.contains(&secret.id))
+			.filter(|(secret, _)| !shared.contains(&secret.id))
 			.collect();
 		let counting_ids: BTreeSet<StatementId> =
 			counting.iter().map(|(secret, _)| secret.id).collect();
@@ -421,8 +435,8 @@ proptest! {
 			for (secret, recorded) in &secrets {
 				layered
 					.storage_mut()
-					.open(secret, Origin::new(*recorded, None));
-				layered.storage_mut().open_replaced(secret.id, sealed(secret.id));
+					.open(secret, Origin::new(*recorded, None), sealed(secret.id))
+					.infallible();
 			}
 		};
 		if opened_first {
@@ -482,8 +496,82 @@ proptest! {
 	}
 }
 
+/// The statements that operations assert, each by its ID and its entity.
+fn asserted(operations: &[(Operation, Timestamp)]) -> BTreeSet<(StatementId, EntityId)> {
+	(operations.iter())
+		.filter_map(|(operation, _)| match operation {
+			Operation::Assert { statement, .. } => Some((statement.id, statement.entity)),
+			_ => None,
+		})
+		.collect()
+}
+
+proptest! {
+	/// Whoever writes a statement under the ID of another's hides neither it nor is hidden,
+	/// unless it is about the same entity: a secret one too, opened before or after.
+	#[test]
+	fn a_statement_hides_none_of_another_entity(
+		operations in prop::collection::vec(ordinary(), 0..24),
+		secrets in secrets(),
+		opened_after in 0..24_usize,
+	) {
+		let open = |layered: &mut State<Layers<Memory>>| {
+			for (secret, recorded) in &secrets {
+				let origin = Origin::new(*recorded, None);
+				(layered.storage_mut().open(secret, origin, [])).infallible();
+			}
+		};
+		let mut layered = State::in_storage(Layers::new(Memory::default()));
+		let mut first = State::in_storage(Layers::new(Memory::default()));
+		let mut alone = State::new();
+		open(&mut first);
+		for (at, (operation, recorded)) in operations.iter().enumerate() {
+			if at == opened_after {
+				open(&mut layered);
+			}
+			layered.apply(operation, *recorded).infallible();
+			first.apply(operation, *recorded).infallible();
+			alone.apply(operation, *recorded).infallible();
+		}
+		if opened_after >= operations.len() {
+			open(&mut layered);
+		}
+		same_answers(&layered, &first)?;
+		same_history(&layered, &first)?;
+		same_removals(&layered, &first)?;
+
+		// Each entity's statement is there, by the ID that it goes by, and named as written.
+		let asserted = asserted(&operations);
+		let storage = layered.storage();
+		for &(id, entity) in &asserted {
+			let own = storage.goes_by(id, entity).infallible();
+			let about = storage.about(own).infallible().expect("a statement");
+			prop_assert_eq!(about.entity, entity);
+			prop_assert_eq!(storage.named_by(own).infallible(), id);
+			prop_assert!(!storage.is_secret(own).infallible());
+			// The secrets change nothing of it.
+			prop_assert_eq!(storage.get(own).infallible(), alone.storage().get(own).infallible());
+			prop_assert_eq!(
+				storage.superseded_at(own).infallible(),
+				alone.storage().superseded_at(own).infallible()
+			);
+		}
+		for (secret, _) in &secrets {
+			let own = storage.opened_as(secret.id).expect("opened");
+			prop_assert_eq!(storage.named_by(own).infallible(), secret.id);
+			let hidden = asserted.contains(&(secret.id, secret.entity));
+			prop_assert_eq!(storage.is_secret(own).infallible(), !hidden);
+			if !hidden {
+				let kept = storage.get(own).infallible().expect("a statement");
+				prop_assert_eq!(&kept.statement.value, &secret.value);
+				prop_assert_eq!(kept.statement.entity, secret.entity);
+			}
+		}
+	}
+}
+
 #[test]
-fn an_opened_secret_with_the_id_of_an_ordinary_statement_does_not_count() {
+fn an_opened_secret_with_the_id_of_an_ordinary_statement_of_its_entity_does_not_count() {
 	let mut state = State::in_storage(Layers::new(Memory::default()));
 	state
 		.apply(
@@ -491,15 +579,23 @@ fn an_opened_secret_with_the_id_of_an_ordinary_statement_does_not_count() {
 			at(1),
 		)
 		.infallible();
-	// A faulty device sealed a statement with the same ID, about another entity.
-	state.storage_mut().open(
-		&statement(1, 2, NAME, text("hunter2")),
-		Origin::new(at(2), None),
+	// Faulty devices sealed two statements with the same ID, one after the other, about it and
+	// about another entity.
+	let mut open = |secret: &Statement| {
+		let origin = Origin::new(at(2), None);
+		(state.storage_mut().open(secret, origin, [])).infallible();
+	};
+	open(&statement(1, 1, NAME, text("hunter2")));
+	assert_eq!(
+		values(state.current(entity(1), &field(NAME)).infallible()),
+		[text("Ada")]
 	);
-	state.storage_mut().open(
-		&statement(2, 2, NAME, text("Grace")),
-		Origin::new(at(2), None),
-	);
+	assert_eq!(state.statements().infallible().len(), 1);
+	state.storage_mut().forget(statement_id(1));
+	let origin = Origin::new(at(2), None);
+	(state.storage_mut())
+		.open(&statement(1, 2, NAME, text("Grace")), origin, [])
+		.infallible();
 	assert_eq!(
 		values(state.current(entity(1), &field(NAME)).infallible()),
 		[text("Ada")]
@@ -509,14 +605,6 @@ fn an_opened_secret_with_the_id_of_an_ordinary_statement_does_not_count() {
 		[text("Grace")]
 	);
 	assert_eq!(state.recorded(statement_id(1)).infallible(), Some(at(1)));
-	assert_eq!(
-		state
-			.entities()
-			.infallible()
-			.into_iter()
-			.collect::<Vec<_>>(),
-		[entity(1), entity(2)]
-	);
 	assert_eq!(state.statements().infallible().len(), 2);
 }
 
@@ -532,16 +620,21 @@ fn what_an_opened_secret_replaced_counts_only_for_a_secret_that_counts() {
 		)
 		.infallible();
 	let storage = state.storage_mut();
-	storage.open(
-		&statement(1, 2, NAME, text("hunter2")),
-		Origin::new(at(2), None),
-	);
-	storage.open_replaced(statement_id(1), [statement_id(8)]);
-	storage.open(
-		&statement(2, 2, NAME, text("Grace")),
-		Origin::new(at(2), None),
-	);
-	storage.open_replaced(statement_id(2), [statement_id(9)]);
+	let origin = Origin::new(at(2), None);
+	storage
+		.open(
+			&statement(1, 1, NAME, text("hunter2")),
+			origin,
+			[statement_id(8)],
+		)
+		.infallible();
+	storage
+		.open(
+			&statement(2, 2, NAME, text("Grace")),
+			origin,
+			[statement_id(9)],
+		)
+		.infallible();
 	let (storage, name) = (state.storage(), field(NAME));
 	nibkeep_testkit::assert_empty!(storage.replaced(statement_id(1)).infallible());
 	assert!(!storage.has_history(entity(1), &name).infallible());
@@ -567,21 +660,30 @@ fn a_retraction_of_secret_statements_takes_away_no_ordinary_statement() {
 			at(1),
 		)
 		.infallible();
-	state.storage_mut().open(
-		&statement(2, 2, NAME, text("hunter2")),
-		Origin::new(at(1), None),
-	);
-	// A faulty device sealed a statement under the ID of Ada's name.
-	state.storage_mut().open(
-		&statement(1, 2, NAME, text("staple")),
-		Origin::new(at(1), None),
-	);
+	(state.storage_mut())
+		.open(
+			&statement(2, 2, NAME, text("hunter2")),
+			Origin::new(at(1), None),
+			[],
+		)
+		.infallible();
+	// A faulty device sealed a statement of its own entity under the ID of Ada's name.
+	(state.storage_mut())
+		.open(
+			&statement(1, 2, NAME, text("staple")),
+			Origin::new(at(1), None),
+			[],
+		)
+		.infallible();
 	let retraction = Operation::retract_secret([statement_id(1), statement_id(2), statement_id(3)]);
 	state.apply(&retraction, at(2)).infallible();
-	state.storage_mut().open(
-		&statement(3, 2, NAME, text("correct horse")),
-		Origin::new(at(1), None),
-	);
+	(state.storage_mut())
+		.open(
+			&statement(3, 2, NAME, text("correct horse")),
+			Origin::new(at(1), None),
+			[],
+		)
+		.infallible();
 	assert_eq!(
 		values(state.current(entity(1), &field(NAME)).infallible()),
 		[text("Ada")]
@@ -605,10 +707,13 @@ fn a_retraction_of_secret_statements_takes_away_no_ordinary_statement() {
 	assert!(!state.storage().is_secret(statement_id(1)).infallible());
 
 	// An overlay takes away a secret statement of its base, and no ordinary one.
-	state.storage_mut().open(
-		&statement(4, 2, NAME, text("tr0ub4dor")),
-		Origin::new(at(1), None),
-	);
+	(state.storage_mut())
+		.open(
+			&statement(4, 2, NAME, text("tr0ub4dor")),
+			Origin::new(at(1), None),
+			[],
+		)
+		.infallible();
 	let mut overlay = State::in_storage(Overlay::new(state.storage()));
 	assert_eq!(
 		values(overlay.current(entity(2), &field(NAME)).infallible()),
@@ -642,6 +747,17 @@ proptest! {
 			base.apply(operation, *recorded).infallible();
 			together.apply(operation, *recorded).infallible();
 		}
+		// A statement under the ID of one that the base holds about another entity goes by an ID
+		// of its own there, and the one in the base keeps its own (below).
+		let after: Vec<(Operation, Timestamp)> = (after.into_iter())
+			.filter(|(operation, _)| match operation {
+				Operation::Assert { statement, .. } => {
+					let held = base.storage().about(statement.id).infallible();
+					held.is_none_or(|held| held.entity == statement.entity)
+				}
+				_ => true,
+			})
+			.collect();
 		let untouched = base.clone();
 		let mut overlay = State::in_storage(Overlay::new(base.storage()));
 		for (operation, recorded) in &after {
@@ -656,6 +772,33 @@ proptest! {
 		drop(overlay);
 		prop_assert_eq!(base, untouched, "the base is left as it was");
 	}
+}
+
+/// What is tried on a state under the ID of a statement that it holds about another entity
+/// hides neither, and a retraction means the statement of the entity that it names.
+#[test]
+fn an_overlay_tells_a_statement_of_another_entity_apart() {
+	let mut base = State::new();
+	let ada = Operation::assert(statement(1, 1, NAME, text("Ada")));
+	base.apply(&ada, at(1)).infallible();
+	let mut overlay = State::in_storage(Overlay::new(base.storage()));
+	let grace = Operation::assert(statement(1, 2, NAME, text("Grace")));
+	overlay.apply(&grace, at(2)).infallible();
+	let shown = |overlay: &State<Overlay<'_, Memory>>, n| {
+		values(overlay.current(entity(n), &field(NAME)).infallible())
+	};
+	assert_eq!(shown(&overlay, 1), [text("Ada")]);
+	assert_eq!(shown(&overlay, 2), [text("Grace")]);
+	let own = told_apart(statement_id(1), entity(2));
+	let storage = overlay.storage();
+	assert_eq!(storage.named_by(own).infallible(), statement_id(1));
+	let mut both = [statement_id(1), own];
+	both.sort_unstable();
+	assert_eq!(storage.going_by(statement_id(1)).infallible(), both);
+	let retraction = Operation::retract(entity(2), [statement_id(1)]);
+	overlay.apply(&retraction, at(3)).infallible();
+	assert_eq!(shown(&overlay, 1), [text("Ada")]);
+	nibkeep_testkit::assert_empty!(shown(&overlay, 2));
 }
 
 /// A random operation whose statements are each one statement, whatever time asserts it:
