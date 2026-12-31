@@ -9,9 +9,10 @@ use nibkeep_base::Hash;
 use nibkeep_store::StoredLog;
 use nibkeep_testkit::{TestRng, noise};
 use nibkeep_versions::Packing;
+use rusqlite::Connection;
 
 use crate::blobs::{Device, forged_key, forged_secret_key, start};
-use crate::packs::{KEEPS, hand_over, packs};
+use crate::packs::{KEEPS, ON, hand_over, packs};
 use crate::purges::{all_but, edited, read};
 use crate::versions::{File, page};
 
@@ -255,13 +256,25 @@ struct Packed {
 }
 
 impl Packed {
-	/// The file's versions are these, which the laptop saves in turn.
+	/// The file's versions are these, which the laptop saves in turn, and the phone gets what the
+	/// laptop keeps of them once they are packed.
 	fn new(name: &str, versions: Vec<String>) -> Self {
+		Self::with(name, versions, false)
+	}
+
+	/// The same, and the phone gets all that gave the versions before they were packed, if
+	/// `has_all`.
+	fn with(name: &str, versions: Vec<String>, has_all: bool) -> Self {
 		let mut laptop = Device::new(name);
 		let mut stored = laptop.open();
 		let mut file = laptop.file();
 		for version in &versions {
 			laptop.save(&mut stored, &mut file, version.as_bytes());
+		}
+		let phone = laptop.another(&format!("{name}, the other"));
+		let mut received = phone.open();
+		if has_all {
+			hand_over(&stored, (&phone, &mut received), |_| true);
 		}
 		laptop.pack(&mut stored, &file).expect("makes one");
 		laptop.take_in(&mut stored);
@@ -270,8 +283,6 @@ impl Packed {
 		let mut pack = Vec::new();
 		let mut reader = stored.open_blob(&made).expect("opens");
 		reader.read_to_end(&mut pack).expect("reads");
-		let phone = laptop.another(&format!("{name}, the other"));
-		let mut received = phone.open();
 		hand_over(&stored, (&phone, &mut received), |content| *content != made);
 		Self {
 			laptop,
@@ -365,19 +376,76 @@ fn what_a_key_falsely_calls_a_pack_is_read_once_at_most() {
 	packed.comes();
 }
 
-/// The only copy of a pack is read once, as long as every version comes back from it: they tell
-/// that it is the pack.
+/// A pack of these contents, whole.
+fn pack_of(contents: &[Vec<u8>]) -> Vec<u8> {
+	let mut packing = Packing::default();
+	for content in contents {
+		let added = packing.add(Hash::of(content), Cursor::new(content.clone()), None);
+		added.expect("adds");
+	}
+	let made = packing.finish();
+	let sources = contents.iter().cloned().map(Cursor::new).collect();
+	let (mut whole, mut reader) = (Vec::new(), made.reader(sources).expect("reads"));
+	reader.read_to_end(&mut whole).expect("reads");
+	whole
+}
+
+/// What a key falsely calls a pack may give every version, and be as long as the pack is. Nothing
+/// goes for it: once somebody read all of it, its key would go, and every version with it.
 #[test]
-fn a_pack_that_comes_alone_is_read_once() {
-	let mut packed = Packed::new("false copies none", long_versions());
+fn nothing_goes_for_a_false_pack_that_gives_every_version() {
+	let mut packed = Packed::with("false copies with all versions", long_versions(), true);
+	let mut old: Vec<Vec<u8>> = (packed.versions[..3].iter())
+		.map(|version| version.as_bytes().to_vec())
+		.collect();
+	let false_pack = loop {
+		let made = pack_of(&old);
+		if made != packed.pack {
+			break made;
+		}
+		old.rotate_left(1);
+	};
+	assert_eq!(false_pack.len(), packed.pack.len());
+	let sealed = packed.call_the_pack(&false_pack);
+	packed.phone.take_in(&mut packed.received);
+	packed.phone.spare(&mut packed.received);
+	let checked = (packed.received).check_opened_blob((&sealed, false), &packed.phone.keys, ON);
+	checked.expect("reads");
+	let reads = read(&packed.phone, &packed.received, &packed.versions);
+	assert_eq!(reads, all_but(packed.versions.len(), &[]));
+	packed.comes();
+}
+
+/// NibKeep 0.5.0 took what a key falsely called a pack for it, and found no version there. An
+/// update reads each pack anew, so it finds the one that came beside.
+#[test]
+fn a_false_pack_that_an_earlier_version_believed_is_forgotten() {
+	let mut packed = Packed::new("false copies from before", long_versions());
 	hand_over(
 		&packed.stored,
 		(&packed.phone, &mut packed.received),
 		|_| true,
 	);
-	// Each of the four versions takes two parts of 256 KiB, and its end.
-	let parts = packed.parts_read(u64::MAX);
-	assert!(parts <= 4 * 3, "{parts} parts");
+	packed.phone.take_in(&mut packed.received);
+	let garbage = noise("garbage from before", packed.pack.len());
+	let sealed = packed.call_the_pack(&garbage);
+	drop(packed.received);
+	let file = Connection::open(&packed.phone.path).expect("opens");
+	let believed = "UPDATE packs SET sealed = ?1, rest = versions, versions = x''";
+	let rows = file.execute(believed, [sealed.to_multihash()]);
+	assert_eq!(rows.expect("writes"), 1);
+	file.execute("UPDATE rules SET version = 6", [])
+		.expect("writes");
+	drop(file);
+	packed.received = packed.phone.open();
+	assert_eq!(
+		read(&packed.phone, &packed.received, &packed.versions),
+		[packed.versions.len() - 1]
+	);
+	assert!(packed.received.is_outdated().expect("reads"));
+	(packed.received)
+		.decide_again(&packed.phone.keys)
+		.expect("decides");
 	packed.comes();
 }
 
@@ -387,21 +455,7 @@ fn a_pack_that_comes_alone_is_read_once() {
 fn a_false_pack_that_gives_one_version_keeps_no_pack_from_being_read_back() {
 	let mut packed = Packed::new("false copies with a version", long_versions());
 	let version = packed.versions[0].as_bytes().to_vec();
-	let of = |padding: usize| {
-		let mut packing = Packing::default();
-		let contents = [version.clone(), noise("padding", padding)];
-		for content in &contents {
-			let added = packing.add(Hash::of(content), Cursor::new(content.clone()), None);
-			added.expect("adds");
-		}
-		let made = packing.finish();
-		let mut reader = made
-			.reader(contents.map(Cursor::new).into())
-			.expect("reads");
-		let mut whole = Vec::new();
-		reader.read_to_end(&mut whole).expect("reads");
-		whole
-	};
+	let of = |padding: usize| pack_of(&[version.clone(), noise("padding", padding)]);
 	let length = packed.pack.len();
 	let mut padding = length - of(1).len();
 	while of(padding).len() != length {

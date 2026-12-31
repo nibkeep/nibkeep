@@ -999,7 +999,7 @@ impl StoredLog {
 
 	/// Decides again which of all the changes count, by the rules of today, and saves it, with
 	/// what it changed: once after an update that changed the rules, when the space follows its
-	/// groups.
+	/// groups. What was found of its packs is found again too ([`StoredLog::take_in_packs`]).
 	///
 	/// # Errors
 	///
@@ -1012,6 +1012,8 @@ impl StoredLog {
 			let applied = stored.log.take_applied();
 			decided?;
 			stored.file().set_rules(RULES)?;
+			// An earlier version went by a pack before it read all of it.
+			stored.file().forget_packs()?;
 			let purged_blobs = stored.save_destroyed(&mut Writes::default(), &applied, keys)?;
 			stored.remove_blob_files(&purged_blobs);
 			Ok(())

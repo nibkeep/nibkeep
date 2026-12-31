@@ -771,6 +771,11 @@ impl LogFile {
 		.map(drop)
 	}
 
+	/// Forgets what the replica found of each pack, in the transaction that has begun.
+	pub(crate) fn forget_packs(&self) -> Result<(), StoreError> {
+		self.write("DELETE FROM packs", []).map(drop)
+	}
+
 	/// Writes anew which changes hold each sealed statement, from the changes' headers, in the
 	/// transaction that has begun: a file from before every one of them was kept has one for
 	/// each statement.

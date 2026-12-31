@@ -16,7 +16,7 @@ use crate::versions::{CONTENT, File, page};
 
 /// Whether a device keeps a pack, whatever its length.
 pub(crate) const KEEPS: &dyn Fn(Option<u64>) -> bool = &|_| true;
-const ON: &dyn Fn() -> bool = &|| false;
+pub(crate) const ON: &dyn Fn() -> bool = &|| false;
 
 impl Device {
 	pub(crate) fn pack(&mut self, stored: &mut StoredLog, file: &File) -> Option<Made> {

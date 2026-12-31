@@ -1182,29 +1182,22 @@ impl StoredLog {
 			for pack in packs {
 				let before = rows.remove(&pack.statement);
 				let reading = (most, stop);
-				let mut proves = false;
-				let row = loop {
-					let which = (before.as_ref(), proves);
-					let copy =
-						match self.copy_to_read_back(&pack, which, keys, reading, &mut dropped)? {
-							PackCopy::Is(sealed) => Some(sealed),
-							PackCopy::None => None,
-							PackCopy::Later => break TakenIn::AsBefore,
-							PackCopy::Stopped => break 'files,
-						};
-					let (by, before_it) = ((own, keys), (before.as_ref(), copy));
-					let Some(row) = self.taken_in(&pack, before_it, by, keeps, reading)? else {
-						break 'files;
-					};
-					// A copy that gives every version needs no other proof. Of one that does not,
-					// only its key says that it is the pack.
-					if !proves
-						&& matches!(&row, TakenIn::Found(row) if row.held && !row.rest.is_empty())
-					{
-						proves = true;
-						continue;
-					}
-					break row;
+				let copy = match self.copy_to_read_back(
+					&pack,
+					before.as_ref(),
+					keys,
+					reading,
+					&mut dropped,
+				)? {
+					PackCopy::Is(sealed) => Some(sealed),
+					PackCopy::None => None,
+					PackCopy::Later => continue,
+					PackCopy::Stopped => break 'files,
+				};
+				let by = (own, keys);
+				let before_it = (before.as_ref(), copy);
+				let Some(row) = self.taken_in(&pack, before_it, by, keeps, reading)? else {
+					break 'files;
 				};
 				match row {
 					TakenIn::AsBefore => {}
@@ -1232,26 +1225,25 @@ impl StoredLog {
 	}
 
 	/// The sealed copy of a pack that the replica is to read versions from: the one that it read
-	/// back before, or the only one, unless `proves`; or else the first that is the pack, the
-	/// shortest tried first. Only their keys say so, so each is read whole, and the keys found
-	/// wrong are dropped, and added to `dropped`: none is read again. One of another length than
-	/// the statement gives is not read, nor one of more than [`MOST_HASHED`], as no replica makes
-	/// such a pack. What takes more than `most` bytes sealed, or more reading than that with those
-	/// before it, is left for another time.
+	/// back before, or else the first that is the pack, the shortest tried first. Only their keys
+	/// say so, so each is read whole, also one that gives every version: once anything found its
+	/// key wrong, they would come back no more. The keys found wrong are dropped, and added to
+	/// `dropped`: none is read again. One of another length than the statement gives is not read,
+	/// nor one of more than [`MOST_HASHED`], as no replica makes such a pack. What takes more than
+	/// `most` bytes sealed, or more reading than that with those before it, is left for another
+	/// time.
 	fn copy_to_read_back(
 		&mut self,
 		pack: &PackOf,
-		(before, proves): (Option<&PackRow>, bool),
+		before: Option<&PackRow>,
 		keys: &SpaceKeys,
 		(most, stop): (u64, &dyn Fn() -> bool),
 		dropped: &mut Vec<WrappedBlobKey>,
 	) -> Result<PackCopy, StoreError> {
 		let copies = self.copies_of_pack(&pack.content, None)?;
-		// One that did not give every version then was found to be the pack.
+		// It was found to be the pack then.
 		let read_back = before.and_then(|row| row.sealed);
-		if let Some(sealed) = read_back.filter(|read| copies.iter().any(|(it, _)| it == read))
-			&& !(proves && before.is_some_and(|row| row.rest.is_empty()))
-		{
+		if let Some(sealed) = read_back.filter(|read| copies.iter().any(|(it, _)| it == read)) {
 			return Ok(PackCopy::Is(sealed));
 		}
 		let (mut to_read, mut none_else) = (Vec::new(), PackCopy::None);
@@ -1272,13 +1264,6 @@ impl StoredLog {
 				continue;
 			}
 			to_read.push((length, sealed, key));
-		}
-		if let [(length, sealed, _)] = &to_read[..]
-			&& !proves
-			&& *length != 0
-			&& matches!(none_else, PackCopy::None)
-		{
-			return Ok(PackCopy::Is(*sealed));
 		}
 		to_read.sort_by_key(|(length, sealed, _)| (*length, *sealed));
 		let mut left = MOST_HASHED;
