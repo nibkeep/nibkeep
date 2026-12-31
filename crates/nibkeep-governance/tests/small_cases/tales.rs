@@ -5,7 +5,7 @@ use nibkeep_governance::Role;
 
 use super::groups::{self, GroupAct};
 use super::world::{Act, Case, Change, Key, Person, Set, World, holds};
-use super::{SECOND, check, set};
+use super::{SECOND, check, set, shared};
 
 /// What is added to a beginning whose changes each know those before: by whom, and which of
 /// what is added it builds on, by their places here, with all of the beginning.
@@ -156,4 +156,26 @@ fn a_record_made_for_a_member_of_a_group_is_for_their_keys_alone() {
 		],
 	}
 	.first_ends_second(&groups::history(), (4, 5), &[2, 3]);
+}
+
+/// A key that lists itself by a recovery code, and that another change lists too, which it
+/// does not know: what revokes the code ends it, though that waits for others.
+#[test]
+fn what_revokes_a_code_ends_what_hangs_on_it_alone() {
+	let partner = Person::Partner;
+	let mut beginning = shared(Role::Admin, Role::Admin);
+	beginning.push((Key::Sisters, Act::List(Key::SistersNew, Person::Sister)));
+	beginning.push((Key::Partners, Act::NameCode(partner)));
+	Tale {
+		beginning,
+		added: vec![
+			(Key::SistersNew, Act::Give(partner, Role::Admin), &[]),
+			(Key::SistersNew, Act::Revoke(Key::SistersNew), &[]),
+			(Key::Partners, Act::Give(Person::Sister, Role::None), &[0]),
+			(Key::Partners, Act::RevokeCode(partner), &[0]),
+			(Key::PartnersNew, Act::ListByCode(partner), &[]),
+			(Key::Partners, Act::List(Key::PartnersNew, partner), &[]),
+		],
+	}
+	.check();
 }

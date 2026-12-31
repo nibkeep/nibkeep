@@ -1109,13 +1109,17 @@ pub fn decide<E>(
 	let mut not_taken: BTreeSet<usize> = BTreeSet::new();
 	let attackers = attackers(facts, (&first_listed, &through_code), &mut had)?;
 	let codes = Codes::of(facts, &mut had)?;
-	// The changes before each that list its author: the facts come in their order.
+	// The changes before each that list its author: the facts come in their order. In a space
+	// with members, only those that it builds on list anybody for it.
 	let listings: Vec<Vec<usize>> = facts
 		.iter()
 		.enumerate()
 		.map(|(index, fact)| {
 			(0..index)
-				.filter(|&earlier| facts[earlier].lists(&fact.author))
+				.filter(|&earlier| {
+					facts[earlier].lists(&fact.author)
+						&& ancestors.is_none_or(|ancestors| ancestors[index].contains(&earlier))
+				})
 				.collect()
 		})
 		.collect();
@@ -1274,7 +1278,7 @@ impl Codes {
 	}
 
 	/// The facts that would set fact `at` aside by revoking the code by which it lists its author:
-	/// none where one of `listings`, those before it that list the author, counts.
+	/// none where one of `listings`, those that list the author for it, counts.
 	fn ending(&self, at: usize, labels: &[Label], listings: &[usize]) -> &[usize] {
 		let is_listed = listings.iter().any(|&at| labels[at] == Label::Counts);
 		if !is_listed && self.holds(at, labels) == CodeHolds::Unless {
