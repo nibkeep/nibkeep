@@ -4,6 +4,7 @@
 //! and write what an AI agent may ([Log](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#8-which-changes-count)).
 //! The others are set aside: kept and passed on, but neither applied nor acted on.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -1271,6 +1272,17 @@ impl Codes {
 			CodeHolds::No
 		}
 	}
+
+	/// The facts that would set fact `at` aside by revoking the code by which it lists its author:
+	/// none where one of `listings`, those before it that list the author, counts.
+	fn ending(&self, at: usize, labels: &[Label], listings: &[usize]) -> &[usize] {
+		let is_listed = listings.iter().any(|&at| labels[at] == Label::Counts);
+		if !is_listed && self.holds(at, labels) == CodeHolds::Unless {
+			&self.attackers[at]
+		} else {
+			&[]
+		}
+	}
 }
 
 /// The anchors and the makings of groups' records to take to count next, after a round of
@@ -1316,10 +1328,10 @@ fn next_deciding(
 /// code that it lists its author by.
 ///
 /// Facts may wait for each other, as where one that revokes a key waits for what a key that it
-/// listed did. Then, of those that wait only for others that would set them aside, the one by
-/// the author who comes first counts, a space's members by when they became admins, and keys as
-/// `order` says; and the rest is decided from there. So something is always decided, and nobody
-/// who comes later, such as one who was removed, keeps what the others decide from counting.
+/// listed did. Then, of those that wait only for others that would set them aside, the
+/// [`first_waiting`] counts, and the rest is decided from there. So something is always decided,
+/// and nobody who comes later, such as one who was removed, keeps what the others decide from
+/// counting.
 fn label(
 	facts: &[Fact],
 	(ai_agents, refused): (&BTreeSet<KeyBytes>, &BTreeSet<usize>),
@@ -1410,10 +1422,21 @@ fn label(
 		if changed {
 			continue;
 		}
-		let first = waiting.into_iter().min_by_key(|&index| {
-			let member = members.map(|members| members.seniority_of_author(index, &labels));
-			(member, order(&facts[index].author), index)
-		});
+		let first = first_waiting(
+			&waiting,
+			|index| {
+				let lowering = members.map_or_default(|members| members.lowering(index, &labels));
+				let of_code = codes.ending(index, &labels, &listings[index]);
+				(attackers[index].iter().chain(of_code).chain(&lowering))
+					.filter(|&&at| labels[at] == Label::Undecided)
+					.copied()
+					.collect()
+			},
+			|at| {
+				let member = members.map(|members| members.seniority_of_author(at, &labels));
+				(member, order(&facts[at].author))
+			},
+		);
 		if let Some(first) = first {
 			if let Some(members) = members {
 				members.settle(first, &labels);
@@ -1427,6 +1450,26 @@ fn label(
 			return labels;
 		}
 	}
+}
+
+/// Which of the facts `waiting` counts first, though undecided ones, as `by` finds them for each,
+/// could set it aside: one that none by somebody who comes before its author could, as `comes`
+/// ranks the authors. So what somebody ended stays ended, though that waits for what the one it
+/// ends wrote. Where somebody could set aside each, it is the one for which the first of those
+/// who could comes last. Of several, it is the one whose author comes first, and then the
+/// earliest.
+fn first_waiting<R: Ord>(
+	waiting: &[usize],
+	by: impl Fn(usize) -> Vec<usize>,
+	comes: impl Fn(usize) -> R,
+) -> Option<usize> {
+	waiting.iter().copied().min_by_key(|&index| {
+		let own = comes(index);
+		let before = (by(index).into_iter().map(&comes))
+			.filter(|theirs| *theirs < own)
+			.min();
+		(before.map(Reverse), own, index)
+	})
 }
 
 /// How a key comes among others, for which of two changes that set each other aside counts:

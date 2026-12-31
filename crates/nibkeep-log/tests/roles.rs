@@ -1772,3 +1772,65 @@ fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
 		);
 	}
 }
+
+/// Device `by` makes a governing change after a caption, and both reach device `to`, though
+/// nothing else that `by` made does.
+fn telling(family: &mut Family, (by, to): (usize, usize), operations: Vec<Operation>) -> Parcel {
+	let (caption, _) = family.caption(by, "all is well");
+	let sent = forged(family, by, caption.id(), operations);
+	let (wall, keys) = (family.tick(), family.keys.clone());
+	for change in [&caption, &sent] {
+		let taken = (family.devices[to].log).receive(change.clone(), &keys, wall);
+		taken.expect("takes it in");
+	}
+	sent
+}
+
+#[test]
+fn what_a_removed_admin_kept_back_makes_nobody_an_admin() {
+	let mut family = Family::new("kept back", &[FOUNDER, PARTNER, SISTER]);
+	family.invite(0, 1, ADMIN);
+	let invitation = family.invite(0, 2, VIEWER);
+	family.sync_all();
+	// The partner leaves and makes the sister an admin, tells nobody, and gives the founder
+	// their role once more, as if they did not know what they had done.
+	let leaving = giving(&mut family, &[(PARTNER, "none"), (SISTER, ADMIN)]);
+	let again = giving(&mut family, &[(FOUNDER, ADMIN)]);
+	let sent = telling(&mut family, (1, 0), again);
+	let kept_back = forged(&mut family, 1, invitation.id(), leaving);
+	let removal = family.give_role(0, PARTNER, "none");
+	family.sync_all();
+	assert!(family.counts(&sent) && family.counts(&removal));
+	assert!(!family.counts(&kept_back));
+	let by_sister = family.give_role(2, FOUNDER, "none");
+	family.sync_all();
+	assert!(!family.counts(&by_sister), "a viewer still");
+}
+
+#[test]
+fn what_a_revoked_device_kept_back_makes_nobody_an_admin() {
+	// Device 3 is the partner's second, which is stolen.
+	let members = [FOUNDER, PARTNER, SISTER, PARTNER];
+	let mut family = Family::new("kept back by a device", &members);
+	family.invite(0, 1, ADMIN);
+	family.invite(0, 2, VIEWER);
+	family.sync_all();
+	let listed = family.list(1, 3);
+	family.sync_all();
+	// It revokes itself and makes the sister an admin, tells nobody, and lists the partner's
+	// first device once more, by the listing that this one signed.
+	let revoking = |family: &mut Family| {
+		let key = family.devices[3].key.verifying_key().to_text();
+		family.assert(family.record(3), fields::REVOKED, Value::Text(key))
+	};
+	let mut leaving = giving(&mut family, &[(SISTER, ADMIN)]);
+	leaving.push(revoking(&mut family));
+	let again = family.listing(1);
+	let sent = telling(&mut family, (3, 1), again);
+	let kept_back = forged(&mut family, 3, listed.id(), leaving);
+	let operation = revoking(&mut family);
+	let revocation = family.commit(1, vec![operation]);
+	family.sync_all();
+	assert!(family.counts(&sent) && family.counts(&revocation));
+	assert!(!family.counts(&kept_back));
+}

@@ -448,8 +448,16 @@ impl<'a> Reckoning<'a> {
 
 	/// Whether a change counts though another ends its author, as it counted before anything said
 	/// whether that one does: that one is among changes that wait for each other in a ring, or
-	/// waits for such, and one of the ring comes later than this change.
+	/// waits for such, and one of the ring comes later than this change. The author of the one
+	/// that ends them does not come before theirs.
 	pub(super) fn counts_first(&self, at: usize, other: usize) -> bool {
+		let author = |at: usize| {
+			let (member, unlisted, added, _) = self.rank(at);
+			(member, unlisted, added)
+		};
+		if author(other) < author(at) {
+			return false;
+		}
 		let waited_for_by = |waiting: Set| {
 			each(self.held & !self.never)
 				.filter(|&on| each(waiting).any(|at| self.waits_for(at, on)))

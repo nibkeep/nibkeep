@@ -403,6 +403,66 @@ fn admins_in_turn() -> Cases {
 	}
 }
 
+/// An admin who is removed, and who gives the one who removes them their role once more, lowers
+/// their own and makes another admin: also in a change that they keep back.
+fn kept_back() -> Cases {
+	let mut moves = by(
+		&[Key::Partners],
+		&[
+			Act::Give(Person::Founder, Role::Admin),
+			Act::Give(Person::Partner, Role::Viewer),
+			Act::Give(Person::Partner, Role::None),
+			Act::Give(Person::Sister, Role::Admin),
+		],
+	);
+	moves.push((Key::Desktop, Act::Give(Person::Partner, Role::None)));
+	Cases {
+		step: SECOND,
+		beginning: shared(Role::Admin, Role::Viewer),
+		moves,
+		group: None,
+	}
+}
+
+/// The same by a device that another of its member's revokes: it lists that one once more, and
+/// revokes itself.
+fn kept_back_by_a_device() -> Cases {
+	let mut beginning = shared(Role::Admin, Role::Viewer);
+	beginning.push((Key::Partners, Act::List(Key::PartnersNew, Person::Partner)));
+	let mut moves = by(
+		&[Key::PartnersNew],
+		&[
+			Act::List(Key::Partners, Person::Partner),
+			Act::Give(Person::Partner, Role::Admin),
+			Act::Revoke(Key::PartnersNew),
+			Act::Give(Person::Sister, Role::Admin),
+		],
+	);
+	moves.push((Key::Partners, Act::Revoke(Key::PartnersNew)));
+	Cases {
+		step: SECOND,
+		beginning,
+		moves,
+		group: None,
+	}
+}
+
+/// The same by two admins together: one gives the role once more, and the other, who is
+/// removed, removes that one.
+fn kept_back_by_two() -> Cases {
+	Cases {
+		step: SECOND,
+		beginning: shared(Role::Admin, Role::Admin),
+		moves: vec![
+			(Key::Desktop, Act::Give(Person::Partner, Role::None)),
+			(Key::Partners, Act::Give(Person::Partner, Role::Admin)),
+			(Key::Partners, Act::Give(Person::Sister, Role::None)),
+			(Key::Sisters, Act::Give(Person::Founder, Role::Admin)),
+		],
+		group: None,
+	}
+}
+
 /// Devices that list and revoke each other in a space with members, for themselves and for
 /// others, and people who are removed and invited.
 fn devices() -> Cases {
@@ -742,6 +802,19 @@ fn every_kind(added: usize, one_in: u64) {
 	assert!(told.is_empty(), "{told}");
 }
 
+/// Those of whom somebody is ended who keeps a change back, one in `one_in` of them.
+fn every_change_kept_back(one_in: u64) {
+	let kinds = [
+		("kept back", kept_back(), 3, 1),
+		("kept back by a device", kept_back_by_a_device(), 3, 1),
+		("kept back by two", kept_back_by_two(), 4, 5),
+	];
+	let told: String = (kinds.iter())
+		.filter_map(|(name, cases, added, times)| cases.check(name, *added, one_in * times).err())
+		.collect();
+	assert!(told.is_empty(), "{told}");
+}
+
 #[test]
 fn one_added() {
 	every_kind(1, 1);
@@ -767,6 +840,12 @@ fn some_of_two_admins_in_turn() {
 	assert!(checked.is_ok(), "{checked:?}");
 }
 
+/// One in seven of the cases of [`every_change_is_kept_back`], and fewer of the longest.
+#[test]
+fn some_changes_are_kept_back() {
+	every_change_kept_back(7);
+}
+
 /// Every case with two changes added, half a million of them. By hand:
 /// `cargo test --profile checked -p nibkeep-governance -- small_cases::every --include-ignored`.
 #[test]
@@ -787,4 +866,10 @@ fn every_ring_of_three_admins() {
 fn every_two_admins_in_turn() {
 	let checked = admins_in_turn().check("admins in turn", 3, 1);
 	assert!(checked.is_ok(), "{checked:?}");
+}
+
+#[test]
+#[ignore = "half a million cases, for a release build"]
+fn every_change_is_kept_back() {
+	every_change_kept_back(1);
 }

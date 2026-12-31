@@ -261,6 +261,8 @@ pub(super) struct Members<'a> {
 	ancestors: &'a [BTreeSet<usize>],
 	/// When each member became an admin.
 	admin_since: BTreeMap<EntityId, AdminSince>,
+	/// The member whose key each fact's author is, whether what lists it counts or not.
+	authors: Vec<Option<EntityId>>,
 	/// What the groups that the space follows give in it, if it follows any.
 	reach: Option<&'a Reach>,
 	/// The space.
@@ -319,8 +321,13 @@ type AdminSince = (bool, (Timestamp, ChangeId));
 /// was an admin before it, back to the space's first change, whether those changes count or
 /// not. A key's member is the one that its first listing names; a later one that names another,
 /// as when a member comes back, changes that only if its author had become an admin before it.
-fn admins_since(facts: &[Fact], never: &BTreeSet<usize>) -> BTreeMap<EntityId, AdminSince> {
+/// With them, the member whose key the author of each fact is so.
+fn admins_since(
+	facts: &[Fact],
+	never: &BTreeSet<usize>,
+) -> (BTreeMap<EntityId, AdminSince>, Vec<Option<EntityId>>) {
 	let mut admin_since: BTreeMap<EntityId, AdminSince> = BTreeMap::new();
+	let mut authors = vec![None; facts.len()];
 	let mut owner: BTreeMap<KeyBytes, EntityId> = BTreeMap::new();
 	for (at, fact) in facts.iter().enumerate() {
 		if never.contains(&at) {
@@ -334,6 +341,7 @@ fn admins_since(facts: &[Fact], never: &BTreeSet<usize>) -> BTreeMap<EntityId, A
 		} else {
 			owner.get(&fact.author).copied()
 		};
+		authors[at] = author;
 		// A claimant becomes an admin no earlier than 60 days after the claim, when it may be
 		// settled: earlier than those they make.
 		for (record, _) in &fact.claims {
@@ -368,7 +376,7 @@ fn admins_since(facts: &[Fact], never: &BTreeSet<usize>) -> BTreeMap<EntityId, A
 			owner.entry(*key).or_insert(*record);
 		}
 	}
-	admin_since
+	(admin_since, authors)
 }
 
 impl<'a> Members<'a> {
@@ -386,10 +394,12 @@ impl<'a> Members<'a> {
 				revoking.entry(*key).or_default().push(at);
 			}
 		}
+		let (admin_since, authors) = admins_since(facts, never);
 		Self {
 			facts,
 			ancestors,
-			admin_since: admins_since(facts, never),
+			admin_since,
+			authors,
 			reach,
 			space,
 			revoking,
@@ -424,12 +434,30 @@ impl<'a> Members<'a> {
 		(since.is_none(), since)
 	}
 
-	/// The seniority of fact `at`'s author's member, if they are decided to be one.
+	/// The seniority of fact `at`'s author's member. While whose key it is is undecided, it is
+	/// that of the member whom it was listed for: so nobody puts somebody after them by listing
+	/// their key again.
 	pub(super) fn seniority_of_author(&self, at: usize, labels: &[Label]) -> Seniority {
-		match self.who(&self.facts[at].author, at, labels) {
-			Who::Person(person) => self.seniority(person.member),
-			Who::Undecided | Who::Nobody => (true, None),
-		}
+		let member = match self.who(&self.facts[at].author, at, labels) {
+			Who::Person(person) => Some(person.member),
+			Who::Undecided => self.authors[at],
+			Who::Nobody => None,
+		};
+		member.map_or((true, None), |member| self.seniority(member))
+	}
+
+	/// The facts that would set fact `at`, which its verdict allowed, aside by lowering the role
+	/// of one of its author's records without its knowing, whether they count or not.
+	pub(super) fn lowering(&self, at: usize, labels: &[Label]) -> Vec<usize> {
+		let Verdict::Allowed { need, .. } = self.verdict(at, labels) else {
+			return Vec::new();
+		};
+		let Who::Person(person) = self.who(&self.facts[at].author, at, labels) else {
+			return Vec::new();
+		};
+		(person.direct.iter())
+			.flat_map(|&record| self.lowering_of(at, record, need, labels, true))
+			.collect()
 	}
 
 	/// Forgets the people found for facts, as the labels they were decided by are to be
