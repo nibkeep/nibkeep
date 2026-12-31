@@ -992,6 +992,31 @@ fn a_statement_is_superseded_only_by_operations_about_its_entity() {
 	assert_eq!(file.superseded_at(ada.id).expect("reads"), Some(at(3)));
 }
 
+/// Also where it came before what it replaced, whose ID a statement of another entity may
+/// have, and comes again after it.
+#[test]
+fn what_a_statement_replaced_is_told_once() {
+	let field = "org.nibkeep.name";
+	for (case, of) in [&[0][..], &[3], &[3, 0], &[0, 3]].iter().enumerate() {
+		let path = directory(&format!("replaced-once-{case}")).join("state");
+		let file = open(&path, &key("replaced once")).expect("opens");
+		let (mut state, mut in_memory) = (State::in_storage(file), State::new());
+		let later = statement(4, 3, field, Value::Integer(4));
+		let later = Operation::replace(later, [given_id(3)]);
+		let before = |of: &u16| Operation::assert(statement(3, *of, field, Value::Integer(0)));
+		let operations = std::iter::once(later.clone())
+			.chain(of.iter().flat_map(|of| [before(of), later.clone()]));
+		for operation in operations {
+			apply_one(&mut state, &operation, at(3));
+			in_memory.apply(&operation, at(3)).infallible();
+			let replaced = read(state.storage().replaced(given_id(4)));
+			assert_eq!(replaced.len(), 1, "of {of:?}");
+			let expected = in_memory.storage().replaced(given_id(4));
+			assert_eq!(replaced, expected.infallible(), "of {of:?}");
+		}
+	}
+}
+
 /// A retraction of secret statements supersedes none of the file's statements, which are
 /// all ordinary, before or after they arrive: only a secret statement opened beside the
 /// file, also after it is opened again.

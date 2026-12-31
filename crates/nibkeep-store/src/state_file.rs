@@ -2439,44 +2439,34 @@ impl Statements for StateFile {
 		Ok(())
 	}
 
+	/// One that was noted before it arrived, and again since, is both in its own row and in
+	/// `replaced`, and is told once.
 	fn replaced(&self, id: StatementId) -> Result<Vec<StatementId>, StoreError> {
+		// The entity is given only of an ID that several statements share.
 		let rows = self.query(
-			"SELECT before.id, 0, NULL FROM statements s JOIN statements before
+			"SELECT before.id, NULL FROM statements s JOIN statements before
 					ON before.replaced_by = s.n
 					WHERE s.id = ?1
-				UNION SELECT r.replaced, EXISTS (SELECT 1 FROM apart WHERE id = r.replaced), e.id
-					FROM statements s JOIN replaced r ON r.statement = s.n
+				UNION ALL SELECT r.replaced, e.id FROM statements s
+					JOIN replaced r ON r.statement = s.n
 					LEFT JOIN entities e ON e.n = s.entity
-					WHERE s.id = ?1
-				ORDER BY 1",
+						AND EXISTS (SELECT 1 FROM apart WHERE id = r.replaced)
+					WHERE s.id = ?1",
 			[id.as_bytes()],
 			|row| {
-				let before = statement_id(row, 0)?;
-				let shared: bool = row.get(1).map_err(database_error)?;
-				Ok((
-					before,
-					if shared {
-						Some(entity_id(row, 2)?)
-					} else {
-						None
-					},
-				))
+				let of: Option<Vec<u8>> = row.get(1).map_err(database_error)?;
+				let of = of.map(id_from).transpose()?.map(EntityId::from_bytes);
+				Ok((statement_id(row, 0)?, of))
 			},
 		)?;
-		let mut replaced = Vec::with_capacity(rows.len());
-		let mut shared = false;
-		for (before, entity) in rows {
-			shared |= entity.is_some();
-			replaced.push(match entity {
+		let mut replaced = BTreeSet::new();
+		for (before, shared_with) in rows {
+			replaced.insert(match shared_with {
 				Some(entity) => self.goes_by(before, entity)?,
 				None => before,
 			});
 		}
-		if shared {
-			replaced.sort_unstable();
-			replaced.dedup();
-		}
-		Ok(replaced)
+		Ok(replaced.into_iter().collect())
 	}
 
 	/// Of a statement that shares its ID, those of its own entity.
