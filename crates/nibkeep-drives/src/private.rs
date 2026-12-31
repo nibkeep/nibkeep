@@ -3,9 +3,10 @@
 //! Windows its list of access does, which it takes from its folder unless it has its own.
 //!
 //! Who runs the computer opens them all the same: root on Unix, and on Windows the system and
-//! its administrators. A file that another account owns is no private one on Windows, as its
-//! owner may always open it and let others; on Unix a private one of another account does not
-//! open.
+//! its administrators. A file that another person's account owns is no private one on Windows,
+//! as its owner may always open it and let others, unless an administrator runs this program,
+//! who reads any file, or the account is one of another computer; on Unix a private one of
+//! another account opens to root alone.
 
 use std::fs::File;
 use std::io;
@@ -107,8 +108,8 @@ mod system {
 	};
 	use windows_sys::Win32::Security::{
 		ACCESS_ALLOWED_ACE, ACE_HEADER, ACL, ACL_REVISION, AddAccessAllowedAceEx,
-		CONTAINER_INHERIT_ACE, CreateWellKnownSid, DACL_SECURITY_INFORMATION, EqualSid, GetAce,
-		GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorDacl,
+		CONTAINER_INHERIT_ACE, CheckTokenMembership, CreateWellKnownSid, DACL_SECURITY_INFORMATION,
+		EqualSid, GetAce, GetKernelObjectSecurity, GetLengthSid, GetSecurityDescriptorDacl,
 		GetSecurityDescriptorOwner, GetTokenInformation, INHERIT_ONLY_ACE, InitializeAcl,
 		InitializeSecurityDescriptor, IsWellKnownSid, OBJECT_INHERIT_ACE,
 		OWNER_SECURITY_INFORMATION, PSID, SE_DACL_PROTECTED, SECURITY_ATTRIBUTES,
@@ -232,7 +233,7 @@ mod system {
 		let mut others = Vec::new();
 		let own = own_sid()?;
 		let is_ours = (written(&copy_of(owner)?).zip(written(&own)))
-			.is_some_and(|(owner, own)| is_ours(&owner, &own, is_elsewhere(file)));
+			.is_some_and(|(owner, own)| is_ours(&owner, &own, runs_it(), is_elsewhere(file)));
 		let own: PSID = own.as_ptr().cast_mut().cast();
 		// SAFETY: `list` points to the list in `rights`, which starts with its header.
 		let entries = unsafe { (*list).AceCount };
@@ -277,21 +278,51 @@ mod system {
 
 	/// Whether the account `owner`, of a file, is the one that runs this program, `own`, or may
 	/// open it all the same, all as Windows writes them: one that runs the computer, or, on
-	/// another computer, `is_elsewhere`, a person's account there, as it knows whoever runs this
-	/// program by an account of its own. A program of the system's reads any person's files, as
-	/// one of root's does on Unix.
-	fn is_ours(owner: &str, own: &str, is_elsewhere: bool) -> bool {
+	/// another computer, `is_elsewhere`, a person's account there, as it may know whoever runs
+	/// this program by an account of its own; but not where the two are accounts of one
+	/// directory, as of a company, by which both computers know everybody. A program that
+	/// `runs_it`, the computer, reads any person's files, as one of root's does on Unix.
+	fn is_ours(owner: &str, own: &str, runs_it: bool, is_elsewhere: bool) -> bool {
+		const CLOUD: &str = "S-1-12-1-";
 		const SYSTEM: &str = "S-1-5-18";
 		const ADMINISTRATORS: &str = "S-1-5-32-544";
 		// Of a computer or a domain, of Microsoft's cloud, and of Unix as Samba writes them;
 		// not a group that every computer has, such as its users.
-		let is_a_person = |sid: &str| {
-			(["S-1-5-21-", "S-1-12-1-", "S-1-22-1-"].iter()).any(|of| sid.starts_with(of))
+		let is_a_person =
+			|sid: &str| (["S-1-5-21-", CLOUD, "S-1-22-1-"].iter()).any(|of| sid.starts_with(of));
+		// A computer's or a company's accounts differ in the last number alone, and those of
+		// Microsoft's cloud, which has one directory, in any.
+		let directory = |sid: &str| {
+			if sid.starts_with(CLOUD) {
+				CLOUD.to_owned()
+			} else {
+				(sid.rsplit_once('-')).map_or_else(String::new, |(of, _)| of.to_owned())
+			}
 		};
 		owner == own
 			|| owner == SYSTEM
 			|| owner == ADMINISTRATORS
-			|| ((is_elsewhere || own == SYSTEM) && is_a_person(owner))
+			|| (is_a_person(owner)
+				&& (runs_it || (is_elsewhere && directory(owner) != directory(own))))
+	}
+
+	/// Whether this program runs with the rights of who runs the computer: as the system, or as
+	/// an administrator who agreed to it. The system is an administrator too.
+	fn runs_it() -> bool {
+		let Ok(administrators) = well_known(WinBuiltinAdministratorsSid) else {
+			return false;
+		};
+		let mut is_one = 0;
+		// SAFETY: with no token given, the call asks of the one that this thread runs with;
+		// `administrators` holds a valid name, and the call writes to `is_one` alone.
+		let told = unsafe {
+			CheckTokenMembership(
+				ptr::null_mut(),
+				administrators.as_ptr().cast_mut().cast(),
+				&raw mut is_one,
+			)
+		};
+		told != 0 && is_one != 0
 	}
 
 	/// Whether an open file is on another computer, reached by its network.
@@ -564,22 +595,34 @@ mod system {
 			let other = "S-1-5-21-1-2-3-1002";
 			let users = "S-1-5-32-545";
 			let system = "S-1-5-18";
-			for (owner, runs, is_elsewhere, is) in [
-				(own, own, false, true),
-				(system, own, false, true),
-				("S-1-5-32-544", own, false, true),
-				(other, own, false, false),
-				(users, own, false, false),
-				// On another computer, by its account there, but not by a group's.
-				(other, own, true, true),
-				("S-1-22-1-1000", own, true, true),
-				(users, own, true, false),
-				("S-1-1-0", own, true, false),
-				// A program of the system's, such as a service, reads a person's file.
-				(own, system, false, true),
-				(users, system, false, false),
+			let cloud = "S-1-12-1-1-2-3-4";
+			for (owner, runs, runs_it, is_elsewhere, is) in [
+				(own, own, false, false, true),
+				(system, own, false, false, true),
+				("S-1-5-32-544", own, false, false, true),
+				(other, own, false, false, false),
+				(users, own, false, false, false),
+				// On another computer, by its account there, but not by a group's, nor by
+				// another of a directory that both computers go by.
+				("S-1-5-21-7-8-9-1002", own, false, true, true),
+				("S-1-22-1-1000", own, false, true, true),
+				("S-1-5-21-7-8-9-1002", cloud, false, true, true),
+				(other, own, false, true, false),
+				("S-1-12-1-5-6-7-8", cloud, false, true, false),
+				(users, own, false, true, false),
+				("S-1-1-0", own, false, true, false),
+				// A program of the system's, such as a service, or of an administrator who
+				// agreed to it, reads a person's file.
+				(own, system, true, false, true),
+				(other, own, true, false, true),
+				(other, own, true, true, true),
+				(users, system, true, false, false),
 			] {
-				assert_eq!(is_ours(owner, runs, is_elsewhere), is, "{owner} by {runs}");
+				assert_eq!(
+					is_ours(owner, runs, runs_it, is_elsewhere),
+					is,
+					"{owner} by {runs}, {runs_it}, {is_elsewhere}"
+				);
 			}
 		}
 	}
