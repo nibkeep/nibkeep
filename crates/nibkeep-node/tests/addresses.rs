@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use crate::common::devices::Devices;
 use crate::common::holders::{
-	A_WHILE, PATIENCE, Stops, Told, caller, clock, free_port, hold, hold_for_a_while, paired, told,
+	A_WHILE, Stops, Told, caller, clock, free_port, hold, hold_for_a_while, paired, told,
 	wait_until,
 };
 use crate::common::{invite_member, now, sync_in_memory, today, user_library};
@@ -374,7 +374,7 @@ fn a_holder_for_a_while_connects_to_a_device_at_its_address_before_it_lets_go() 
 	});
 	assert!(told(&on_laptop, "Synced(", "synced: Ok("), "{on_laptop:?}");
 	assert_eq!(why, HeldUntil::Settled, "it was not alone");
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE / 2, "let go once settled, after {took:?}");
 }
 
 #[test]
@@ -390,7 +390,7 @@ fn a_holder_for_a_while_that_reaches_nobody_at_an_address_was_alone() {
 	let (why, took) = hold_for_a_while(&devices.laptop, Vec::new(), A_WHILE, &on_laptop);
 	assert!(told(&on_laptop, "Synced(", "NotReached"), "{on_laptop:?}");
 	assert_eq!(why, HeldUntil::Alone);
-	assert!(took < PATIENCE, "let go after {took:?}");
+	assert!(took < A_WHILE / 2, "let go after {took:?}");
 }
 
 #[test]

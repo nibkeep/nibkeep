@@ -1582,16 +1582,21 @@ mod tests {
 		let folder = std::env::temp_dir().join(format!("nibkeep-ports-ask-{}", std::process::id()));
 		let store = MailboxStore::open(&folder, Settings::default()).expect("opens");
 		let (answer, answered) = std::sync::mpsc::channel();
+		let mut asks = None;
 		store
 			.write(|_, _| {
 				// As a connection writes, another asks.
 				let asking = store.clone();
-				std::thread::spawn(move || answer.send(asking.forwards(&[1; 32])));
+				asks = Some(std::thread::spawn(move || {
+					let _ = answer.send(asking.forwards(&[1; 32]));
+				}));
 				let answered = answered.recv_timeout(std::time::Duration::from_secs(20));
 				assert!(!answered.expect("does not wait").expect("reads"));
 				Ok(())
 			})
 			.expect("writes");
+		// Until it ends, the other has the store open.
+		asks.expect("asks").join().expect("ends");
 		drop(store);
 		std::fs::remove_dir_all(folder).expect("deletes");
 	}

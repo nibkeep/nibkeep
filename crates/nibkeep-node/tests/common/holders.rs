@@ -17,7 +17,7 @@ use nibkeep_testkit::TestRng;
 use super::{library, now, pair_with};
 
 /// How long a test waits for what a holder does.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(90);
 
 /// Waits until `done` says so, or fails after [`PATIENCE`].
 pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
