@@ -414,7 +414,7 @@ impl Arrivals {
 
 /// How long before a copy was read a change may leave its time as it was: two seconds,
 /// which covers the coarsest file systems, FAT's.
-const RACY_NANOS: i64 = 2_000_000_000;
+pub(super) const RACY_NANOS: i64 = 2_000_000_000;
 
 impl Entry {
 	/// Whether the copy, as the file system says it is now, is as the entry says, without

@@ -22,6 +22,8 @@ use nibkeep_model::{Value, fields};
 use nibkeep_std::SECRET_FILE;
 use nibkeep_time::Timestamp;
 
+#[cfg(windows)]
+use super::index::RACY_NANOS;
 use super::index::{Entry, Index, Version};
 use super::locate::{Listings, Located, located_in};
 use super::pace::Pacing;
@@ -217,14 +219,15 @@ fn name_file(found: &Found, name: &PlaceholderName, stays: bool) -> io::Result<(
 	}
 }
 
-/// Whether anything of a file changed since `read_at`, in nanoseconds since 1970, as the system
-/// says by itself, or it does not say.
+/// Whether anything of a file may have changed since `read_at`, in nanoseconds since 1970, as
+/// the system says by itself, or it does not say. The system's note of a change may be of a
+/// moment shortly before it, so one made shortly before `read_at` may have come after it.
 fn may_have_changed_since(found: &Found, read_at: i64) -> bool {
 	#[cfg(windows)]
 	{
 		(nibkeep_drives::changed_at(&found.on_disk).ok())
 			.and_then(nanos)
-			.is_none_or(|changed| changed >= read_at)
+			.is_none_or(|changed| changed.saturating_add(RACY_NANOS) >= read_at)
 	}
 	#[cfg(not(windows))]
 	{
@@ -636,6 +639,34 @@ mod tests {
 			assert_eq!(PlaceholderName::from_bytes(other.as_bytes()), None);
 		}
 		assert_eq!(PlaceholderName::from_bytes(&[0xff, 0xfe]), None);
+	}
+
+	/// The system notes when a file changed by a clock that is behind the one we read, so an
+	/// edit right after a look may bear a moment before it.
+	#[cfg(windows)]
+	#[test]
+	fn a_change_noted_shortly_before_a_look_may_have_come_after_it() {
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), "changed since");
+		std::fs::write(folder.join("a.txt"), "a").expect("writes");
+		let found = look(&folder.join("a.txt")).expect("is there");
+		let changed = nibkeep_drives::changed_at(&found.on_disk).expect("NTFS says when");
+		let changed = nanos(changed).expect("a moment");
+		let tick = 15_625_000;
+		for (read_at, may) in [
+			(changed - tick, true),
+			(changed, true),
+			(changed + tick, true),
+			(changed + RACY_NANOS, true),
+			(changed + RACY_NANOS + 1, false),
+		] {
+			assert_eq!(
+				may_have_changed_since(&found, read_at),
+				may,
+				"{}",
+				read_at - changed
+			);
+		}
+		std::fs::remove_dir_all(&folder).expect("removes");
 	}
 
 	#[test]
