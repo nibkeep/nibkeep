@@ -6,13 +6,13 @@
 
 use std::fs;
 
-use crate::common::copies::{DESK, Devices, LAPTOP, THIRD};
-use crate::common::{contents_with_length, placed, this_day, values};
+use crate::common::copies::{DESK, Devices, LAPTOP, THIRD, scratch};
+use crate::common::{contents_with_length, link_in_place_of, placed, this_day, values};
 use nibkeep_base::EntityId;
 use nibkeep_model::Value;
 use nibkeep_node::{
 	Behind, Change, Commit, Dating, Edit, FolderPoint, InOpenFolder, Listed, MoveHistory,
-	MoveSecrets, PlaceChange, Written, declare_free_space,
+	MoveSecrets, PlaceChange, Written, before_placing_at, declare_free_space,
 };
 use nibkeep_std::{FILE, PARENT_FOLDER};
 use nibkeep_testkit::assert_empty;
@@ -839,6 +839,27 @@ fn a_copy_that_a_pull_cut_short_left_aside_goes_to_a_place_that_is_free() {
 	assert_empty!(devices.status(3).skipped);
 	assert_eq!(devices.read(3, "docs/a.md"), "a\n");
 	assert!(!devices.holds(3, &aside("a.md")));
+}
+
+#[test]
+fn a_copy_left_aside_goes_on_through_no_link_that_comes_on_its_way_meanwhile() {
+	let mut devices = Devices::new("left aside relinked", 2, &[("a.md", b"a\n")]);
+	devices.rename(LAPTOP, "a.md", "new/a.md");
+	devices.commit(LAPTOP);
+	devices.sync_all();
+	// Its own place is taken, and the one that the space has for it is in a folder.
+	devices.rename(DESK, "a.md", &aside("a.md"));
+	devices.write(DESK, "a.md", b"another\n");
+	devices.make(DESK, "new");
+	let outside = scratch("left aside relinked, outside");
+	let (at, to) = (devices.roots[DESK].join("new"), outside.clone());
+	before_placing_at(&at.join("a.md"), move || link_in_place_of(&at, &to));
+	let skipped = devices.status(DESK).skipped;
+	assert!(fs::symlink_metadata(devices.roots[DESK].join("new")).is_ok_and(|at| !at.is_dir()));
+	assert_eq!(fs::read_dir(&outside).expect("lists").count(), 0);
+	assert_eq!(devices.read(DESK, &aside("a.md")), "a\n");
+	let skipped: Vec<String> = skipped.into_iter().map(|(path, _)| path).collect();
+	assert_eq!(skipped, ["a.md"]);
 }
 
 #[test]

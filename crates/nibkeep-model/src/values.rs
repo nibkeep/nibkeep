@@ -120,7 +120,8 @@ impl<S: Statements> State<S> {
 			}
 			let history = self.history(member, &fields);
 			let mut graph = history.graph(statements.iter().map(|statement| statement.id))?;
-			for group in sharing(&graph, &statements) {
+			let heads: Vec<StatementId> = statements.iter().map(|statement| statement.id).collect();
+			for group in sharing(&heads, |id| graph.get(&id).map_or(&[], Vec::as_slice)) {
 				let heads: Vec<Cow<'_, Statement>> = group
 					.into_iter()
 					.map(|index| statements[index].clone())
@@ -393,11 +394,15 @@ fn ancestors(graph: &Graph, head: StatementId) -> BTreeSet<StatementId> {
 	found
 }
 
-/// The statements, by their places in `statements`, in groups that share history: two that
+/// The statements `heads`, by their places there, in groups that share history: two that
 /// build on a statement in common are in one group. Groups and their members are ordered
-/// as `statements` are. It takes one walk through the history, however many build on it.
-fn sharing(graph: &Graph, statements: &[Cow<'_, Statement>]) -> Vec<Vec<usize>> {
-	let mut group: Vec<usize> = (0..statements.len()).collect();
+/// as `heads` are. It takes one walk through the history, however many build on it: what a
+/// statement `replaced` is asked once of each.
+fn sharing<'a>(
+	heads: &[StatementId],
+	mut replaced: impl FnMut(StatementId) -> &'a [StatementId],
+) -> Vec<Vec<usize>> {
+	let mut group: Vec<usize> = (0..heads.len()).collect();
 	let find = |group: &mut Vec<usize>, mut at: usize| {
 		while group[at] != at {
 			group[at] = group[group[at]];
@@ -409,8 +414,8 @@ fn sharing(graph: &Graph, statements: &[Cow<'_, Statement>]) -> Vec<Vec<usize>> 
 	// builds on in turn was reached with it, by a head of its group: so a walk ends there.
 	let mut first: BTreeMap<StatementId, usize> = BTreeMap::new();
 	let mut waiting: Vec<StatementId> = Vec::new();
-	for (index, statement) in statements.iter().enumerate() {
-		waiting.extend(graph.get(&statement.id).into_iter().flatten());
+	for (index, &head) in heads.iter().enumerate() {
+		waiting.extend(replaced(head));
 		while let Some(ancestor) = waiting.pop() {
 			match first.entry(ancestor) {
 				btree_map::Entry::Occupied(other) => {
@@ -419,13 +424,13 @@ fn sharing(graph: &Graph, statements: &[Cow<'_, Statement>]) -> Vec<Vec<usize>> 
 				}
 				btree_map::Entry::Vacant(reached) => {
 					reached.insert(index);
-					waiting.extend(graph.get(&ancestor).into_iter().flatten());
+					waiting.extend(replaced(ancestor));
 				}
 			}
 		}
 	}
 	let mut groups: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
-	for index in 0..statements.len() {
+	for index in 0..heads.len() {
 		let root = find(&mut group, index);
 		groups.entry(root).or_default().push(index);
 	}
@@ -478,4 +483,39 @@ fn key((value, qualifiers): &Content) -> (Vec<u8>, Vec<u8>) {
 fn utf8(bytes: Vec<u8>) -> String {
 	String::from_utf8(bytes)
 		.unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
+}
+
+#[cfg(test)]
+mod tests {
+	use std::collections::BTreeMap;
+
+	use nibkeep_base::StatementId;
+
+	use super::sharing;
+
+	/// A value edited in turn many times, and then apart by as many: each statement of its
+	/// history is looked at once, not once for each edit that builds on it.
+	#[test]
+	fn one_walk_tells_which_edits_share_a_history() {
+		let id = |n: u32| {
+			let mut bytes = [0; 16];
+			bytes[..4].copy_from_slice(&n.to_be_bytes());
+			StatementId::from_bytes(bytes)
+		};
+		let mut graph: BTreeMap<StatementId, Vec<StatementId>> = BTreeMap::new();
+		for n in 1..1_000 {
+			graph.insert(id(n), vec![id(n - 1)]);
+		}
+		let heads: Vec<StatementId> = (1_000..2_000).map(id).collect();
+		for &head in &heads {
+			graph.insert(head, vec![id(999)]);
+		}
+		let mut asked = 0;
+		let groups = sharing(&heads, |id| {
+			asked += 1;
+			graph.get(&id).map_or(&[], Vec::as_slice)
+		});
+		assert_eq!(groups, [(0..1_000).collect::<Vec<_>>()]);
+		assert_eq!(asked, 2_000);
+	}
 }

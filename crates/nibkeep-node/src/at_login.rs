@@ -1643,6 +1643,8 @@ mod run {
 
 	#[cfg(test)]
 	mod tests {
+		use std::ffi::OsString;
+		use std::os::windows::ffi::OsStringExt as _;
 		use std::path::Path;
 
 		use super::value_of;
@@ -1656,6 +1658,12 @@ mod run {
 			for path in ["C:\\a\" --service \"b.exe", "C:\\a\nb.exe", "C:\\a\0b.exe"] {
 				assert!(value_of(Path::new(path)).is_err(), "{path:?}");
 			}
+			// Half of a pair of UTF-16, as a folder's name on Windows may hold.
+			let mut wide: Vec<u16> = r"C:\Ada ".encode_utf16().collect();
+			wide.push(0xd800);
+			wide.extend(r"\nibsync.exe".encode_utf16());
+			let path = OsString::from_wide(&wide);
+			assert!(value_of(Path::new(&path)).is_err(), "{path:?}");
 		}
 	}
 }
@@ -1943,6 +1951,8 @@ foreach ($program in $programs) {{
 			let here = format!("-WorkingDirectory '{}'", folder.display());
 			let there = format!("-WorkingDirectory '{}'", system.display());
 			assert!(script.contains(&there), "{script}");
+			// Without `/d`, `cmd` would run what the person's registry names for each start.
+			assert!(script.contains("/d /s /c"), "{script}");
 			for script in [script.replace(&there, &here), script] {
 				let ran = powershell_command(&script)
 					.expect("PowerShell is found")

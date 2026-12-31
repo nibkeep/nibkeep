@@ -4,7 +4,7 @@
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::num::NonZeroU64;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use nibkeep_base::cbor::{self, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
@@ -704,6 +704,13 @@ fn respond_with<T: Transport, M: Mailboxes>(
 	Ok(Served::Mailbox { caller, logs })
 }
 
+/// How long the relay waits for the next request in a connection whose requests took `spent` so
+/// far: a replica that asks now and then, and never syncs, would hold its place for good.
+fn wait_for_request(spent: Duration) -> Result<Duration, SyncError> {
+	let left = REQUESTS_TIME.checked_sub(spent).ok_or(SyncError::Busy)?;
+	Ok(left.min(REQUEST_WAIT))
+}
+
 /// Answers the requests of `caller`, whose hello the relay answered, and its sync, if it
 /// syncs, until it ends: what the sync did.
 fn answer_requests<T: Transport, M: Mailboxes>(
@@ -714,11 +721,7 @@ fn answer_requests<T: Transport, M: Mailboxes>(
 	let started = Instant::now();
 	let mut asked = 0;
 	loop {
-		// A replica that asks now and then, and never syncs, would hold its place for good.
-		let left = REQUESTS_TIME
-			.checked_sub(started.elapsed())
-			.ok_or(SyncError::Busy)?;
-		transport.next_within(left.min(REQUEST_WAIT));
+		transport.next_within(wait_for_request(started.elapsed())?);
 		let request = Request::receive(transport)?;
 		// Who may do what is asked anew for each request, as one may change it.
 		let access =
@@ -1297,6 +1300,16 @@ mod tests {
 				),
 			}
 		}
+	}
+
+	#[test]
+	fn a_connection_waits_for_requests_for_so_long_all_told() {
+		let second = Duration::from_secs(1);
+		let waits = |spent| wait_for_request(spent).ok();
+		assert_eq!(waits(Duration::ZERO), Some(REQUEST_WAIT));
+		assert_eq!(waits(REQUESTS_TIME.saturating_sub(second)), Some(second));
+		assert_eq!(waits(REQUESTS_TIME), Some(Duration::ZERO));
+		assert_eq!(waits(REQUESTS_TIME + second), None);
 	}
 
 	/// Every hello, signed for one connection and sent on each that differs from it in the
