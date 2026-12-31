@@ -168,10 +168,16 @@ impl Roster {
 			};
 			// Whom a replica takes the secrets from, and with which key, only its key of its
 			// own says: not the change that listed it, nor a key that another listed on its
-			// record, which any replica of the user can.
+			// record, which any replica of the user can. A counting change by a key that the
+			// space lists nowhere is by a replica that a group in it lists, which
+			// `Roster::add_listed` adds only later, on the record derived from its key.
 			let by_own_key = || {
-				roster.own_key.get(&statement.entity).map(VerifyingKey::id)
-					== Some(governing.author)
+				if roster.replica_of.contains_key(&governing.author) {
+					roster.own_key.get(&statement.entity).map(VerifyingKey::id)
+						== Some(governing.author)
+				} else {
+					crate::replica_record(space, governing.author) == statement.entity
+				}
 			};
 			if statement.field == SECRETS_FROM && governing.counts {
 				if by_own_key()

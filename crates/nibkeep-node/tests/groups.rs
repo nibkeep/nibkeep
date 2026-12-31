@@ -13,13 +13,14 @@
 use std::path::Path;
 
 use crate::common::{
-	forge, invite_member, now, own_key, replica_folder, replica_keys, sync_in_memory, user_library,
+	LOGIN, forge, invite_member, login_type, now, own_key, replica_folder, replica_keys,
+	sync_in_memory, user_library,
 };
 use nibkeep_base::{EntityId, SpaceId};
-use nibkeep_crypto::KeyId;
-use nibkeep_governance::{GroupRef, add_group};
-use nibkeep_model::{Name, TypeName, Value};
-use nibkeep_node::{Library, MemberRole, NodeError, Syncing, Unlocker};
+use nibkeep_crypto::{KeyId, PassphraseParams};
+use nibkeep_governance::{GroupRef, add_group, replica_record};
+use nibkeep_model::{FieldName, Name, TypeName, Value};
+use nibkeep_node::{Library, MemberRole, NewProtection, NodeError, Syncing, Unlocker};
 use nibkeep_sync::Holder as _;
 use nibkeep_testkit::TestRng;
 
@@ -840,6 +841,66 @@ fn syncing_with_a_group_in_a_space_settles() {
 		before,
 		"a sync with nothing new adds no change"
 	);
+}
+
+/// A member through a group whose secrets are unlocked states a key to receive the space's with
+/// once, and an admin gives them the space's secrets, as they do a member of the space itself.
+#[test]
+fn a_member_through_a_group_states_the_key_for_the_spaces_secrets_once() {
+	let mut rng = TestRng::new("secrets through a group");
+	let mut families = Families::new(&mut rng);
+	let (household, family) = (families.household, families.family);
+	let at = families.at;
+	let protected = NewProtection::Passphrase(
+		"the secrets",
+		PassphraseParams::new(64, 1, 1).expect("valid"),
+	);
+	for library in [&mut families.mona, &mut families.sam] {
+		(library.set_up_secrets(&protected, at, &mut rng)).expect("sets up");
+	}
+	let at = at + 1_000;
+	let mona = &mut families.mona;
+	mona.add_group(family, household, MemberRole::Editor, at, &mut rng)
+		.expect("adds the group");
+	families.at = at + 1_000;
+	families.sync_all(4);
+	let before = kept(&families);
+	families.sync_all(3);
+	assert_eq!(kept(&families), before);
+
+	// A first secret of the family's, for which Sam asks.
+	let at = families.at;
+	let mona = &mut families.mona;
+	(mona.define_type(family, &login_type(), at, &mut rng)).expect("defines");
+	let password: FieldName = "local.password".parse().expect("a field");
+	let words = vec![(password.clone(), Value::Text("sesame".to_owned()))];
+	let login = mona
+		.create_entity(family, &[LOGIN], words, at + 100, &mut rng)
+		.expect("creates");
+	families.at += 1_000;
+	families.sync_all(1);
+	let record = |library: &Library| replica_record(family, own_key(library).id());
+	let (its, theirs) = (record(&families.mona), record(&families.sam));
+	let at = families.at;
+	let sam = &mut families.sam;
+	(sam.ask_for_space_secrets(family, its, at, &mut rng)).expect("asks");
+	families.at += 1_000;
+	families.sync_all(1);
+	let at = families.at;
+	let given = (families.mona).give_space_secrets(family, theirs, at, &mut rng);
+	assert_eq!(given.expect("gives"), 1);
+	families.at += 1_000;
+	families.sync_all(2);
+	let shown = (families.sam)
+		.entity(family, login, crate::common::this_day())
+		.expect("reads")
+		.expect("held");
+	let shown = shown.values(&password).iter().map(|value| &value.value);
+	let shown: Vec<_> = shown.collect();
+	assert_eq!(shown, [&Value::Text("sesame".to_owned())]);
+	let before = kept(&families);
+	families.sync_all(2);
+	assert_eq!(kept(&families), before);
 }
 
 /// The unlocker of the tests' libraries.
