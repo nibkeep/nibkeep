@@ -15,7 +15,9 @@
 ///
 /// A user name or password that holds a `/`, `?` or `#`, which it may not, goes too where it
 /// shows: a port that is no number, or a colon in the path before the last `@`. Where what
-/// comes before the `/` reads as a host and its port, it is one, as Git reads it.
+/// comes before the `/` reads as a host and its port, it is one, as Git reads it. Git connects
+/// to no such address, so of several `@`, the last is taken for the one before the host, in a
+/// query too: a wrong host shows nothing, and a part of a password would.
 #[must_use]
 pub(super) fn recordable_address(address: &str) -> String {
 	let Some((scheme, rest)) = address.split_once("://") else {
@@ -52,7 +54,7 @@ fn has_port(authority: &str) -> bool {
 		.map_or(authority, |(_, host)| host);
 	let after = host.rsplit_once(']').map_or(host, |(_, after)| after);
 	(after.split_once(':'))
-		.is_none_or(|(_, port)| !port.is_empty() && port.bytes().all(|byte| byte.is_ascii_digit()))
+		.is_none_or(|(_, port)| !port.starts_with('+') && port.parse::<u16>().is_ok())
 }
 
 /// Whether the path that an address goes on with, before its query or fragment, has a colon.
@@ -206,6 +208,19 @@ mod tests {
 				"ssh://git@example.com:22/a.git",
 			),
 			("https://ada:/secret@example.com/a", "https://example.com/a"),
+			(
+				"https://ada:123456/secret@example.com/a.git",
+				"https://example.com/a.git",
+			),
+			(
+				"https://ada:+80/secret@example.com/a.git",
+				"https://example.com/a.git",
+			),
+			(
+				"https://ada:pa/s@s?x@example.com/a",
+				"https://example.com/a",
+			),
+			("https://ada:pa/ss@example.com/a?x=y@z", "https://z"),
 			(
 				"https://corp/ada:secret@git.example.com/a.git",
 				"https://git.example.com/a.git",
