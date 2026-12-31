@@ -136,7 +136,7 @@ A device knows of the others what its last syncs told it. Syncing more often, as
 
 ### Clocks
 
-- **A device decides what a claim to the admin role gives its user now by the latest wall clock time it was given,** so one whose clock runs behind lets its user act as an admin later. The log, which decides by the claimant's timestamps, is not affected ([technical design](Technical-design.md#139-claims-to-the-admin-role)).
+- **A device decides what a claim to the admin role gives its user now by the last wall clock time it was given,** so one whose clock runs behind lets its user act as an admin later, and one whose clock is ahead earlier, until it is put right. The log, which decides by the claimant's timestamps, is not affected ([technical design](Technical-design.md#139-claims-to-the-admin-role)).
 
 ### Choices of the design
 

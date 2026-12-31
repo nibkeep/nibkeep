@@ -1465,7 +1465,7 @@ impl Library {
 	/// The role that this replica's user has in a space now, which says what they may do
 	/// there, as an app shows it: admin in the personal space; in a shared space, the role
 	/// that its counting governing changes give this replica, through its member directly or
-	/// through groups, or admin by a claim of theirs that took effect by the latest wall clock
+	/// through groups, or admin by a claim of theirs that took effect by the last wall clock
 	/// time the library was given; none while this replica is not listed there or holds
 	/// nothing of the space yet, and once it is revoked, or its member left or was removed.
 	///
