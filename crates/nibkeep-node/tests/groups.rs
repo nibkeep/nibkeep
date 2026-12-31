@@ -13,8 +13,8 @@
 use std::path::Path;
 
 use crate::common::{
-	LOGIN, forge, invite_member, login_type, now, own_key, replica_folder, replica_keys,
-	sync_in_memory, user_library,
+	LOGIN, forge, invite_member, login_type, now, own_key, pair_device, replica_folder,
+	replica_keys, sync_in_memory, user_library,
 };
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::{KeyId, PassphraseParams};
@@ -901,6 +901,144 @@ fn a_member_through_a_group_states_the_key_for_the_spaces_secrets_once() {
 	let before = kept(&families);
 	families.sync_all(2);
 	assert_eq!(kept(&families), before);
+}
+
+/// How Sam's part in the family ends in the tests of it.
+#[derive(Clone, Copy, Debug)]
+enum Ended {
+	/// The household withdraws from the family.
+	Withdrawn,
+	/// The family's admin takes the household out of it.
+	TakenOut,
+	/// Sam is removed from the household.
+	Removed,
+}
+
+/// Once a group left a space, or somebody left the group, the devices that were in it through
+/// the group say that they are out and write nothing more there, whatever changes in the group.
+fn ends_once(how: Ended) {
+	let mut rng = TestRng::new(&format!("in no more: {how:?}"));
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	let at = families.at;
+	let mona = &mut families.mona;
+	match how {
+		Ended::Withdrawn => mona.withdraw_group(household, family, at, &mut rng),
+		Ended::TakenOut => {
+			let record = mona.space_groups(family).expect("lists")[0].record;
+			mona.remove_member(family, record, at, &mut rng)
+		}
+		Ended::Removed => {
+			let sam = mona.find_member(household, "Sam").expect("a member");
+			mona.remove_member(household, sam, at, &mut rng)
+		}
+	}
+	.expect("ends it");
+	note(mona, family, "Christmas list", at + 100, &mut rng).expect("adds");
+	families.at += 1_000;
+	families.sync_all(2);
+	assert_eq!(
+		found(&families.gran, family, "christmas"),
+		["Christmas list"]
+	);
+	assert!(families.sam.has_left(family).expect("reads"));
+	let mut eve = user_library("Eve", "phone", &mut rng);
+	let (at, role) = (families.at, (household, MemberRole::Viewer));
+	invite_member(&mut families.mona, role, &mut eve, at);
+	families.at += 1_000;
+	families.sync_all(2);
+	let before = kept(&families);
+	families.sync_all(2);
+	assert_eq!(kept(&families), before);
+	let aside = families.sam.set_aside_in(family).expect("lists");
+	assert_eq!(aside.len(), 0);
+}
+
+#[test]
+fn a_group_that_withdraws_takes_its_members_out_at_once() {
+	ends_once(Ended::Withdrawn);
+}
+
+#[test]
+fn a_group_that_is_taken_out_takes_its_members_out_at_once() {
+	ends_once(Ended::TakenOut);
+}
+
+#[test]
+fn someone_removed_from_a_group_is_out_of_its_spaces_at_once() {
+	ends_once(Ended::Removed);
+}
+
+/// An admin of a group who is in the space through it alone takes it out: a member of the space
+/// states that there, as nothing that the admin's own devices state there counts any more, so
+/// they state nothing.
+#[test]
+fn an_admin_who_withdraws_their_own_way_into_a_space_writes_nothing_there() {
+	let mut rng = TestRng::new("an admin withdraws their own way");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	let at = families.at;
+	let mona = &mut families.mona;
+	let sam = mona.find_member(household, "Sam").expect("a member");
+	(mona.give_role(household, sam, MemberRole::Admin, at, &mut rng)).expect("sets");
+	families.at += 1_000;
+	families.sync_all(2);
+	let mut other = pair_device(&mut families.sam, "an admin's other", "desk", &mut rng);
+	families.at = sync_rounds(&mut families.sam, &mut other, families.at, 4);
+	let at = families.at;
+	(families.sam.withdraw_group(household, family, at, &mut rng)).expect("withdraws");
+	families.at = sync_rounds(&mut families.sam, &mut other, at, 1);
+	let before = [&families.sam, &other].map(|library| library.changes_kept().expect("counts"));
+	families.at = sync_rounds(&mut families.sam, &mut other, families.at, 3);
+	let after = [&families.sam, &other].map(|library| library.changes_kept().expect("counts"));
+	assert_eq!(after, before);
+
+	families.at = sync_rounds(&mut families.sam, &mut families.gran, families.at, 2);
+	assert!(families.sam.has_left(family).expect("reads"));
+	assert!(!families.gran.has_left(family).expect("reads"));
+	let (known, _) = families.sam.space_key_numbers(family).expect("reads");
+	let (_, after) = families.gran.space_key_numbers(family).expect("reads");
+	assert!(!known.contains(&after));
+}
+
+/// A device that its person revoked stays out of a space that the person leaves later: only the
+/// person's own devices are told that they left.
+#[test]
+fn a_revoked_device_stays_out_of_a_space_that_its_person_leaves() {
+	let mut rng = TestRng::new("revoked, and then left");
+	let mut mona = user_library("Mona", "laptop", &mut rng);
+	let mut sam = user_library("Sam", "desk", &mut rng);
+	let mut at = now() + 100_000;
+	let family = (mona.create_space("Family", at, &mut rng)).expect("makes it");
+	invite_member(
+		&mut mona,
+		(family, MemberRole::Editor),
+		&mut sam,
+		at + 1_000,
+	);
+	at = sync_rounds(&mut mona, &mut sam, at + 3_000, 2);
+	let mut lost = pair_device(&mut sam, "revoked, and then left", "lost", &mut rng);
+	at = sync_rounds(&mut sam, &mut lost, at, 2);
+	at = sync_rounds(&mut mona, &mut sam, at, 1);
+	at = sync_rounds(&mut mona, &mut lost, at, 1);
+	let key = own_key(&lost);
+	let shares = |mona: &mut Library, key: &nibkeep_crypto::VerifyingKey| {
+		let wall = move || at;
+		let shared = Syncing::new(mona, &wall).spaces_with(&key.short());
+		shared.expect("tells").contains(&family)
+	};
+	assert!(shares(&mut mona, &key));
+
+	let replicas = sam.replicas().expect("lists");
+	let its = |replica: &&Replica| replica.signing.as_ref() == Some(&key);
+	let record = replicas.iter().find(its).expect("listed").id;
+	sam.revoke(&[record], at, &mut rng).expect("revokes");
+	let after = sync_rounds(&mut mona, &mut sam, at + 1_000, 1);
+	assert!(!shares(&mut mona, &key));
+	sam.leave(family, after, &mut rng).expect("leaves");
+	sync_rounds(&mut mona, &mut sam, after + 1_000, 1);
+	assert!(!shares(&mut mona, &key));
+	assert!(shares(&mut mona, &own_key(&sam)));
 }
 
 /// The unlocker of the tests' libraries.

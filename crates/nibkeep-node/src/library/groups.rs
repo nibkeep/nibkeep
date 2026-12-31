@@ -586,7 +586,9 @@ impl Library {
 	/// builds on no counting anchor names yet, with the group's first key where no counting
 	/// change gives it: so the group's changes take effect there. It anchors no group that
 	/// holds the space at some level, which gives nothing through the cycle, and whose
-	/// anchors would answer each other's for ever.
+	/// anchors would answer each other's for ever; and none where its anchor would not count,
+	/// as one that names the change by which its group left the space, which another replica
+	/// that remains there anchors.
 	fn anchor_groups(
 		&mut self,
 		space: SpaceId,
@@ -597,7 +599,12 @@ impl Library {
 			return Ok(());
 		}
 		let operations = self.anchoring(space, rng)?;
-		if !operations.is_empty() {
+		if operations.is_empty() {
+			return Ok(());
+		}
+		let open = self.space(space)?;
+		let own = self.author_key().verifying_key();
+		if (open.stored.log()).would_count_now(&own, &operations, wall_millis, &open.keys)? {
 			self.commit(space, operations, wall_millis, rng)?;
 		}
 		Ok(())

@@ -643,6 +643,24 @@ impl<'a> Syncing<'a> {
 		Ok(false)
 	}
 
+	/// Whether a peer was in a space through groups alone that are in it no more: it is told so,
+	/// as a member who left is ([`Syncing::ended`]), and what it made there before it knew is
+	/// taken; but not one that the space or a group revoked, which nothing tells of it.
+	fn left_with_its_groups(&self, space: &Space, peer: &ShortKey) -> Result<bool, NodeError> {
+		let log = space.stored.log();
+		if !log.is_removed(peer, &space.keys)? || log.is_revoked(peer, &space.keys)? {
+			return Ok(false);
+		}
+		for (group, _) in log.group_members_of(peer, &space.keys)? {
+			if let Some(open) = self.library.spaces.get(&group)
+				&& open.stored.log().is_revoked(peer, &open.keys)?
+			{
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
 	/// A sync of `library`, with the wall clock `now`.
 	pub fn new(library: &'a mut Library, now: &'a dyn Fn() -> u64) -> Self {
 		library.observe_wall(now());
@@ -1273,7 +1291,12 @@ impl Holder for Syncing<'_> {
 				.introduced
 				.as_ref()
 				.is_some_and(|(key, spaces)| *key == peer.id() && spaces.contains(&id));
-			if listed || trusted || introduced || self.through_groups(id, governed, peer)? {
+			if listed
+				|| trusted
+				|| introduced
+				|| (governed && self.left_with_its_groups(space, peer)?)
+				|| self.through_groups(id, governed, peer)?
+			{
 				spaces.push(id);
 			}
 		}

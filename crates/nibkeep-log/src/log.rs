@@ -2501,6 +2501,24 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		self.would_count((author.id(), at), operations, &read, keys)
 	}
 
+	/// Whether a governing change of these operations by `author` would count now, on every
+	/// change that this replica holds.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn would_count_now(
+		&self,
+		author: &VerifyingKey,
+		operations: &[Operation],
+		wall_millis: u64,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		let heads = self.read(self.history.heads())?;
+		let at = self.clock.clone().now(wall_millis)?;
+		self.would_count((author.id(), at), operations, &heads, keys)
+	}
+
 	/// This replica's heads, but for what builds on a governing change whose payload it has not
 	/// read, or is one. Such a change may revoke this replica, sent without its payload by a
 	/// replica that it revoked, and this replica's own revocation of that one would otherwise
