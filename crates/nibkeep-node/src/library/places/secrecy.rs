@@ -7,7 +7,6 @@
 
 use std::collections::BTreeMap;
 use std::io::Read;
-use std::path::Path;
 
 use ignore::Match;
 use ignore::gitignore::{Gitignore, GitignoreBuilder};
@@ -75,30 +74,28 @@ struct Turn {
 }
 
 impl Names {
-	/// Whether these lines say that a path is secret, by its own name or by that of a folder
-	/// above it, the nearest first; `None` if none speaks of it.
-	fn say(&self, path: &str) -> Option<bool> {
+	/// Whether the last line that matches a file, or a folder, at this path says that it is
+	/// secret; `None` if none matches it. What the lines say of the folders above it is not
+	/// asked.
+	fn say(&self, path: &str, is_folder: bool) -> Option<bool> {
 		let folded = fold(path);
-		// Folding keeps every `/` where it was among the names, so both have as many folders.
-		let mut nearest = (Path::new(path), Path::new(folded.as_str()));
-		let mut is_folder = false;
-		loop {
-			for turn in self.turns.iter().rev() {
-				let at = if turn.is_exception {
-					nearest.0
-				} else {
-					nearest.1
-				};
-				match turn.names.matched(at, is_folder) {
-					Match::Ignore(_) => return Some(true),
-					Match::Whitelist(_) => return Some(false),
-					Match::None => {}
-				}
+		(self.turns.iter().rev()).find_map(|turn| {
+			let at = if turn.is_exception { path } else { &folded };
+			match turn.names.matched(at, is_folder) {
+				Match::Ignore(_) => Some(true),
+				Match::Whitelist(_) => Some(false),
+				Match::None => None,
 			}
-			nearest = (nearest.0.parent()?, nearest.1.parent()?);
-			is_folder = true;
-		}
+		})
 	}
+}
+
+/// The folders above a path, from the top down, and then the path itself, each with whether
+/// it is one of the folders.
+fn from_the_top(path: &str) -> impl Iterator<Item = (&str, bool)> {
+	(path.match_indices('/'))
+		.map(|(end, _)| (&path[..end], true))
+		.chain([(path, false)])
 }
 
 /// A name in the one case that names are compared in, in any language's letters.
@@ -177,32 +174,27 @@ impl Rules {
 		Self::of_copy(&found)
 	}
 
-	/// Whether a built-in name matches a path of the folder.
-	pub(crate) fn is_built_in(&self, path: &str) -> bool {
-		self.built_in.say(path) == Some(true)
+	/// Whether a path of the folder is secret, as Git reads `.gitignore` files: for each folder
+	/// above it from the top down, and then for the path itself, a built-in name makes it
+	/// secret, or else the last line that matches it, of the nearest `.nibsecret` file above it
+	/// with one. All in a secret folder is secret, whatever a line says of it by itself.
+	pub(crate) fn is_secret(&self, path: &str) -> bool {
+		from_the_top(path).any(|(at, is_folder)| {
+			self.built_in.say(at, is_folder) == Some(true)
+				|| self.nearest_says(at, is_folder) == Some(true)
+		})
 	}
 
-	/// Whether a path of the folder is secret: a built-in name matches it, or else the
-	/// `.nibsecret` file nearest it that speaks of it, as Git reads `.gitignore` files.
-	pub(crate) fn is_secret(&self, path: &str) -> bool {
-		if self.is_built_in(path) {
-			return true;
-		}
-		for (folder, rules) in &self.files {
+	/// What the nearest `.nibsecret` file above a file or folder that has a line for it says.
+	fn nearest_says(&self, at: &str, is_folder: bool) -> Option<bool> {
+		self.files.iter().find_map(|(folder, names)| {
 			let relative = if folder.is_empty() {
-				path
-			} else if let Some(rest) = path.strip_prefix(folder.as_str())
-				&& let Some(rest) = rest.strip_prefix('/')
-			{
-				rest
+				at
 			} else {
-				continue;
+				at.strip_prefix(folder.as_str())?.strip_prefix('/')?
 			};
-			if let Some(is_secret) = rules.say(relative) {
-				return is_secret;
-			}
-		}
-		false
+			names.say(relative, is_folder)
+		})
 	}
 }
 
@@ -301,7 +293,23 @@ fn read_text(at: &Found) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+	use std::collections::BTreeSet;
+	use std::fmt::Write as _;
+	use std::fs;
+	use std::io::Write as _;
+	use std::process::{Command, Stdio};
+
 	use super::{Rules, could_expose, is_nibsecret, matcher};
+
+	/// The rules of `.nibsecret` files, each by its folder and its lines, the deepest first.
+	fn rules(files: &[(&str, &str)]) -> Rules {
+		Rules {
+			files: (files.iter())
+				.map(|(folder, lines)| ((*folder).to_owned(), matcher(lines.lines())))
+				.collect(),
+			..Rules::built_in()
+		}
+	}
 
 	#[test]
 	fn only_more_names_that_are_secret_expose_nothing() {
@@ -334,16 +342,10 @@ mod tests {
 
 	#[test]
 	fn the_case_of_a_name_never_makes_a_file_ordinary() {
-		let rules = Rules {
-			files: vec![(
-				String::new(),
-				matcher(
-					"*.seed\n!public.seed\n!Plain.Seed\nПароли.txt\nSchlüssel/\n!Schlüssel/a.md\n"
-						.lines(),
-				),
-			)],
-			..Rules::built_in()
-		};
+		let rules = rules(&[(
+			"",
+			"*.seed\n!public.seed\n!Plain.Seed\nПароли.txt\nSchlüssel/*\n!Schlüssel/a.md\n",
+		)]);
 		for secret in [
 			"a.seed",
 			"A.SEED",
@@ -370,15 +372,114 @@ mod tests {
 	}
 
 	#[test]
-	fn the_last_line_that_speaks_of_a_name_decides_and_the_name_before_its_folder() {
-		let says = |lines: &str, path: &str| matcher(lines.lines()).say(path);
-		assert_eq!(says("*.a\n!b.a\n*.a\n", "b.a"), Some(true));
-		assert_eq!(says("*.a\n!b.a\n*.c\n", "b.a"), Some(false));
-		assert_eq!(says("in/\n!b.a\n", "in/b.a"), Some(false));
-		assert_eq!(says("!in/\nb.a\n", "in/b.a"), Some(true));
-		assert_eq!(says("!in/\nb.a\n", "in/deep/c"), Some(false));
-		assert_eq!(says("# b.a\n\n", "b.a"), None);
-		assert_eq!(says("*", "in/b.a"), Some(true));
+	fn all_in_a_secret_folder_is_secret_whatever_a_line_says_of_it() {
+		let vault = rules(&[("vault/open", "!*\n"), ("", "*.seed\n!a.seed\nvault/\n")]);
+		assert!(vault.is_secret("vault/a.seed"));
+		assert!(vault.is_secret("vault/open/a.md"));
+		assert!(!vault.is_secret("a.seed"));
+		// A name built in makes a folder secret too.
+		assert!(Rules::built_in().is_secret("certs.pem/.env.example"));
+		assert!(Rules::built_in().is_secret("certs.pem/a.md"));
+		// A folder that a line leaves out of what is secret says nothing of what is in it.
+		let taken_out = rules(&[("sub", "!in/\n"), ("", "*.seed\n")]);
+		assert!(taken_out.is_secret("sub/in/a.seed"));
+	}
+
+	/// Every pair of these lines in a folder, and each of these alone in a folder below it, make
+	/// secret what the same lines make Git ignore.
+	#[test]
+	fn secret_is_what_git_would_ignore_by_the_same_lines() {
+		const LINES: [&str; 15] = [
+			"*.a", "!*.a", "*", "!*", "in", "in/", "!in/", "in/*", "in/b.a", "!in/b.a", "!b.a",
+			"/b.a", "**/deep/", "in/**", "!in/deep",
+		];
+		const BELOW: [&str; 6] = ["", "!b.a", "*.a", "!deep/", "deep", "!*"];
+		const PATHS: [&str; 8] = [
+			"b.a",
+			"c.a",
+			"c",
+			"in/b.a",
+			"in/c",
+			"in/deep/b.a",
+			"in/deep/c",
+			"out/in/b.a",
+		];
+		if Command::new("git").arg("--version").output().is_err() {
+			eprintln!("Git is not installed: skipped");
+			return;
+		}
+		let name = format!("nibkeep-node-nibsecret-like-git-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let config = folder.join("no settings");
+		fs::write(&config, "").expect("writes");
+		let git = |arguments: &[&str]| {
+			let mut git = Command::new("git");
+			git.args(["-c", "core.ignoreCase=false"])
+				.args(arguments)
+				.current_dir(&folder)
+				.env("GIT_CONFIG_GLOBAL", &config)
+				.env("GIT_CONFIG_NOSYSTEM", "1")
+				.stdin(Stdio::piped())
+				.stdout(Stdio::piped());
+			git.spawn().expect("runs Git")
+		};
+		let made = git(&["init", "--quiet"]).wait_with_output().expect("ends");
+		assert!(made.status.success(), "{made:?}");
+		let (mut asked, mut secret) = (String::new(), BTreeSet::new());
+		let mut case = 0;
+		for first in LINES {
+			for last in LINES {
+				for below in BELOW {
+					let lines = format!("{first}\n{last}\n");
+					let at = folder.join(case.to_string());
+					fs::create_dir_all(at.join("in")).expect("makes the folder");
+					fs::write(at.join(".gitignore"), &lines).expect("writes");
+					let mut files = vec![("", lines.as_str())];
+					if !below.is_empty() {
+						fs::write(at.join("in/.gitignore"), below).expect("writes");
+						files.insert(0, ("in", below));
+					}
+					let rules = rules(&files);
+					for path in PATHS {
+						let _ = write!(asked, "{case}/{path}\0");
+						if rules.is_secret(path) {
+							secret.insert(format!("{case}/{path}: {lines:?}, in: {below:?}"));
+						}
+					}
+					case += 1;
+				}
+			}
+		}
+		let mut git = git(&["check-ignore", "--no-index", "--stdin", "-z"]);
+		let mut to_git = git.stdin.take().expect("takes paths");
+		let writing = std::thread::spawn(move || to_git.write_all(asked.as_bytes()));
+		let answer = git.wait_with_output().expect("ends");
+		writing.join().expect("no panic").expect("takes the paths");
+		assert!(answer.status.success(), "{answer:?}");
+		let ignored = String::from_utf8(answer.stdout).expect("UTF-8");
+		let ignored: BTreeSet<&str> = ignored.split_terminator('\0').collect();
+		let paths: BTreeSet<&str> = (secret.iter())
+			.filter_map(|case| Some(case.split_once(": ")?.0))
+			.collect();
+		let more: Vec<&String> = (secret.iter())
+			.filter(|case| !(case.split_once(": ")).is_some_and(|(path, _)| ignored.contains(path)))
+			.collect();
+		let less: Vec<&&str> = ignored.difference(&paths).collect();
+		assert!(more.is_empty(), "secret, and not ignored: {more:#?}");
+		assert!(less.is_empty(), "ignored, and not secret: {less:#?}");
+		assert!(ignored.len() > 1_000, "{}", ignored.len());
+		fs::remove_dir_all(&folder).expect("removes");
+	}
+
+	#[test]
+	fn the_last_line_that_speaks_of_a_name_decides() {
+		let says = |lines: &str, path: &str| rules(&[("", lines)]).is_secret(path);
+		assert!(says("*.a\n!b.a\n*.a\n", "b.a"));
+		assert!(!says("*.a\n!b.a\n*.c\n", "b.a"));
+		assert!(says("in/\n!b.a\n", "in/b.a"));
+		assert!(says("!in/\nb.a\n", "in/b.a"));
+		assert!(!says("# b.a\n\n", "b.a"));
+		assert!(says("*", "in/b.a"));
 	}
 
 	#[test]
