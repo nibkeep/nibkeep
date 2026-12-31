@@ -209,7 +209,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		// What it decided before, by the groups it followed then.
 		self.governance(keys)?;
-		self.following = following;
+		let mut before = std::mem::replace(&mut self.following, following);
+		for followed in self.following.values_mut() {
+			if let Some(old) = before.remove(&followed.group()) {
+				followed.keep_decided(old);
+			}
+		}
 		self.govern(keys)
 	}
 

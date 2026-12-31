@@ -249,3 +249,40 @@ fn an_anchor_that_does_not_count_decides_nothing_in_the_group() {
 	}
 	.first_ends_second(&group, (2, 3), &[1]);
 }
+
+/// A member of a group who leaves it, and goes on anchoring the group's changes in the space on
+/// a branch of their own, each with one more: none of those counts, as each names what ended
+/// its author, and however many there are, what the member anchored before stays.
+#[test]
+fn however_many_anchors_do_not_count_an_earlier_one_stays() {
+	let three = 0b111;
+	let mut changes = vec![
+		(Key::Partners, Act::Found { members: true }, 0),
+		(Key::Partners, Act::Invite(Key::Sisters, Role::Editor), 0b1),
+		(Key::Partners, Act::Group(GroupAct::Agree), 0b11),
+		(Key::Partners, Act::Pass, three),
+		(Key::Sisters, Act::Give(Person::Sister, Role::None), three),
+	];
+	changes.extend((0..9).map(|at| {
+		(
+			Key::Sisters,
+			Act::Pass,
+			three | (((1 << at) - 1) << 5) | 0b1_0000,
+		)
+	}));
+	let group = Case {
+		step: SECOND,
+		changes: (changes.into_iter())
+			.map(|(author, act, below)| Change { author, act, below })
+			.collect(),
+	};
+	let anchor = |last: usize| (Key::Sisters, Act::Group(GroupAct::Anchor(last)));
+	let on_each_other: [&[usize]; 10] = [&[], &[1], &[2], &[3], &[4], &[5], &[6], &[7], &[8], &[9]];
+	let mut added = vec![(anchor(3).0, anchor(3).1, on_each_other[0])];
+	added.extend((0..10).map(|at| (anchor(4 + at).0, anchor(4 + at).1, on_each_other[at])));
+	Tale {
+		beginning: groups::beginning(),
+		added,
+	}
+	.first_ends_second(&group, (0, 1), &[2, 3, 4, 5, 6, 7, 8, 9, 10]);
+}

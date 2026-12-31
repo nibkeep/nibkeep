@@ -14,6 +14,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::{KeyId, VerifyingKey};
@@ -75,7 +76,7 @@ impl std::fmt::Display for Role {
 
 /// What a statement or a retraction of a governing change touches, which its author's role
 /// must allow, besides listings, revocations and roles, which have rules of their own.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Touch {
 	/// A field of a replica's record that its member states: its key, encryption key, owner,
 	/// listing and mark, and its secrets encryption key and source.
@@ -1425,7 +1426,7 @@ pub struct View {
 	/// the role.
 	roles: Vec<(ChangeId, EntityId, Role)>,
 	/// For each governing change that the replica can read, those it builds on.
-	ancestors: BTreeMap<ChangeId, BTreeSet<ChangeId>>,
+	ancestors: BTreeMap<ChangeId, Arc<BTreeSet<ChangeId>>>,
 	/// For each counting governing change that names any, the records of members and of
 	/// replicas and their devices that it names: by user IDs, roles and listings.
 	records: BTreeMap<ChangeId, BTreeSet<EntityId>>,
@@ -1487,15 +1488,11 @@ impl View {
 	/// What the counting ones of `facts` say, where each builds on those `ancestors` names.
 	pub(super) fn of(
 		facts: &[Fact],
-		ancestors: &[BTreeSet<usize>],
+		ancestors: impl IntoIterator<Item = Arc<BTreeSet<ChangeId>>>,
 		counting: &BTreeSet<ChangeId>,
 	) -> Self {
 		let mut view = Self {
-			ancestors: facts
-				.iter()
-				.zip(ancestors)
-				.map(|(fact, of)| (fact.id, of.iter().map(|&index| facts[index].id).collect()))
-				.collect(),
+			ancestors: facts.iter().map(|fact| fact.id).zip(ancestors).collect(),
 			..Self::default()
 		};
 		for fact in facts {
@@ -1963,7 +1960,7 @@ impl View {
 	/// The governing changes that a governing change builds on.
 	#[must_use]
 	pub fn ancestors_of(&self, change: &ChangeId) -> Option<&BTreeSet<ChangeId>> {
-		self.ancestors.get(change)
+		self.ancestors.get(change).map(Arc::as_ref)
 	}
 
 	/// The member that a key belongs to at a change that builds on the governing changes

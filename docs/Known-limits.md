@@ -180,7 +180,7 @@ What NibKeep's own design or code does slowly, holds up or gets wrong. Most need
 
 Each of these reads more as the library grows. Most can keep what they compute in the state file, as derived data that is rebuilt whenever it is lost.
 
-- **Governing changes are decided again in full** whenever one becomes readable, a revocation reads every change's header to find the revoked key's changes, and opening a library builds the roster for the writing key. Fine with the handful of governing changes a library has; an index by author would help if that grows.
+- **Governing changes are decided again in full** whenever one becomes readable, a revocation reads every change's header to find the revoked key's changes, and opening a library builds the roster for the writing key. So are a group's changes, once for the anchors that count and once for each that does not count and names more; what was decided is kept until other anchors count. Fine with the handful of governing changes a library has; an index by author would help if that grows.
 - **Devices keep syncing with a removed member's devices,** and each such sync walks the space's history from the removal down. *Mitigation:* keep the walk's result until the space's governing changes change.
 - **A sync lists every change of each space,** even when both devices hold the same: some 8 ms for each 1,000 changes on a Windows computer. *Mitigation:* a fingerprint of all that a space holds, kept as changes come and compared first.
 - **The planner** ([technical design](Technical-design.md#99-the-planner)) reads every file of every space and chooses each file's policy on each sync and each pass of removals. *Mitigation:* what each file needs, kept by space and updated from incoming changes.

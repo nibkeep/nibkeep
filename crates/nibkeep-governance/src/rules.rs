@@ -15,6 +15,7 @@ use nibkeep_time::Timestamp;
 
 use crate::{Anchor, Choice, GroupRef, Joining, Listing, RecoveryListing, RecoveryStatement};
 
+use groups::by_id;
 pub use groups::{Followed, Reach};
 use possible::never_counting;
 use roles::{CodeHolds, Kept, Members, Touch, Verdict};
@@ -52,7 +53,7 @@ pub trait Header {
 pub type KeyBytes = [u8; 32];
 
 /// What a governing change says that decides which changes count.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fact {
 	/// The change.
 	id: ChangeId,
@@ -135,7 +136,7 @@ pub struct Fact {
 /// ([Identity](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/identity.md#11-recovery-codes)): the record and the owner
 /// that it names, and the code's record for that owner, which a counting change that it
 /// builds on must name.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ByCode {
 	/// The record that it lists its author on.
 	record: EntityId,
@@ -679,7 +680,7 @@ impl Governance {
 				.filter(|fact| counting.contains(&fact.id) && reach.is_deciding(&fact.id))
 				.map(|fact| fact.id)
 				.collect();
-			reach.assume(deciding, following, &mut BTreeMap::new());
+			reach.assume(deciding, following);
 			Some(reach)
 		});
 		let Listings {
@@ -699,7 +700,7 @@ impl Governance {
 			governance.listed_in_groups = reach.listed_in_groups();
 		}
 		governance.view = ancestors.filter(|_| members).map(|ancestors| {
-			View::of(facts, ancestors, counting)
+			View::of(facts, by_id(facts, ancestors), counting)
 				.with_reach(space, reach)
 				.with_claims((space, facts), ancestors, counting)
 		});
@@ -1093,19 +1094,18 @@ pub fn decide<E>(
 		}
 		_ => None,
 	};
-	// What each group's rules decide among the changes that the anchors name, found once.
-	let mut decided = BTreeMap::new();
-	// The anchors that count for nothing in a round, as their authors wrote many more.
-	let mut left_out = BTreeSet::new();
-	if let Some((reach, following)) = &mut reach {
-		let deciding = reach.could_decide();
-		left_out = reach.take(deciding, following, &mut decided);
-	}
 	// Those that could never count, in a space with members.
 	let never = ancestors.map_or_default(|ancestors| {
 		let in_groups = reach.as_ref().map(|(reach, _)| reach.in_groups());
 		never_counting((space, facts), ancestors, &ai_agents, in_groups)
 	});
+	let never_ids: BTreeSet<ChangeId> = never.iter().map(|&at| facts[at].id).collect();
+	if let Some((reach, following)) = &mut reach {
+		following.values().for_each(Followed::begin);
+		let could_decide = reach.could_decide();
+		let deciding = could_decide.difference(&never_ids).copied().collect();
+		reach.take(deciding, &never_ids, following);
+	}
 	// Once the rounds run out, fewer are taken each time, which ends, and those not taken are
 	// set aside: so those that count are always those taken.
 	let mut not_taken: BTreeSet<usize> = BTreeSet::new();
@@ -1139,7 +1139,6 @@ pub fn decide<E>(
 		// Changes that would leave the space without a direct admin are set aside, one at a
 		// time, and the rest decided again.
 		let mut refused: BTreeSet<usize> = not_taken.union(&never).copied().collect();
-		refused.extend((0..facts.len()).filter(|&at| left_out.contains(&facts[at].id)));
 		let labels = loop {
 			let labels = label(
 				facts,
@@ -1166,7 +1165,7 @@ pub fn decide<E>(
 		if let Some((reach, following)) = &mut reach
 			&& let Some(taken) = next_deciding(facts, reach, &counting, round, &mut not_taken)
 		{
-			left_out = reach.take(taken, following, &mut decided);
+			reach.take(taken, &never_ids, following);
 			continue;
 		}
 		return Ok(counting);
