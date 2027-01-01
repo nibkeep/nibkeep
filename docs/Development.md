@@ -16,7 +16,7 @@ To run many tests, take [cargo-nextest](https://nexte.st), which runs each in a 
 cargo nextest run --workspace --all-features --cargo-profile checked
 ```
 
-`cargo test` runs a crate's tests at once in one process, where those that sync or open many libraries wait for each other most of the time. Building with `checked` takes longer, so for a few tests `cargo test` is done sooner. Nextest runs no examples of the documentation: `cargo test --workspace --all-features --doc` does. Each test then has a folder of its own, named by a hash, in `target/tmp`. `.config/nextest.toml` holds what some tests need.
+`cargo test` runs a crate's tests at once in one process, where those that sync or open many libraries wait for each other most of the time. Building with `checked` takes longer, so for a few tests `cargo test` is done sooner. Nextest runs no examples of the documentation: `cargo test --workspace --all-features --doc` does. Each test then has a folder of its own, named by a hash, in `target/tmp`. `.config/nextest.toml` holds what some tests need, and ends a test that hangs.
 
 `cargo install --locked --path apps/nib` installs `nib` and, beside it, `nibsync`, which syncs the libraries turned on with `nib sync --at-login on` ([technical design](Technical-design.md#106-syncing-from-login)).
 

@@ -21,7 +21,7 @@ use nibkeep_node::{
 	NewLibrary, NewProtection, NodeError, PairingCode, Reason, Showing, SyncError, invite,
 	invite_closed, join_space,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{SetAtEnd, TestRng};
 
 /// A name for a folder of this file's tests, which run at once with the program's others, that
 /// no other test takes.
@@ -606,7 +606,9 @@ fn the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody() {
 		over.store(true, Ordering::Relaxed);
 	};
 	let (invited, joined) = std::thread::scope(|scope| {
+		let all = SetAtEnd(&done);
 		let invited = scope.spawn(|| {
+			let time = SetAtEnd(&over);
 			let invited = invite(
 				&mut ada,
 				&ada_network,
@@ -627,7 +629,7 @@ fn the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody() {
 				&|| at + 1_000,
 				&mut TestRng::new("Ada, too late"),
 			);
-			over.store(true, Ordering::Relaxed);
+			drop(time);
 			while !done.load(Ordering::Relaxed) {
 				if let Ok(Some(late)) = ada_network.accept(Some(Duration::from_millis(50))) {
 					late.end_with(&nibkeep_sync::end_message(Reason::Busy));
@@ -657,7 +659,7 @@ fn the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody() {
 			std::thread::sleep(Duration::from_millis(10));
 		}
 		let joined = type_in(&shown);
-		done.store(true, Ordering::Relaxed);
+		drop(all);
 		(invited.join().expect("Ada ran"), joined)
 	});
 	assert!(
@@ -723,6 +725,7 @@ fn an_invitation_code_that_a_person_typed_is_guessed_three_times_at_most() {
 	let guesses = AtomicUsize::new(0);
 	let done = AtomicBool::new(false);
 	let joined = std::thread::scope(|scope| {
+		let _all = SetAtEnd(&done);
 		for (index, network) in strangers.iter().enumerate() {
 			let (guesses, done) = (&guesses, &done);
 			scope.spawn(move || {
@@ -740,16 +743,14 @@ fn an_invitation_code_that_a_person_typed_is_guessed_three_times_at_most() {
 				}
 			});
 		}
-		let joined = join_space(
+		join_space(
 			&mut bea,
 			&bea_network,
 			&typed,
 			TIMEOUT,
 			&|| now() + 60_000,
 			&mut rng,
-		);
-		done.store(true, Ordering::Relaxed);
-		joined
+		)
 	});
 	assert!(joined.is_err_and(|error| error.is_wrong_code()));
 	assert_eq!(guesses.into_inner(), nibkeep_node::CODE_TRIES);

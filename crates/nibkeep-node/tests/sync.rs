@@ -18,7 +18,7 @@ use nibkeep_node::{
 	Joining, Library, Network, NetworkOptions, NodeError, PairingCode, Showing, SyncError,
 	Unlocker, Waiting, answer, join, pair, pair_closed, sync_with_others,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{SetAtEnd, TestRng};
 
 /// A library with a type of books, a book, and a file.
 fn with_books(name: &str, rng: &mut TestRng) -> (std::path::PathBuf, Library, FieldName) {
@@ -474,6 +474,7 @@ fn a_code_that_a_person_typed_is_guessed_three_times_at_most() {
 	let guesses = std::sync::atomic::AtomicUsize::new(0);
 	let done = AtomicBool::new(false);
 	let joined = std::thread::scope(|scope| {
+		let _all = SetAtEnd(&done);
 		for (index, network) in strangers.iter().enumerate() {
 			let (guesses, done) = (&guesses, &done);
 			scope.spawn(move || {
@@ -492,9 +493,7 @@ fn a_code_that_a_person_typed_is_guessed_three_times_at_most() {
 			});
 		}
 		let desk = joiner("guessed desk", &announcing, &mut rng);
-		let joined = join_as(&new_folder("guessed desk"), desk, &typed, &mut rng);
-		done.store(true, Ordering::Relaxed);
-		joined
+		join_as(&new_folder("guessed desk"), desk, &typed, &mut rng)
 	});
 	assert!(joined.is_err_and(|error| error.is_wrong_code()));
 	assert_eq!(guesses.into_inner(), nibkeep_node::CODE_TRIES);
@@ -516,7 +515,9 @@ fn the_right_code_typed_after_its_time_ran_out_pairs_nothing() {
 		over.store(true, Ordering::Relaxed);
 	};
 	let (paired, joined) = std::thread::scope(|scope| {
+		let all = SetAtEnd(&done);
 		let paired = scope.spawn(|| {
+			let time = SetAtEnd(&over);
 			let paired = pair(
 				&mut laptop,
 				&sponsor_network,
@@ -528,7 +529,7 @@ fn the_right_code_typed_after_its_time_ran_out_pairs_nothing() {
 				&|| now() + 60_000,
 				&mut TestRng::new("typed too late sponsor"),
 			);
-			over.store(true, Ordering::Relaxed);
+			drop(time);
 			while !done.load(Ordering::Relaxed) {
 				if let Ok(Some(late)) = sponsor_network.accept(Some(Duration::from_millis(50))) {
 					late.end_with(&nibkeep_sync::end_message(nibkeep_node::Reason::Busy));
@@ -544,7 +545,7 @@ fn the_right_code_typed_after_its_time_ran_out_pairs_nothing() {
 		}
 		let desk = joiner("desk", &[(&sponsor_network, &code)], &mut rng);
 		let joined = join_as(&desk_directory, desk, &code, &mut rng);
-		done.store(true, Ordering::Relaxed);
+		drop(all);
 		(paired.join().expect("the sponsor ran"), joined)
 	});
 	assert!(

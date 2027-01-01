@@ -5,7 +5,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, Hash};
 use nibkeep_crypto::ShortKey;
@@ -14,7 +14,7 @@ use nibkeep_log::{Change, ChangeId, Log, Parcel};
 use nibkeep_model::{Name, Value};
 use nibkeep_node::{Library, Syncing, Unlocker};
 use nibkeep_sync::{Holder as _, Holding, Peer};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{SetAtEnd, TestRng};
 use nibkeep_time::Clock;
 
 use crate::common::{self, changes_of, keys_since, own_key, own_record, pair_device, sync_rounds};
@@ -257,8 +257,8 @@ fn a_new_key_is_given_to_none_that_another_program_revoked_before() {
 	assert!(given.contains(&used[0]), "{given:?}");
 }
 
-/// One writes without a pause while the other revokes the phone, so that some change is made
-/// just as the revocation is saved.
+/// One writes without a pause, for a second, while the other revokes the phone, so that some
+/// change is made just as the revocation is saved.
 #[test]
 fn no_change_made_as_another_program_revokes_a_device_is_open_to_that_device() {
 	for race in 0..RACES {
@@ -276,13 +276,20 @@ fn no_change_made_as_another_program_revokes_a_device_is_open_to_that_device() {
 		let done = AtomicBool::new(false);
 		std::thread::scope(|scope| {
 			scope.spawn(|| {
+				let _done = SetAtEnd(&done);
 				let mut rng = TestRng::new(&format!("races, revoking {race}"));
 				std::thread::sleep(Duration::from_millis(3 + race % 7));
 				other.revoke(&lost, at, &mut rng).expect("revokes");
-				done.store(true, Ordering::SeqCst);
 			});
+			let started = Instant::now();
 			while !done.load(Ordering::SeqCst) {
+				let began = Instant::now();
 				create_person(&mut one, "Writes on", at, &mut rng);
+				// SQLite only looks now and then whether a lock is free, and gives up after five
+				// seconds, which a slow computer reaches: the other gets its turn.
+				if started.elapsed() > Duration::from_secs(1) {
+					std::thread::sleep(began.elapsed().max(Duration::from_millis(20)));
+				}
 			}
 		});
 		create_person(&mut one, "Writes later", at, &mut rng);
