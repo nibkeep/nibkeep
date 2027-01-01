@@ -1,13 +1,20 @@
-"""Tests of scripts/test-on-device.py: what the iPhone's runner writes into a test's app, and
-how it judges how the app ended. Runs anywhere, without a device.
+"""Tests of scripts/test-on-device.py: what the iPhone's runner writes into a test's app, how
+it judges how the app ended, and how the other devices' runner runs each test by itself. Runs
+anywhere, without a device.
 
     python3 -m unittest discover -s scripts/tests
 """
 
+import contextlib
 import importlib.util
+import io
+import os
 import pathlib
 import re
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
@@ -68,6 +75,83 @@ class Verdict(unittest.TestCase):
 	def test_a_listing_has_no_summary(self):
 		self.assertEqual(Ios.verdict(0, 0, [], ["--list"]), (0, None))
 		self.assertEqual(Ios.verdict(1, 2, [], ["--help"]), (2, None))
+
+
+class Here(test_on_device.Remote):
+	"""This computer as the device, with a shell script as the test executable."""
+
+	def shell(self, command):
+		return subprocess.run(["sh", "-c", command], check=False).returncode
+
+	def capture(self, command):
+		done = subprocess.run(["sh", "-c", command], capture_output=True, text=True, check=False)
+		return done.returncode, done.stdout
+
+	def push(self, local, remote):
+		shutil.copy(local, remote)
+		return 0
+
+
+# Lists what it is asked for, and runs the one test that it is given: each leaves a file in
+# its folder, which must be empty before.
+PROGRAM = """#!/bin/sh
+case "$*" in
+*--list*)
+	printf 'a::passes: test\\na::waits: test\\n'
+	case "$*" in *--skip*) ;; *) printf 'b::fails: test\\nb::crashes: test\\n' ;; esac
+	exit ;;
+esac
+[ -z "$(ls)" ] && [ "$PWD" = "$NIBKEEP_TEST_DIR" ] && touch left || exit 3
+case "$2" in
+a::passes) echo "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured" ;;
+a::waits) echo "test result: ok. 0 passed; 0 failed; 1 ignored; 0 measured" ;;
+b::fails) echo "it is wrong" >&2; echo "test result: FAILED. 0 passed; 1 failed; 0 ignored"; exit 101 ;;
+b::crashes) exit 134 ;;
+esac
+"""
+
+
+@unittest.skipIf(os.name == "nt", "needs a shell")
+class EachByItself(unittest.TestCase):
+	def run_program(self, *arguments):
+		with tempfile.TemporaryDirectory() as folder:
+			program = pathlib.Path(folder) / "program"
+			program.write_text(PROGRAM, encoding="utf-8")
+			program.chmod(0o755)
+			here = Here()
+			here.directory = f"{folder}/device"
+			os.mkdir(here.directory)
+			said = io.StringIO()
+			with contextlib.redirect_stdout(said):
+				code = here.run(str(program), list(arguments))
+			self.assertEqual(os.listdir(here.directory), [])
+			return code, said.getvalue()
+
+	def test_a_failure_and_a_crash_fail_the_run_and_say_what_was_printed(self):
+		code, said = self.run_program()
+		self.assertEqual(code, 101)
+		self.assertIn("test a::passes ... ok", said)
+		self.assertIn("test a::waits ... ignored", said)
+		self.assertIn("test b::fails ... FAILED, with 101\nit is wrong", said)
+		self.assertIn("test b::crashes ... FAILED, with 134", said)
+		self.assertIn("test result: FAILED. 1 passed; 2 failed; 1 ignored", said)
+
+	def test_tests_that_pass_pass(self):
+		code, said = self.run_program("--skip", "b::", "--test-threads=1")
+		self.assertEqual(code, 0)
+		self.assertIn("test result: ok. 1 passed; 0 failed; 1 ignored", said)
+
+	def test_what_chooses_tests_goes_to_the_list_alone(self):
+		split = test_on_device.split_arguments
+		self.assertEqual(
+			split(["spaces::", "--skip", "slow", "--nocapture", "--test-threads", "2"]),
+			(["spaces::", "--skip", "slow"], ["--nocapture"], 2),
+		)
+		self.assertEqual(
+			split(["--exact", "a::b", "--ignored", "--test-threads=3"]),
+			(["--exact", "a::b", "--ignored"], ["--ignored"], 3),
+		)
+		self.assertEqual(split([]), ([], [], None))
 
 
 if __name__ == "__main__":

@@ -10,7 +10,13 @@ test executable to. The runner copies the executable to the device, runs it ther
 directory of its own, and removes both afterwards. Each run works in a directory of its
 own on the device, to which the compatibility fixtures go once, and which goes when the
 run ends. Every argument goes to cargo test, so `-- blobs` runs only the tests whose names
-contain `blobs`, and `--release` builds optimized tests.
+contain `blobs`. The tests are built with the profile `checked`, optimized and with the checks
+of a debug build, unless `--release` or `--profile` names another.
+
+On Android and over SSH, each test runs in a process of its own, with files of its own, as many
+at once as the device has processors, or as `-- --test-threads N` says: in one process, tests
+that run at once wait for each other most of the time. What a test printed is shown once it
+failed.
 
 Android: without `-p` or `--workspace`, the tests are those of the crates that continuous
 integration checks for phones. Needs Linux or macOS, the target (rustup target add
@@ -40,6 +46,7 @@ connection serves the whole run, and a test stops when the run is interrupted. N
 target (rustup target add aarch64-unknown-linux-gnu), clang, and lld or Zig.
 """
 
+import concurrent.futures
 import datetime
 import hashlib
 import json
@@ -76,6 +83,48 @@ def quote(path):
 	return shlex.quote(path)
 
 
+# The options of a test executable that take a value of their own.
+VALUED = ("--color", "--format", "--logfile", "--shuffle-seed", "--skip", "--test-threads", "-Z")
+
+
+def split_arguments(arguments):
+	"""What the arguments of a test executable come to where each test runs by itself: those
+	that list the tests, those for each test, and how many run at once, if they say. What
+	chooses tests is for the list alone."""
+	listing, each, at_once = [], [], None
+	rest = iter(arguments)
+	for argument in rest:
+		name, equals, value = argument.partition("=")
+		if name in VALUED and not equals:
+			value = next(rest, "")
+		if name == "--test-threads":
+			at_once = int(value)
+		elif name == "--skip":
+			listing += [name, value]
+		elif name in VALUED:
+			each += [name, value]
+		elif argument == "--exact" or not argument.startswith("-"):
+			listing.append(argument)
+		elif argument in ("--ignored", "--include-ignored"):
+			listing.append(argument)
+			each.append(argument)
+		else:
+			each.append(argument)
+	return listing, each, at_once
+
+
+def listed(output):
+	"""The names of the tests that a test executable lists."""
+	return re.findall(r"^(\S.*): test$", output, re.M)
+
+
+def summary(output):
+	"""How many tests passed, failed and were ignored, as a test executable says at its end,
+	or None."""
+	found = re.search(r"^test result: .*?(\d+) passed; (\d+) failed; (\d+) ignored", output, re.M)
+	return found and tuple(int(count) for count in found.groups())
+
+
 class Remote:
 	"""A device to which a test executable is copied and run with a shell: what Android and
 	SSH share. Each needs base(), shell(), push() and close()."""
@@ -103,11 +152,72 @@ class Remote:
 				return 1
 			if self.push(executable, remote) != 0:
 				return 1
-			test_arguments = " ".join(quote(argument) for argument in arguments)
-			variables = f"NIBKEEP_TEST_DIR={quote(files)} NIBKEEP_FIXTURES={quote(fixtures)}"
-			return self.shell(f"cd {quote(files)} && {variables} {quote(remote)} {test_arguments}")
+			if not {"--list", "--help", "-h"} & set(arguments):
+				listing, each, at_once = split_arguments(arguments)
+				code, output = self.capture(self.command(remote, files, fixtures, [*listing, "--list"]))
+				tests = listed(output) if code == 0 else []
+				if tests:
+					return self.run_each(tests, (remote, files, fixtures), each, at_once)
+			return self.shell(self.command(remote, files, fixtures, arguments))
 		finally:
 			self.shell(f"rm -rf {quote(remote)} {quote(files)}")
+
+	@staticmethod
+	def command(remote, files, fixtures, arguments):
+		"""The command that runs a test executable on the device, with its files in `files`."""
+		words = " ".join(quote(argument) for argument in arguments)
+		variables = f"NIBKEEP_TEST_DIR={quote(files)} NIBKEEP_FIXTURES={quote(fixtures)}"
+		return f"cd {quote(files)} && {variables} {quote(remote)} {words}"
+
+	def processors(self):
+		"""How many processors the device has, up to eight: a connection over SSH takes ten
+		commands at once."""
+		code, output = self.capture("nproc")
+		return min(int(output), 8) if code == 0 and output.strip().isdigit() else 4
+
+	def run_each(self, tests, places, arguments, at_once):
+		"""Runs each test in a process of its own, `at_once` of them at a time, and returns
+		what the test executable would for all of them."""
+		remote, files, fixtures = places
+
+		def run_one(number, test):
+			own = f"{files}/{number}"
+			command = self.command(remote, own, fixtures, ["--exact", test, *arguments])
+			began = time.monotonic()
+			code, output = self.capture(
+				f"mkdir {quote(own)} && ({command}) 2>&1; code=$?; rm -rf {quote(own)}; exit $code"
+			)
+			return code, output, time.monotonic() - began
+
+		began = time.monotonic()
+		passed, ignored, failed = 0, 0, []
+		print(f"\nrunning {len(tests)} tests, each in a process of its own", flush=True)
+		with concurrent.futures.ThreadPoolExecutor(at_once or self.processors()) as pool:
+			running = {pool.submit(run_one, number, test): test for number, test in enumerate(tests)}
+			for done in concurrent.futures.as_completed(running):
+				test = running[done]
+				code, output, took = done.result()
+				counts = summary(output)
+				if code == 0 and counts == (0, 0, 1):
+					ignored += 1
+					said = "ignored"
+				elif code == 0 and counts == (1, 0, 0):
+					passed += 1
+					said = "ok"
+				else:
+					# One that crashed says nothing at its end, and one that ran no test
+					# was not found: neither passed.
+					failed.append(test)
+					said = f"FAILED, with {code}\n{output}"
+				print(f"test {test} ... {said} ({took:.1f} s)", flush=True)
+		for test in sorted(failed):
+			print(f"failed: {test}")
+		print(
+			f"\ntest result: {'FAILED' if failed else 'ok'}. {passed} passed; {len(failed)} failed; "
+			f"{ignored} ignored; finished in {time.monotonic() - began:.1f} s\n",
+			flush=True,
+		)
+		return 101 if failed else 0
 
 
 class Android(Remote):
@@ -645,6 +755,8 @@ def test(target_device, arguments):
 		[sys.executable, str(pathlib.Path(__file__).resolve()), ON_DEVICE, *target_device.spec()]
 	)
 	command += ["--locked", "--config", f"target.{triple}.runner = {runner}"]
+	if not any(option in ("-r", "--release") or option.startswith("--profile") for option in options):
+		command += ["--profile", "checked"]
 	command += arguments if selects else target_device.default_crates() + arguments
 	try:
 		if target_device.prepare() != 0:
