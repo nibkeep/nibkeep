@@ -556,20 +556,61 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let spaces: Vec<SpaceId> = self.spaces.keys().copied().collect();
-		for space in spaces {
-			if space == self.info.personal || space == group {
-				continue;
-			}
-			if self.inner_groups(space)?.contains(&group) {
-				self.follow_groups(space, wall_millis)?;
-				self.anchor_groups(space, wall_millis, rng)?;
-				if self.check_not_revoked(space).is_ok() && !self.writes_with_a_safe_key(space)? {
-					self.after_departure(space, wall_millis, rng);
-				}
+		for space in self.reached_by(group)? {
+			self.follow_groups(space, wall_millis)?;
+			self.anchor_groups(space, wall_millis, rng)?;
+			if self.check_not_revoked(space).is_ok() && !self.writes_with_a_safe_key(space)? {
+				self.after_departure(space, wall_millis, rng);
 			}
 		}
 		Ok(())
+	}
+
+	/// After a sync brought changes of a group: follows it in each space and group it holds
+	/// that the group is in, so that what their changes name of it takes effect there as soon
+	/// as they come, and not only once the whole sync has ended ([`Library::settle_groups`]).
+	pub(crate) fn follow_in_spaces(
+		&mut self,
+		group: SpaceId,
+		wall_millis: u64,
+	) -> Result<(), NodeError> {
+		if self.is_ai_agent()? {
+			return Ok(());
+		}
+		for space in self.reached_by(group)? {
+			self.follow_groups(space, wall_millis)?;
+		}
+		Ok(())
+	}
+
+	/// The spaces and groups it holds that a group is in, at any level.
+	fn reached_by(&self, group: SpaceId) -> Result<Vec<SpaceId>, NodeError> {
+		let mut reached = Vec::new();
+		for &space in self.spaces.keys() {
+			if space != self.info.personal
+				&& space != group
+				&& self.inner_groups(space)?.contains(&group)
+			{
+				reached.push(space);
+			}
+		}
+		Ok(reached)
+	}
+
+	/// These spaces with the groups before the others, and a group that is in another before
+	/// that one: it has fewer groups inside it.
+	pub(crate) fn groups_first(&self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, NodeError> {
+		let mut turns = Vec::new();
+		for space in spaces {
+			let inside = if self.is_group(space)? {
+				self.inner_groups(space)?.len()
+			} else {
+				usize::MAX
+			};
+			turns.push((inside, space));
+		}
+		turns.sort_unstable();
+		Ok(turns.into_iter().map(|(_, space)| space).collect())
 	}
 
 	/// Anchors, in every space it holds, the group changes that no anchor names yet.

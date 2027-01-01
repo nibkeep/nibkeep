@@ -154,6 +154,18 @@ pub trait Holder {
 		Ok(())
 	}
 
+	/// These spaces, sorted by ID, in the order in which this replica syncs them as the
+	/// initiator: a group before each space and group that it is in, as their changes name
+	/// changes of the group's, which take effect there only where they are held. The order
+	/// given by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn in_turn(&self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, Self::Error> {
+		Ok(spaces)
+	}
+
 	/// Everything a space holds, for reconciling.
 	///
 	/// # Errors
@@ -792,8 +804,8 @@ pub(crate) struct Initiated {
 	pub(crate) blobs_follow: bool,
 }
 
-/// Syncs the spaces agreed on, one after the other, each in its `mode`, as the initiator, then
-/// ends the sync.
+/// Syncs the spaces agreed on, one after the other, in the order that [`Side::in_turn`] gives
+/// them, each in its `mode`, as the initiator, then ends the sync.
 pub(crate) fn sync_spaces<T: Transport, S: Side>(
 	transport: &mut T,
 	holder: &mut S,
@@ -803,7 +815,7 @@ pub(crate) fn sync_spaces<T: Transport, S: Side>(
 	let mut spaces = Vec::new();
 	let mut left = Vec::new();
 	let mut blobs_follow = false;
-	for space in agreed {
+	for space in holder.in_turn(agreed)? {
 		let (synced, asked, follows) = sync_space(transport, holder, space, mode(space))?;
 		spaces.push(synced);
 		if !asked.is_empty() {

@@ -25,6 +25,11 @@ pub(crate) struct Offered {
 
 /// What one side of a sync holds of a space, and takes in, with whom it syncs given.
 pub(crate) trait Side {
+	/// The spaces to sync, in the order in which this side syncs them as the initiator, as
+	/// [`Holder::in_turn`] says. A mailbox only answers.
+	fn in_turn(&mut self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, SyncError> {
+		Ok(spaces)
+	}
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError>;
 	fn listed(&mut self, space: SpaceId) -> Result<Listed, SyncError>;
 	/// A wrapped key that this side listed by its item's ID, if it still holds it.
@@ -130,6 +135,10 @@ pub(crate) struct WithPeer<'h, H> {
 }
 
 impl<H: Holder> Side for WithPeer<'_, H> {
+	fn in_turn(&mut self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, SyncError> {
+		self.holder.in_turn(spaces).map_err(SyncError::holder)
+	}
+
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError> {
 		self.holder.prepare(space).map_err(SyncError::holder)
 	}

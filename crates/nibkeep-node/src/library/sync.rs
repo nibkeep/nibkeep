@@ -1434,6 +1434,10 @@ impl Holder for Syncing<'_> {
 		Ok(())
 	}
 
+	fn in_turn(&self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, NodeError> {
+		self.library.groups_first(spaces)
+	}
+
 	fn holdings(&self, space: SpaceId) -> Result<Vec<Holding>, NodeError> {
 		let stored = &self.library.space(space)?.stored;
 		let log = stored.log();
@@ -2079,6 +2083,13 @@ impl Holder for Syncing<'_> {
 			let now = (self.now)();
 			self.library.settle_commits(space);
 			self.library.migrate_quietly(space, now, &mut self.rng);
+			// What a space's changes name of a group then takes effect as they come. What keeps
+			// one from it is told as the groups are settled after the sync.
+			if self.library.is_group(space)? {
+				let _ = self.library.follow_in_spaces(space, now);
+				self.ended.borrow_mut().clear();
+				self.plan = None;
+			}
 		}
 		Ok(())
 	}

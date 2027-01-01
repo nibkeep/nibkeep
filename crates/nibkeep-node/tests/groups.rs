@@ -14,6 +14,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use crate::common::devices::bytes;
+use crate::common::in_process::pipes;
 use crate::common::infected::parcels;
 use crate::common::{
 	LOGIN, forge, invite_member, login_type, now, own_key, pair_device, replica_folder,
@@ -1151,6 +1152,40 @@ fn what_following_a_group_writes_has_the_time_of_the_change() {
 	assert!(after.len() > before, "it writes in the family");
 	let latest = after.into_iter().max().expect("it wrote");
 	assert!(latest < at + HOUR / 2, "{} ms ahead", latest - at);
+}
+
+/// A removal from a group ends the person in a space that the group is in as soon as the
+/// space's changes that say so come, before the sync is settled: the group's changes come
+/// first, though its ID is the higher one. So a device that holds the end writes nothing more,
+/// as the sync goes on, with a key that the person has.
+#[test]
+fn an_end_through_a_group_takes_effect_as_it_comes() {
+	let mut rng = TestRng::new("out of a group with a purge");
+	let mut families = household_in_family(&mut rng);
+	let (household, family) = (families.household, families.family);
+	assert!(family < household, "another seed has the group's ID higher");
+	let sam = (families.mona.find_member(household, "Sam")).expect("a member");
+	let at = families.at;
+	(families.mona.remove_member(household, sam, at, &mut rng)).expect("removes");
+	let held = parcels(&mut families.gran, family, at).len();
+	let now = || at + 1_000;
+	let (mut monas, mut grans) = pipes(families.mona.endpoint(), families.gran.endpoint());
+	let (mona, gran) = (&mut families.mona, &mut families.gran);
+	let synced = std::thread::scope(|scope| {
+		let answered =
+			scope.spawn(|| nibkeep_sync::respond(&mut grans, &mut Syncing::new(gran, &now)));
+		let synced = nibkeep_sync::initiate(&mut monas, &mut Syncing::new(mona, &now));
+		answered.join().expect("runs").expect("answers");
+		synced.expect("syncs")
+	});
+	let order: Vec<SpaceId> = synced.spaces.iter().map(|synced| synced.space).collect();
+	assert_eq!(order, [household, family]);
+	assert!(
+		parcels(&mut families.gran, family, at).len() > held,
+		"the end came"
+	);
+	let waiting = families.gran.set_aside_in(family).expect("lists");
+	assert!(waiting.is_empty(), "the end counts: {waiting:?}");
 }
 
 /// A device that went on writing in a group while its person was kept out of a space has many
