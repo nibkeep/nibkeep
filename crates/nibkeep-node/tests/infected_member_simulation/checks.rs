@@ -513,16 +513,32 @@ impl Run {
 	/// that counts states it, unless a purge that counted there, now or at an earlier check,
 	/// took a version with that content, or a sealed blob, and never reads another for it.
 	/// What a purge took that is set aside comes back at a later sync
-	/// ([`Run::check_all_came`]).
+	/// ([`Run::check_all_came`]). So does what a purge of the infected device's took that came
+	/// in one sync with the infected one's end, as it may have come first.
 	fn check_contents(&mut self, device: usize, seen: &Seen) {
 		let name = NAMES[device];
 		let trip = self.facts.trip;
 		let judge = Judge::new(&self.trip, seen);
 		let purging =
 			|fact: &&Fact| !fact.purges.changes.is_empty() || !fact.purges.blobs.is_empty();
+		let held: BTreeSet<ChangeId> = (self.trip.facts.iter().enumerate())
+			.filter(|(place, _)| seen.held.contains(*place))
+			.map(|(_, fact)| fact.id)
+			.collect();
+		let before = (self.held_before.insert(device, held.clone())).unwrap_or_default();
+		let came = |id: &ChangeId| held.contains(id) && !before.contains(id);
+		let infected = self.keys[self.infected].id();
+		let came_with_the_end = |fact: &Fact| {
+			let ends = self.ended.get(&trip);
+			fact.author == infected
+				&& came(&fact.id)
+				&& ends.is_some_and(|ends| ends.iter().any(came))
+		};
 		self.purges_taken.extend(
 			(self.trip.facts.iter().enumerate())
-				.filter(|(place, fact)| purging(fact) && judge.counts(*place))
+				.filter(|(place, fact)| {
+					purging(fact) && (judge.counts(*place) || came_with_the_end(fact))
+				})
 				.map(|(_, fact)| (device, fact.id)),
 		);
 		let stated = self.stated_contents(|place, _| judge.counts(place));
