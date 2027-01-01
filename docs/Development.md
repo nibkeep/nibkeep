@@ -151,6 +151,9 @@ Windows breaks what a program for Linux or macOS takes for granted. Each line is
 - **A file that a program has open is neither replaced nor deleted,** nor a folder renamed with one in it, so what fails for that is tried again: `nibkeep-node rename::a_folder_waits_for_the_program_that_holds_a_file_in_it`, `nibkeep-node place_in_step::a_file_that_a_program_keeps_open_waits_until_it_is_closed_or_a_day_is_over`, `nibkeep-node place_saves_unasked::a_file_that_a_program_writes_is_kept_once_it_is_closed`.
 - **A rename replaces a file that is there,** and a path longer than 260 characters needs another form: `nibkeep-drives rename::a_long_path_and_other_case_are_renamed_and_nothing_is_replaced`, `nibkeep-cli folders::a_clone_reads_its_long_paths_where_it_is_then`.
 - **A canonical path begins with `\\?\`,** which Windows' own tools do not read: `nibkeep-node at_login::canonical_paths_are_written_as_windows_tools_write_them`.
+- **A backslash parts folders,** so Git takes `\\server\share` in a clone's address for a folder on another computer, which Windows then signs in to: `nibkeep-node place_git::addresses_that_could_make_git_run_anything_but_a_clone_are_refused`.
+- **A file has no number in what Rust says of it,** as it has on Unix, so one put in another's place is told from it by what Windows says of the open file: `nibkeep-drives number::an_open_file_is_told_from_the_one_that_took_its_place`, `nibkeep-node walk::a_file_put_in_another_s_place_is_neither_read_nor_taken_for_it`.
+- **An empty file on demand is there always,** as nothing of it could be fetched: `nibkeep-drives cloud::an_empty_file_is_never_away`, `nibkeep-node place_on_demand::an_empty_file_is_on_the_disk_whatever_was_there_before`.
 - **A drive's letter says nothing of what is behind it:** another drive tomorrow, a share, or none: `nibkeep-node place::a_drive_that_is_not_there_is_not_taken_for_a_network_drive`, `nibkeep-node place::a_share_is_a_network_drive`.
 
 ## Fuzzing
