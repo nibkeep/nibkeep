@@ -16,12 +16,14 @@ use nibkeep_node::{
 use nibkeep_testkit::{TestRng, assert_empty};
 
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD, new_folder, scratch, write_at};
-use crate::common::{self, now};
+use crate::common::{self, no_bursts, now};
 
 /// Devices with copies of one folder, of which these are live.
 fn live(name: &str, count: usize, live: &[usize], files: &[(&str, &[u8])]) -> Devices {
 	let mut devices = Devices::new(name, count, files);
 	for &device in live {
+		// Another program opens it too, in some tests.
+		devices.libraries[device].set_ticks(&no_bursts());
 		set_live(&mut devices, device);
 	}
 	devices.sync_all();
