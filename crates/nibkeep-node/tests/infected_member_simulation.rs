@@ -170,10 +170,8 @@ struct Run {
 	could_read: BTreeSet<(usize, Hash)>,
 	/// Which device read which of them at any check.
 	read_once: BTreeSet<(usize, Hash)>,
-	/// The purges that counted on each device at one of its checks, or may have between two.
+	/// The purges that counted on each device at one of its checks.
 	purges_taken: BTreeSet<(usize, ChangeId)>,
-	/// The changes of the shared space that each device held when it was last checked.
-	held_before: BTreeMap<usize, BTreeSet<ChangeId>>,
 	/// The wrapped keys of sealed blobs that any device had at a check.
 	blob_keys: Vec<(Hash, WrappedBlobKey)>,
 	/// The honest devices that held the end of the infected one at their last check.
@@ -252,7 +250,6 @@ impl Run {
 			could_read: BTreeSet::new(),
 			read_once: BTreeSet::new(),
 			purges_taken: BTreeSet::new(),
-			held_before: BTreeMap::new(),
 			blob_keys: Vec::new(),
 			knew_the_end: BTreeSet::new(),
 			had_keys: BTreeSet::new(),

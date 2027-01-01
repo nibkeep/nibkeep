@@ -380,6 +380,45 @@ fn a_revoked_phones_purge_is_undone_where_it_arrived_first() {
 	assert!(report.spaces[0].problems.is_empty(), "{report:?}");
 }
 
+/// Devices that get the purge and the revocation in one sync get the revocation first, whether
+/// they ask for the sync or answer it, so nothing that they hold goes, not even until the next.
+#[test]
+fn a_revoked_phones_purge_destroys_nothing_where_the_revocation_comes_with_it() {
+	let names = ["desk", "phone", "tablet", "netbook"];
+	let netbook = TABLET + 1;
+	let mut devices = Devices::new("purge behind its revocation", &names);
+	devices.add(LAPTOP, "Keep me");
+	for device in [DESK, PHONE, TABLET, netbook] {
+		devices.synced(device, LAPTOP);
+	}
+	let at = devices.tick();
+	let phone = &mut devices.libraries[PHONE];
+	let personal = phone.personal_space();
+	let book = (phone.entities(personal, Some(&devices.book))).expect("lists")[0].id;
+	phone
+		.purge(personal, book, &fields::NAME, None, at, &mut devices.rng)
+		.expect("purges");
+	devices.synced(PHONE, DESK);
+	// The laptop wrote more than the phone before it revoked it, so its revocation is deeper in
+	// the log than the purge, which the laptop gets from the desk afterwards.
+	devices.add(LAPTOP, "Another");
+	devices.add(LAPTOP, "A third");
+	devices.revoke(LAPTOP, "phone");
+	devices.synced(DESK, LAPTOP);
+	devices.synced(TABLET, LAPTOP);
+	devices.synced(LAPTOP, netbook);
+	for device in [TABLET, netbook] {
+		let mut books = devices.books(device);
+		books.sort();
+		assert_eq!(
+			books,
+			["A third", "Another", "Keep me"],
+			"{}",
+			names[device - 1]
+		);
+	}
+}
+
 /// The content of a file, as a device reads it from its own copy, if it has one.
 fn content_on(devices: &Devices, device: usize, file: EntityId) -> Option<Vec<u8>> {
 	let library = &devices.libraries[device];
