@@ -10,6 +10,14 @@ Continuous integration takes the latest stable Rust, so after a release its form
 
 Each crate's integration tests build into one program, `tests/main.rs`, in which each file of `tests/` is a module, so that the debug information of the crate and its dependencies is linked once, not once for each file. A new file there needs its `mod` line, which a test checks. A test's name starts with its file's, so `cargo test -p nibkeep-node --test tests -- spaces::` runs the tests of `spaces.rs`. A file whose tests change something for the whole process that the crate's other tests must not see, such as the default keystore or the program's name, is a program of its own, a `[[test]]` in the crate's `Cargo.toml`. As the tests of every file run at once, a test's folders take names that no other test of the program takes.
 
+To run many tests, take [cargo-nextest](https://nexte.st), which runs each in a process of its own, and the profile `checked`, which optimizes them and keeps the checks of a debug build:
+
+```sh
+cargo nextest run --workspace --all-features --cargo-profile checked
+```
+
+`cargo test` runs a crate's tests at once in one process, where those that sync or open many libraries wait for each other most of the time. Building with `checked` takes longer, so for a few tests `cargo test` is done sooner. Nextest runs no examples of the documentation: `cargo test --workspace --all-features --doc` does. Each test then has a folder of its own, named by a hash, in `target/tmp`. `.config/nextest.toml` holds what some tests need.
+
 `cargo install --locked --path apps/nib` installs `nib` and, beside it, `nibsync`, which syncs the libraries turned on with `nib sync --at-login on` ([technical design](Technical-design.md#106-syncing-from-login)).
 
 `NIBKEEP_STATE` names another folder for its list than this computer's folder of NibKeep's state; it keeps `nib` and `nibsync` from the person's login entry, which would not serve that list, as `NIBKEEP_NO_LOGIN_ENTRY` does alone. `NIBKEEP_NO_KEYSTORE` keeps `nib` and `nibsync` from the computer's keystore, as tests run them. `NIBKEEP_CEILING` names a folder in which and above which `nib` looks for no library, as Git's `GIT_CEILING_DIRECTORIES` does, so that a test never finds yours.
@@ -60,7 +68,7 @@ podman stop pebble
 
 Windows shows no prompt for the administrator's consent to a program that a scheduled task started, so `nib sync --at-login on` there asks for the firewall's rule in vain; try it from a terminal in the person's session.
 
-`scripts/test-on-device.py` runs `cargo test` for another device, as the runner that copies each test executable there, runs it, and removes it. It takes the arguments of `cargo test`: `-p nibkeep-store -- blobs` runs the tests of one crate whose names contain `blobs`, and `--release` builds optimized tests.
+`scripts/test-on-device.py` runs `cargo test` for another device, as the runner that copies each test executable there, runs it, and removes it. It takes the arguments of `cargo test`: `-p nibkeep-store -- blobs` runs the tests of one crate whose names contain `blobs`. It builds with the profile `checked`, unless `--release` or `--profile` names another. On Android and over SSH, each test runs in a process of its own, as many at once as the device has processors, or as `-- --test-threads N` says. On an iPhone, where a test executable is an app, a crate's tests share one process.
 
 On an Android phone, connected by USB or by wireless debugging, the tests are by default those of the crates meant for phones. You need Linux or macOS, the target (`rustup target add aarch64-linux-android`), `adb`, and the [Android NDK](https://developer.android.com/ndk/downloads):
 

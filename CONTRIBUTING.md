@@ -44,15 +44,15 @@ You need a current stable [Rust](https://rustup.rs/) toolchain and a C compiler.
 
 4. Commit with [your sign-off](#signing-off-your-commits), push the branch to your fork, and open a pull request. Say what the change is for, and how you tested it. One pull request does one thing.
 
-The whole test suite takes half an hour or more, so leave it to continuous integration. That runs it on Linux and Windows for every pull request, which takes an hour or two, but skips it where only documents or scripts changed. Someone has to approve the first run for a new contributor. To run most of what it checks yourself:
+Leave the whole test suite to continuous integration. That runs it on Linux and Windows for every pull request, but skips it where only documents or scripts changed. Someone has to approve the first run for a new contributor. To run most of what it checks yourself:
 
 ```sh
-cargo test --workspace --all-features
+cargo nextest run --workspace --all-features --cargo-profile checked
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps
 cargo deny check
 ```
 
-In PowerShell, set `$env:RUSTDOCFLAGS = "-D warnings"` before `cargo doc`. `cargo deny` is installed with `cargo install --locked cargo-deny`. The rest, such as the fuzz targets and the builds for phones, is in [`ci.yml`](.github/workflows/ci.yml).
+In PowerShell, set `$env:RUSTDOCFLAGS = "-D warnings"` before `cargo doc`. `cargo nextest` and `cargo deny` are installed with `cargo install --locked cargo-nextest cargo-deny`. The rest, such as the fuzz targets and the builds for phones, is in [`ci.yml`](.github/workflows/ci.yml).
 
 What cargo starts inside the repository's folder never opens a NibKeep library of your own. The other tests, trying a build by hand, benchmarks and the book are in [Development](docs/Development.md).
 

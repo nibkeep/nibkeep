@@ -22,7 +22,7 @@ For each change:
 3. Run the checks that the change can affect. For a small change these are the first two and `cargo test -p CRATE --all-features` for each crate changed, as continuous integration runs most of the others. For a step of the plan, run every one that your system can:
    - `cargo fmt --all --check`
    - `cargo clippy --workspace --all-targets --all-features -- -D warnings -W clippy::pedantic`
-   - `cargo test --workspace --all-features --no-fail-fast` (without `--no-fail-fast`, one failing crate hides the failures of the others)
+   - `cargo nextest run --workspace --all-features --cargo-profile checked`, and `cargo test --workspace --all-features --doc` for the examples in the documentation
    - `RUSTDOCFLAGS='-D warnings' cargo doc --workspace --all-features --no-deps`
    - The Android check, with `PHONE_CRATES` taken from `.github/workflows/ci.yml` and `ANDROID_NDK_HOME` pointing to the Android NDK:
 
