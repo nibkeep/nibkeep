@@ -1834,8 +1834,9 @@ pub struct Until {
 	/// their next message, as its endpoint closes their connections. Stopped before, it
 	/// lets go so too.
 	pub end: Instant,
-	/// How long it waits for another replica, if it finds none and reaches no mailbox: it
-	/// lets go then, once it tried each mailbox, and each replica that states addresses.
+	/// How long it waits for another replica from when its endpoint started, if it finds none
+	/// and reaches no mailbox: it lets go then, once it tried each mailbox, and each replica
+	/// that states addresses.
 	pub alone: Duration,
 	/// How long it waits, once it synced with each replica it found, and tried those that
 	/// state addresses and its mailboxes, for another to appear or a change to come: it
@@ -2602,8 +2603,6 @@ struct State {
 	answers: Answers,
 	/// How its endpoint stands with the relay that the replica states.
 	relay: RelayWatch,
-	/// When it took the role.
-	began: Instant,
 	/// The replicas, by endpoint, that a sync with ended since it took the role, whatever
 	/// it did, but for those not reached at the addresses that they state.
 	tried: BTreeSet<[u8; 32]>,
@@ -2879,7 +2878,6 @@ impl Holding<'_> {
 			repair_waits: BTreeSet::new(),
 			answers: Answers::default(),
 			relay: RelayWatch::default(),
-			began: Instant::now(),
 			tried: BTreeSet::new(),
 			reached: None,
 			last: Instant::now(),
@@ -2977,11 +2975,13 @@ impl State {
 		if now >= until.end {
 			return Some(HeldUntil::Ended);
 		}
+		// It looked for nobody before its endpoint started, which may take long on a phone.
+		let taken = self.holder.taken?;
 		if !self.idle() || self.connecting || !self.asks.is_empty() || self.holder.awaits() {
 			return None;
 		}
 		if self.holder.present.is_empty() && self.reached.is_none() {
-			return (now >= self.began + until.alone).then_some(HeldUntil::Alone);
+			return (now >= taken + until.alone).then_some(HeldUntil::Alone);
 		}
 		// One that appeared is connected to after its wait, and a change that came is
 		// passed on once the changes are quiet.
