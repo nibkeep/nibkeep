@@ -590,7 +590,11 @@ impl Run {
 				("purges a title", done.map(|_| ()).or(Ok(())))
 			}
 			_ => {
-				self.save_a_version(at);
+				self.save_a_version(at, |content| {
+					let start = usize::try_from(at / 1_000).expect("small") % (content.len() - 200);
+					let text = noise(&format!("saved at {at}"), 200);
+					content[start..start + 200].copy_from_slice(&text);
+				});
 				return;
 			}
 		};
@@ -605,8 +609,8 @@ impl Run {
 		self.check_device(device);
 	}
 
-	/// Ada's laptop saves a version of the file.
-	fn save_a_version(&mut self, at: u64) {
+	/// Ada's laptop saves a version of the file, with this edit.
+	fn save_a_version(&mut self, at: u64, edit: impl FnOnce(&mut Vec<u8>)) {
 		let trip = self.facts.trip;
 		let mut rng = TestRng::new(&format!("{} saves at {at}", self.seed));
 		let library = &mut self.devices[LAPTOP];
@@ -620,8 +624,7 @@ impl Run {
 		}
 		let checkout = self.checkout.as_ref().expect("checked out");
 		let mut content = std::fs::read(&checkout.path).expect("reads");
-		let start = usize::try_from(at / 1_000).expect("small") % (content.len() - 200);
-		content[start..start + 200].copy_from_slice(&noise(&format!("saved at {at}"), 200));
+		edit(&mut content);
 		std::fs::write(&checkout.path, &content).expect("edits");
 		date(&checkout.path, at);
 		// The infected device may have stated a version since, which this one then replaces.
@@ -1006,9 +1009,22 @@ impl Run {
 		all
 	}
 
-	/// The honest devices sync until they hold the same, and agree.
+	/// The honest devices sync, one saves a version, and they sync until they hold the same,
+	/// and agree.
 	fn finish(&mut self) {
 		let honest = self.honest();
+		// Once the others know of the end, a version that is new throughout is saved, which takes
+		// a blob of its own, where a small edit goes in its change. So every run comes to the key
+		// of a blob that was wrapped after the end, whatever its steps were.
+		for device in &honest {
+			if *device != LAPTOP {
+				self.honest_sync(LAPTOP, *device);
+			}
+		}
+		let at = self.tick();
+		self.save_a_version(at, |content| {
+			*content = noise(&format!("saved at {at}"), 5_000);
+		});
 		let mut shared = Vec::new();
 		let mut were_alike = false;
 		// A device may write a change once it synced, such as a pack in place of what it lost.
