@@ -515,13 +515,22 @@ impl<'a> Members<'a> {
 	}
 
 	/// The seniority of fact `at`'s author's member. While whose key it is is undecided, it is
-	/// that of the member whom it was listed for: so nobody puts somebody after them by listing
-	/// their key again.
+	/// that of the member whom the latest counting listing that it builds on names, or, with
+	/// none, of the one whom its listings name for when someone became an admin. So a listing
+	/// that may not count yet puts nobody before others, nor after them.
 	pub(super) fn seniority_of_author(&self, at: usize, labels: &[Label]) -> Seniority {
 		let who = self.who(at, labels);
-		let listed_for = self.authors[at].filter(|_| who.most.is_some());
+		let listed_for = || {
+			let key = &self.facts[at].author;
+			let counting = (self.ancestors[at].iter().rev()).find(|&&listing| {
+				labels[listing] == Label::Counts && self.facts[listing].lists(key)
+			});
+			(counting.and_then(|&listing| self.facts[listing].owner_of(key)))
+				.or(self.authors[at])
+				.filter(|_| who.most.is_some())
+		};
 		who.member()
-			.or(listed_for)
+			.or_else(listed_for)
 			.map_or((true, None), |member| self.seniority(member))
 	}
 

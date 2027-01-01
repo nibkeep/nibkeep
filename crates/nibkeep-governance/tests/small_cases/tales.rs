@@ -421,8 +421,8 @@ fn a_key_listed_again_for_its_member_keeps_nothing_waiting() {
 
 /// A person in the space by two records, one of them an admin's that was made for them, who
 /// lists a device from the one on the other: who comes first among the admins is told by the
-/// record that the device is on, and while that is undecided, nobody takes it for either. So
-/// a removal stands, whenever what the device writes was made.
+/// record that the device is on, and while that is undecided, by the listing that counts. So a
+/// removal stands, whenever what the device writes was made.
 #[test]
 fn a_device_between_two_records_of_a_person_undoes_no_removal() {
 	let (founder, partner, sister) = (Person::Founder, Person::Partner, Person::Sister);
@@ -457,6 +457,97 @@ fn a_device_between_two_records_of_a_person_undoes_no_removal() {
 		],
 	}
 	.it_counts(&group, 0, &[1, 2]);
+}
+
+/// Such a person's lost device, which lists itself on the senior record, and writes what has
+/// its own revocation wait for it: it comes before nobody by that listing, as the listing ends
+/// with it. So the revocation stands, and nothing that the device wrote counts beside it.
+#[test]
+fn a_lost_device_comes_before_nobody_by_listing_itself_again() {
+	let (founder, partner, sister) = (Person::Founder, Person::Partner, Person::Sister);
+	let mut group = groups::history();
+	group.changes.truncate(2);
+	for (author, act) in [
+		(Key::Sisters, Act::List(Key::SistersNew, sister)),
+		(Key::Partners, Act::Group(GroupAct::Agree)),
+	] {
+		let below = group.all();
+		group.changes.push(Change { author, act, below });
+	}
+	let (lost, own) = (Key::SistersNew, Key::Sisters);
+	let revokes = (own, Act::Revoke(lost), [].as_slice());
+	let lists = (lost, Act::List(lost, founder), [].as_slice());
+	let (lowers_own, lowers_senior) = (
+		Act::Give(sister, Role::None),
+		Act::Give(founder, Role::None),
+	);
+	let keeps_out = Act::Group(GroupAct::KeepOut(own, true));
+	for (name, added) in [
+		(
+			"another admin's removal, beside what the revocation waits for",
+			vec![
+				revokes,
+				lists,
+				(lost, Act::Give(partner, Role::None), &[1]),
+				(lost, lowers_own, &[]),
+				(lost, lowers_senior, &[3]),
+				(lost, keeps_out, &[4]),
+			],
+		),
+		(
+			"what the revocation waits for alone",
+			vec![
+				revokes,
+				lists,
+				(lost, lowers_own, &[1]),
+				(lost, lowers_senior, &[2]),
+				(lost, keeps_out, &[3]),
+			],
+		),
+	] {
+		println!("{name}");
+		let others: Vec<usize> = (1..added.len()).collect();
+		let tale = Tale {
+			beginning: vec![
+				(Key::Desktop, Act::Found { members: true }),
+				(Key::Desktop, Act::Group(GroupAct::Add(Role::Editor))),
+				(Key::Desktop, Act::Group(GroupAct::Anchor(3))),
+				(Key::Desktop, Act::Invite(Key::Partners, Role::Admin)),
+				(Key::Desktop, Act::Invite(own, Role::Admin)),
+				(Key::Desktop, Act::Group(GroupAct::MakeFor(own, founder))),
+				(own, Act::List(lost, sister)),
+			],
+			added,
+		};
+		for &other in &others {
+			tale.first_ends_second(&group, (0, other), &others);
+		}
+	}
+}
+
+/// A junior admin's device lists the senior one's key on the junior's record, by a listing that
+/// hangs on a revocation which the junior holds back: the senior one still comes first, by the
+/// listing that counts, so the junior's removal stands. Here any device lists any key; in a
+/// space, the key itself signs whose it is, so it must have been on both records.
+#[test]
+fn nobody_puts_an_admin_after_them_by_listing_the_admins_key_again() {
+	let (partner, sister) = (Person::Partner, Person::Sister);
+	Tale {
+		beginning: vec![
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::Invite(Key::Sisters, Role::Viewer)),
+			(Key::Desktop, Act::Invite(Key::Partners, Role::Admin)),
+			(Key::Desktop, Act::Give(sister, Role::Admin)),
+			(Key::Sisters, Act::List(Key::SistersNew, sister)),
+		],
+		added: vec![
+			(Key::SistersNew, Act::List(Key::Partners, sister), &[]),
+			(Key::Partners, Act::Give(sister, Role::None), &[0]),
+			(Key::Sisters, Act::Give(partner, Role::None), &[]),
+			(Key::Sisters, Act::Revoke(Key::SistersNew), &[]),
+		],
+	}
+	.first_ends_second(&groups::history(), (1, 2), &[0, 3]);
 }
 
 /// A lost device of a member who is in a group in the space too, and which writes what leaves
