@@ -803,11 +803,10 @@ impl StoredLog {
 	/// that it covers nor new text made for one.
 	fn holds_more(&self, pack: &PackOf) -> Result<bool, StoreError> {
 		let (copies, mut left) = (self.copies_of_pack(&pack.content, None)?, MOST_PROVEN);
-		let Some((mut reader, _)) = self.open_copy(&pack.content, copies, (false, &mut left))?
-		else {
+		let Some(mut copy) = self.open_copy(&pack.content, copies, (false, &mut left))? else {
 			return Ok(false);
 		};
-		let Ok(Some(held)) = Pack::read(&mut reader) else {
+		let Ok(Some(held)) = Pack::read(&mut copy.reader) else {
 			return Ok(false);
 		};
 		let (covered, _) = self.covered(pack)?;

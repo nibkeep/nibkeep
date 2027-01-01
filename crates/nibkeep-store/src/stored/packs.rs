@@ -17,7 +17,7 @@ use nibkeep_std::{CHECKOUT, CONTENT, HOLDS, ORIGIN, PACK};
 use nibkeep_versions::{Added, Base, Pack, Packing, Recipe, RecipeReader};
 
 use super::purges::Going;
-use super::versions::{ContentReader, MOST_PROVEN, Text, With, stated_length};
+use super::versions::{ContentReader, Copied, MOST_PROVEN, Text, With, stated_length};
 use super::{OpenedCheck, StoredLog};
 use crate::StoreError;
 use crate::blobs::{HeldBlob, Written};
@@ -959,12 +959,15 @@ impl StoredLog {
 		let others = copies.len() == 1
 			&& (self.is_in_packs(content, &mut left)?
 				|| !self.stated_recipes(content, None, keys)?.is_empty());
-		if let Some((reader, _)) = self.open_copy(content, copies, (others, &mut left))? {
-			return Ok(Some(ContentReader::Blob(Box::new(reader))));
+		let copy = self.open_copy(content, copies, (others, &mut left))?;
+		let is_proven = copy.as_ref().is_some_and(|copy| copy.is_proven);
+		let blob = copy.map(|copy| ContentReader::Blob(Box::new(copy.reader)));
+		if is_proven {
+			return Ok(blob);
 		}
 		match self.open_content(content, keys) {
 			Ok(reader) => Ok(Some(reader)),
-			Err(StoreError::MissingBlob | StoreError::DamagedBlob) => Ok(None),
+			Err(StoreError::MissingBlob | StoreError::DamagedBlob) => Ok(blob),
 			Err(error) => Err(error),
 		}
 	}
@@ -991,7 +994,7 @@ impl StoredLog {
 		left: &mut u64,
 	) -> Result<Option<RecipeReader<BlobReader<HeldBlob>>>, StoreError> {
 		let copies = self.copies_of_pack(pack, read_back)?;
-		let Some((mut reader, _)) = self.open_copy(pack, copies, (false, left))? else {
+		let Some(Copied { mut reader, .. }) = self.open_copy(pack, copies, (false, left))? else {
 			return Ok(None);
 		};
 		let Ok(Some(read)) = Pack::read(&mut reader) else {
@@ -1343,13 +1346,13 @@ impl StoredLog {
 					let copies = self.copies_of_pack(&pack.content, Some(sealed))?;
 					self.open_copy(&pack.content, copies, (false, &mut 0))
 				};
-				let (Some((one, size)), Some((other, _))) = (read()?, read()?) else {
+				let (Some(one), Some(other)) = (read()?, read()?) else {
 					return Ok(Some(TakenIn::AsBefore));
 				};
-				if size > most {
+				if one.size > most {
 					return Ok(Some(TakenIn::AsBefore));
 				}
-				match self.come_back(&covered, [one, other], (own, keys), stop)? {
+				match self.come_back(&covered, [one.reader, other.reader], (own, keys), stop)? {
 					Some(versions) => versions,
 					None => return Ok(None),
 				}

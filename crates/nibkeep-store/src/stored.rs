@@ -2455,7 +2455,7 @@ impl StoredLog {
 			.map(|copy| (copy.sealed, &copy.key))
 			.collect();
 		let opened = self.open_first(content, &copies, (false, &mut { MOST_PROVEN }));
-		let opened = opened.map(|(reader, _)| reader);
+		let opened = opened.map(|copy| copy.reader);
 		opened.map_err(|failed| failed.map_or(StoreError::MissingBlob, blob_error))
 	}
 
