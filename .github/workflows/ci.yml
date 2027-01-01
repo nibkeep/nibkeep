@@ -64,6 +64,9 @@ jobs:
       # The tests' programs with all their debug information fill the Linux runner's
       # disk; line tables still say where a test failed.
       CARGO_PROFILE_CHECKED_DEBUG: line-tables-only
+      # Optimized lightly, as a runner builds our crates anew each time: full optimization
+      # takes longer to build than it saves in the tests.
+      CARGO_PROFILE_CHECKED_OPT_LEVEL: 1
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
