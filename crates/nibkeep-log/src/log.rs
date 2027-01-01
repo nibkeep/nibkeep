@@ -1943,8 +1943,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 
 	/// What a purge of `changes`, which assert these ordinary statements, names besides them:
 	/// of each that is a purge, which states one of the statements again, the change that it
-	/// states it from, and each other purge of that change that it took over. So the statement
-	/// stays purged where that earlier purge counts no more, and what it purged is there again.
+	/// states it from, and each other purge of that change that it took over, whether that purged
+	/// it itself or by a purge of its own. So the statement stays purged where an earlier purge
+	/// counts no more, and what it purged is there again.
 	fn purged_before(
 		&self,
 		changes: &BTreeSet<ChangeId>,
@@ -1964,28 +1965,40 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				continue;
 			};
 			let sources: BTreeSet<ChangeId> = (payload.restated.iter())
-				.filter(|(source, part)| {
-					purged.contains(source) && asserts_any(&part.operations, statements)
-				})
+				.filter(|(_, part)| asserts_any(&part.operations, statements))
 				.map(|(source, _)| *source)
 				.collect();
-			// Purges that this one purged, which had purged one of the sources in turn.
-			let mut next: Vec<ChangeId> = purged.iter().copied().collect();
-			let mut seen = BTreeSet::new();
-			while let Some(earlier) = next.pop() {
-				if !seen.insert(earlier) {
-					continue;
-				}
-				let Some(earlier_change) = self.read(self.history.change(earlier))? else {
-					continue;
-				};
-				let its = &earlier_change.purges().changes;
-				if its.iter().any(|purged| sources.contains(purged)) {
-					before.insert(earlier);
-				}
-				next.extend(its.iter().copied());
+			if sources.is_empty() {
+				continue;
 			}
-			before.extend(sources);
+			// All that this one purged, and what the purges among them had purged in turn: one by
+			// version 0.5.0 or earlier named the last purge alone, and not the source.
+			let mut next: Vec<ChangeId> = purged.iter().copied().collect();
+			let mut taken: BTreeMap<ChangeId, BTreeSet<ChangeId>> = BTreeMap::new();
+			while let Some(earlier) = next.pop() {
+				if taken.contains_key(&earlier) {
+					continue;
+				}
+				let its = (self.read(self.history.change(earlier))?)
+					.map_or_else(BTreeSet::new, |change| change.purges().changes.clone());
+				next.extend(its.iter().copied());
+				taken.insert(earlier, its);
+			}
+			// Of these, the sources, and every purge that led to one.
+			let mut named: BTreeSet<ChangeId> = (sources.into_iter())
+				.filter(|source| taken.contains_key(source))
+				.collect();
+			loop {
+				let leading: Vec<ChangeId> = (taken.iter())
+					.filter(|(earlier, its)| !named.contains(earlier) && !its.is_disjoint(&named))
+					.map(|(earlier, _)| *earlier)
+					.collect();
+				if leading.is_empty() {
+					break;
+				}
+				named.extend(leading);
+			}
+			before.extend(named);
 		}
 		Ok(before)
 	}
@@ -3483,10 +3496,19 @@ impl Purging {
 		rest
 	}
 
-	/// Whether it can take in another, as they seal no statement under two record keys.
+	/// Whether it can take in another, as they seal no statement under two record keys, nor one
+	/// of the same change in two ways, of which the record key may open one alone.
 	fn may_take(&self, other: &Self) -> bool {
-		(other.record_keys.iter())
-			.all(|(id, key)| self.record_keys.get(id).is_none_or(|known| known == key))
+		let same_keys = (other.record_keys.iter())
+			.all(|(id, key)| self.record_keys.get(id).is_none_or(|known| known == key));
+		let mut parts = other.payload.restated.iter();
+		same_keys
+			&& parts.all(|(source, part)| {
+				(self.payload.restated.get(source)).is_none_or(|own| {
+					(part.sealed.iter())
+						.all(|(id, sealed)| own.sealed.get(id).is_none_or(|known| known == sealed))
+				})
+			})
 	}
 
 	/// Takes in what another purges and states again.

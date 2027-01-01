@@ -224,7 +224,7 @@ The keys only claim to be of that content (section 6), so a replica first reads 
 - every other that asserted it too, as devices that run one migration at once do ([Data model](model.md#12-migrations)), or that asserted another statement under its ID, as only a faulty replica does;
 - the purges that state it again.
 
-Where one of those is a purge, the new purge also names the change that the value was stated again from, and every other purge of that change that the earlier one purged in turn, although their payloads are gone. So the value stays purged if the earlier purge counts no more. Whatever else the earlier purge took from that change then stays purged too, until a change restores it, as nobody can state again what they cannot read.
+Where one of those is a purge, the new purge also names the change that the value was stated again from, and every other purge of that change that the earlier one purged in turn, whether that had purged it itself or through a purge of its own, although their payloads are gone. So the value stays purged if the earlier purge counts no more. Whatever else the earlier purge took from that change then stays purged too, until a change restores it, as nobody can state again what they cannot read.
 
 A value that a migration wrote is purged with the statements it was moved from, as its note names them, and theirs ([Data model](model.md#12-migrations)), so that no older shape keeps it.
 
