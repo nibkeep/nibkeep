@@ -1,7 +1,7 @@
 //! Fetching a file that other devices hold, as it opens: from a device that serves, and
 //! what the person is told where none gives it.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -13,6 +13,7 @@ use nibkeep_node::{
 	Closed, DeviceRole, Drive, Holding, Joining, Library, NetworkOptions, NewDevice, NewLibrary,
 	NewProtection, Pace, PairingCode, Role, Showing,
 };
+use nibkeep_testkit::free_port;
 use serde_json::{Value as Json, json};
 
 use crate::{ask, folder, made, turn};
@@ -118,14 +119,6 @@ fn fetching_a_file_that_is_here_writes_it_and_one_that_no_device_holds_is_not_he
 	);
 	assert_eq!(ask(&json!({"op": "clear_opened"}))["kind"], "request");
 	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
-}
-
-/// A UDP port that is free now, on this computer.
-fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// Holds the sync role of a replica until `stop` is set, as `nib sync --serve` does on its

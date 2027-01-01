@@ -23,13 +23,12 @@ use nibkeep_node::{
 };
 use nibkeep_relay::mailbox::Settings;
 use nibkeep_relay::testing::{TestClock, mailboxes};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 use crate::common::copies::{DESK, Devices, LAPTOP};
 use crate::common::devices::bytes;
 use crate::common::holders::{
-	A_WHILE, Paired, Stops, Told, clock, free_port, hold, hold_for_a_while, paired, told,
-	wait_until,
+	A_WHILE, Paired, Stops, Told, clock, hold, hold_for_a_while, paired, told, wait_until,
 };
 use crate::common::{
 	forge, invite_member, now, own_key, own_record, pair_device, protection, sync_in_memory,

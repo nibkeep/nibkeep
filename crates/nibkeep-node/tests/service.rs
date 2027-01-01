@@ -19,7 +19,7 @@ use nibkeep_node::{
 	Background, BackgroundOptions, Closed, KeysError, Library, NetworkOptions, NewLibrary,
 	NewProtection, NodeError, PairingCode, PassphraseParams, Unlocker,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 /// What a key file holds, as `nib init --key-file` writes it.
 const KEY: &str = "4f1c0a5e9b2d7c3e8f6a1b0c9d2e3f4a5b6c7d8e9f0a1b2c3d4e5f6a7b8c9d0e";
@@ -37,13 +37,6 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 
 fn directory(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name)
-}
-
-fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 fn clock() -> u64 {
@@ -231,7 +224,10 @@ fn the_service_holds_the_role_and_syncs_both_ways() {
 		"{:?}",
 		running.told()
 	);
-	assert!(running.told().contains(&"holding".to_owned()));
+	// The library says so a moment before the service does.
+	wait_until("the service tells that it holds the role", || {
+		running.told().contains(&"holding".to_owned())
+	});
 
 	// A change on the desk reaches the NAS, and one made on the NAS, by another program,
 	// reaches the desk.

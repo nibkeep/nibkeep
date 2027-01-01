@@ -7,7 +7,7 @@
 
 mod common;
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Once};
@@ -27,7 +27,7 @@ use nibkeep_node::{
 	Background, BackgroundOptions, Closed, KEYSTORE_SERVICE, Library, NetworkOptions, NewLibrary,
 	NewProtection, NodeError, PairingCode, PassphraseParams, Unlocker,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 /// How long a test waits for what the service does.
 const PATIENCE: Duration = Duration::from_secs(30);
@@ -53,13 +53,6 @@ fn mock_keystore() {
 
 fn directory(name: &str) -> PathBuf {
 	nibkeep_testkit::empty_directory(env!("CARGO_TARGET_TMPDIR"), name)
-}
-
-fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// The clock of the holders.

@@ -9,7 +9,7 @@ use crate::common;
 
 use std::collections::BTreeSet;
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
@@ -22,7 +22,7 @@ use nibkeep_node::{
 	Address, Addresses, Behind, DeviceRole, Kept, MoveHistory, MoveSecrets, Needs, NewProtection,
 	PolicyEdit, Problem,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -512,14 +512,6 @@ fn run_holder(
 		&mut |_| {},
 	)
 	.expect("holds");
-}
-
-/// A UDP port that is free now, on this computer.
-fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 #[test]

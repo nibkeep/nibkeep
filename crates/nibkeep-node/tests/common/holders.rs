@@ -1,7 +1,7 @@
 //! A holder of the sync role, and the devices that call it, for the tests of whom it
 //! answers.
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,7 +12,7 @@ use nibkeep_node::{
 	Closed, Held, HeldUntil, Holding, Library, NetworkOptions, PairingCode, Role, Syncing, Until,
 };
 use nibkeep_sync::{SyncError, Synced};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 use super::{library, now, pair_with};
 
@@ -31,14 +31,6 @@ pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 /// The clock of the holders and the devices that call them.
 pub(crate) fn clock() -> u64 {
 	now() + 120_000
-}
-
-/// A UDP port that is free now, on this computer.
-pub(crate) fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// Sets a flag as it goes, so that a test that fails stops the holders it started.

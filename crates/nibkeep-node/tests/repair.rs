@@ -6,7 +6,7 @@
 //! [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 
 use std::fs;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
@@ -22,7 +22,7 @@ use nibkeep_node::{
 	Repaired, Role, Unlocker,
 };
 use nibkeep_store::log_path;
-use nibkeep_testkit::{TestRng, child};
+use nibkeep_testkit::{TestRng, child, free_port};
 
 /// Set in a child, to the directory of the library it opens.
 const CHILD: &str = "NIBKEEP_REPAIR_CHILD";
@@ -243,14 +243,6 @@ fn verifying_repairs_a_damaged_log_file_once_no_other_program_has_it_open() {
 	sync(&mut laptop, &mut desk, now() + 120_000);
 	assert_eq!(found(&desk, "Hedy"), 1);
 	assert!(desk.verify(now() + 130_000).expect("verifies").is_sound());
-}
-
-/// A UDP port that is free now, on this computer.
-fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// Holds the role of `closed` until `stop` is set, on `port`, with the other replica at

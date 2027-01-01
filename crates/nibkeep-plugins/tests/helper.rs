@@ -303,9 +303,27 @@ fn main() {
 		);
 		return;
 	}
-	for (name, test) in tests {
-		println!("test helper::{name} ...");
-		test();
+	// As the harness does, for `cargo nextest` and scripts/test-on-device.py, which list the
+	// tests and run each in a process of its own.
+	let args: Vec<String> = env::args().skip(1).collect();
+	if args.iter().any(|arg| arg == "--list") {
+		if !args.iter().any(|arg| arg == "--ignored") {
+			for (name, _) in tests {
+				println!("helper::{name}: test");
+			}
+		}
+		return;
 	}
-	println!("helper: {} tests passed", tests.len());
+	let exact = args.iter().any(|arg| arg == "--exact");
+	let mut passed = 0;
+	for (name, test) in tests {
+		let name = format!("helper::{name}");
+		if exact && !args.contains(&name) {
+			continue;
+		}
+		println!("test {name} ...");
+		test();
+		passed += 1;
+	}
+	println!("test result: ok. {passed} passed; 0 failed; 0 ignored");
 }
