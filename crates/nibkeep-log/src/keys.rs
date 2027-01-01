@@ -1,10 +1,10 @@
 //! The keys of a space: the space keys that encrypt changes, the secrets keys, the wrapped
 //! record keys of secret values, and the wrapped keys of blobs.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use nibkeep_base::cbor::{self, FromCbor, ToCbor, Value as Cbor};
-use nibkeep_base::{Hash, SpaceId, StatementId};
+use nibkeep_base::{ChangeId, Hash, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{Envelope, Key, Zeroizing};
 use zeroize::Zeroize;
@@ -36,6 +36,8 @@ pub struct SpaceKeys {
 	secrets: BTreeMap<u64, Key>,
 	/// The key new changes and blob keys are wrapped with, if not the newest.
 	writing: Option<u64>,
+	/// Which ends that key was chosen for, if the caller chooses it by them.
+	chosen_for: Option<BTreeSet<ChangeId>>,
 	/// The secrets key new secret values are sealed with, if not the one of the highest
 	/// number.
 	secrets_writing: Option<u64>,
@@ -49,6 +51,7 @@ impl SpaceKeys {
 			keys: BTreeMap::from([(epoch, key)]),
 			secrets: BTreeMap::new(),
 			writing: None,
+			chosen_for: None,
 			secrets_writing: None,
 		}
 	}
@@ -59,6 +62,34 @@ impl SpaceKeys {
 	/// which the numbers do not tell.
 	pub fn write_with(&mut self, epoch: Option<u64>) {
 		self.writing = epoch;
+	}
+
+	/// Says that the key to write with was chosen for these ends of replicas and recovery codes
+	/// ([`Log::ends`](crate::Log::ends)): for each, one that whoever it ended does not hold, or
+	/// the best there is where this replica can neither hold nor make such a key. From now on
+	/// the log seals nothing with it once it knows of other ends, and refuses with
+	/// [`LogError::OutdatedKey`](crate::LogError::OutdatedKey). Keys that nobody said this of are
+	/// taken as they are.
+	pub fn choose(&mut self, ends: BTreeSet<ChangeId>) {
+		self.chosen_for = Some(ends);
+	}
+
+	/// The same keys, to wrap a change that governs the space, which is wrapped with the first
+	/// key whichever was chosen. A change that gives a new key names in `remained` the ends that
+	/// its maker knew as it listed who gets the key: once the log knows of others, it refuses
+	/// the change with [`LogError::OutdatedKey`](crate::LogError::OutdatedKey), as whoever
+	/// they ended would hold the new key too.
+	#[must_use]
+	pub fn to_govern(&self, remained: Option<&BTreeSet<ChangeId>>) -> Self {
+		Self {
+			chosen_for: remained.cloned(),
+			..self.writing_with(0)
+		}
+	}
+
+	/// Whether the key to write with is taken as it is, or was chosen for these ends.
+	pub(crate) fn fits(&self, ends: &BTreeSet<ChangeId>) -> bool {
+		(self.chosen_for.as_ref()).is_none_or(|chosen| chosen == ends)
 	}
 
 	/// The same keys, wrapping new changes with the key of this number, if there is one.

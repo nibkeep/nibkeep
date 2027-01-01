@@ -121,14 +121,20 @@ fn set(
 }
 
 /// When the relay destroys what a mailbox holds, as its plan keeps nothing: `None` for one
-/// whose plan keeps what comes, or that holds nothing.
+/// whose plan keeps what comes, or that holds nothing. A recovery file counts, and so does what
+/// an order hides until its time comes, though neither counts as used.
 pub(super) fn empties(db: &Connection, mailbox: &[u8], wait: u32) -> rusqlite::Result<Option<u64>> {
 	let stopped: Option<u64> = db
-		.prepare_cached("SELECT stopped FROM mailboxes WHERE mailbox = ?1 AND used > 0")?
+		.prepare_cached("SELECT stopped FROM mailboxes WHERE mailbox = ?1")?
 		.query_row([mailbox], |row| row.get(0))
 		.optional()?
 		.flatten();
-	Ok(stopped.map(|stopped| destroys(stopped, wait)))
+	Ok(match stopped {
+		Some(stopped) if super::recovery::keeps(db, mailbox)? || orders::holds(db, mailbox)? => {
+			Some(destroys(stopped, wait))
+		}
+		_ => None,
+	})
 }
 
 /// Destroys what a mailbox holds whose plan keeps nothing since at least the relay's wait

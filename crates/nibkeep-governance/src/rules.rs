@@ -4,6 +4,7 @@
 //! and write what an AI agent may ([Log](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/log.md#8-which-changes-count)).
 //! The others are set aside: kept and passed on, but neither applied nor acted on.
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 
 use base64ct::{Base64UrlUnpadded, Encoding};
@@ -14,9 +15,10 @@ use nibkeep_time::Timestamp;
 
 use crate::{Anchor, Choice, GroupRef, Joining, Listing, RecoveryListing, RecoveryStatement};
 
+use groups::by_id;
 pub use groups::{Followed, Reach};
 use possible::never_counting;
-use roles::{Kept, Members, Touch, Verdict};
+use roles::{CodeHolds, Kept, Members, Touch, Verdict};
 pub use roles::{Role, Standing, View};
 
 mod claims;
@@ -51,7 +53,7 @@ pub trait Header {
 pub type KeyBytes = [u8; 32];
 
 /// What a governing change says that decides which changes count.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Fact {
 	/// The change.
 	id: ChangeId,
@@ -134,7 +136,7 @@ pub struct Fact {
 /// ([Identity](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/identity.md#11-recovery-codes)): the record and the owner
 /// that it names, and the code's record for that owner, which a counting change that it
 /// builds on must name.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 struct ByCode {
 	/// The record that it lists its author on.
 	record: EntityId,
@@ -678,7 +680,7 @@ impl Governance {
 				.filter(|fact| counting.contains(&fact.id) && reach.is_deciding(&fact.id))
 				.map(|fact| fact.id)
 				.collect();
-			reach.assume(deciding, following, &mut BTreeMap::new());
+			reach.assume(deciding, following);
 			Some(reach)
 		});
 		let Listings {
@@ -698,9 +700,9 @@ impl Governance {
 			governance.listed_in_groups = reach.listed_in_groups();
 		}
 		governance.view = ancestors.filter(|_| members).map(|ancestors| {
-			View::of(facts, ancestors, counting)
+			View::of(facts, by_id(facts, ancestors), counting)
 				.with_reach(space, reach)
-				.with_claims(facts, ancestors, counting)
+				.with_claims((space, facts), ancestors, counting)
 		});
 		if let Some(view) = &governance.view {
 			governance.listed.extend(view.listed_through_groups_now());
@@ -761,14 +763,13 @@ impl Governance {
 			.into_iter()
 			.map(|(key, listed)| (key, (through_code.contains(&key), listed)))
 			.collect();
-		let rank = |key: &KeyBytes| governance.added.get(key);
 		let authors: BTreeMap<ChangeId, &KeyBytes> =
 			facts.iter().map(|fact| (fact.id, &fact.author)).collect();
 		for (key, revocations) in &governance.revoked {
 			let outranked = |revocation: &ChangeId| {
 				authors
 					.get(revocation)
-					.is_some_and(|author| rank(author) > rank(key))
+					.is_some_and(|author| governance.added_before(key, author))
 			};
 			if revocations.iter().all(outranked) {
 				governance.may_revoke_back.insert(*key);
@@ -788,12 +789,13 @@ impl Governance {
 	/// Whether `first` was added before `second`, as decides which of two keys that revoke
 	/// each other stays: `first` was not listed through a recovery code and `second` was, or
 	/// else `first` was listed first. A revocation of `second` by `first` is then final, as
-	/// `second` cannot revoke `first` back and stay. False if a listing gave either no time.
+	/// `second` cannot revoke `first` back and stay. A key that no listing gave a time, as one
+	/// that a group alone lists, was added after each that one gave a time.
 	#[must_use]
 	pub fn added_before(&self, first: &KeyBytes, second: &KeyBytes) -> bool {
 		match (self.added.get(first), self.added.get(second)) {
 			(Some(first), Some(second)) => first < second,
-			_ => false,
+			(first, second) => first.is_some() && second.is_none(),
 		}
 	}
 
@@ -1092,29 +1094,34 @@ pub fn decide<E>(
 		}
 		_ => None,
 	};
-	// What each group's rules decide among the changes that the anchors name, found once.
-	let mut decided = BTreeMap::new();
-	if let Some((reach, following)) = &mut reach {
-		let deciding = reach.could_decide();
-		reach.assume(deciding, following, &mut decided);
-	}
 	// Those that could never count, in a space with members.
 	let never = ancestors.map_or_default(|ancestors| {
 		let in_groups = reach.as_ref().map(|(reach, _)| reach.in_groups());
 		never_counting((space, facts), ancestors, &ai_agents, in_groups)
 	});
+	let never_ids: BTreeSet<ChangeId> = never.iter().map(|&at| facts[at].id).collect();
+	if let Some((reach, following)) = &mut reach {
+		following.values().for_each(Followed::begin);
+		let could_decide = reach.could_decide();
+		let deciding = could_decide.difference(&never_ids).copied().collect();
+		reach.take(deciding, &never_ids, following);
+	}
 	// Once the rounds run out, fewer are taken each time, which ends, and those not taken are
 	// set aside: so those that count are always those taken.
 	let mut not_taken: BTreeSet<usize> = BTreeSet::new();
 	let attackers = attackers(facts, (&first_listed, &through_code), &mut had)?;
-	let (vouchers, code_attackers) = by_code(facts, &mut had)?;
-	// The changes before each that list its author: the facts come in their order.
+	let codes = Codes::of(facts, &mut had)?;
+	// The changes before each that list its author: the facts come in their order. In a space
+	// with members, only those that it builds on list anybody for it.
 	let listings: Vec<Vec<usize>> = facts
 		.iter()
 		.enumerate()
 		.map(|(index, fact)| {
 			(0..index)
-				.filter(|&earlier| facts[earlier].lists(&fact.author))
+				.filter(|&earlier| {
+					facts[earlier].lists(&fact.author)
+						&& ancestors.is_none_or(|ancestors| ancestors[index].contains(&earlier))
+				})
 				.collect()
 		})
 		.collect();
@@ -1126,6 +1133,7 @@ pub fn decide<E>(
 				(facts, ancestors),
 				&never,
 				(space, reach.as_ref().map(|(reach, _)| reach)),
+				&codes,
 			)
 		});
 		// Changes that would leave the space without a direct admin are set aside, one at a
@@ -1136,7 +1144,7 @@ pub fn decide<E>(
 				facts,
 				(&ai_agents, &refused),
 				(&listings, &attackers),
-				(&vouchers, &code_attackers),
+				&codes,
 				members.as_ref(),
 				|author| Order::of(author, &first_listed, &through_code),
 			);
@@ -1157,7 +1165,7 @@ pub fn decide<E>(
 		if let Some((reach, following)) = &mut reach
 			&& let Some(taken) = next_deciding(facts, reach, &counting, round, &mut not_taken)
 		{
-			reach.assume(taken, following, &mut decided);
+			reach.take(taken, &never_ids, following);
 			continue;
 		}
 		return Ok(counting);
@@ -1165,9 +1173,10 @@ pub fn decide<E>(
 }
 
 /// For each of `facts`, the revocations of its author that do not build on it, which set it
-/// aside; of two that revoke each other's authors, only the one by the key listed earlier,
-/// as `first_listed` says, unless that key was listed through a code, as `through_code` says,
-/// and the other's was not. `had(a, b)` says whether `a` is `b` or one of its ancestors.
+/// aside; of two that revoke each other's authors, only the one by the key that comes first,
+/// by when keys were listed, as `first_listed` says, and which were through a code, as
+/// `through_code` says ([`Order`]). `had(a, b)` says whether `a` is `b` or one of its
+/// ancestors.
 fn attackers<E>(
 	facts: &[Fact],
 	(first_listed, through_code): (
@@ -1192,8 +1201,9 @@ fn attackers<E>(
 			}
 		}
 	}
-	// Of two that revoke each other's authors, the one by the key listed through a code, or
-	// else the one by the key listed later, sets nothing aside: a device in hand beats a code.
+	// Of two that revoke each other's authors, the one by a key that the space's changes do not
+	// list, or else one listed through a code, or else the one listed later, sets nothing aside:
+	// a device in hand beats a code.
 	let mutual: Vec<(usize, usize)> = attackers
 		.iter()
 		.enumerate()
@@ -1201,50 +1211,84 @@ fn attackers<E>(
 		.filter(|&(index, by)| attackers[by].contains(&index))
 		.collect();
 	for (index, by) in mutual {
-		let seniority = |at: usize| {
-			let author = &facts[at].author;
-			(
-				through_code.contains(author),
-				first_listed.get(author).copied(),
-			)
-		};
-		if seniority(by) > seniority(index) {
+		let order = |at: usize| Order::of(&facts[at].author, first_listed, through_code);
+		if order(by) > order(index) {
 			attackers[index].remove(&by);
 		}
 	}
 	Ok(attackers)
 }
 
-/// For each of `facts` that lists its author by a recovery code: the facts before it that
+/// For each of some facts that lists its author by a recovery code: the facts before it that
 /// name the code and that it builds on, which vouch for it, and those that revoke the code
-/// without building on it, which set it aside. `had(a, b)` says whether `a` is `b` or one of
-/// its ancestors.
-#[expect(clippy::type_complexity, reason = "two lists, one for each fact")]
-fn by_code<E>(
-	facts: &[Fact],
-	had: &mut impl FnMut(ChangeId, ChangeId) -> Result<bool, E>,
-) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>), E> {
-	let mut vouchers: Vec<Vec<usize>> = vec![Vec::new(); facts.len()];
-	let mut code_attackers: Vec<Vec<usize>> = vec![Vec::new(); facts.len()];
-	for (index, fact) in facts.iter().enumerate() {
-		let Some(by_code) = fact.by_code else {
-			continue;
-		};
-		for (at, other) in facts.iter().enumerate() {
-			if at < index && other.codes.contains(&by_code.code) && had(other.id, fact.id)? {
-				vouchers[index].push(at);
-			}
-			if at != index
-				&& other
-					.code_revokes
-					.contains(&(by_code.code, by_code.recovery_key))
-				&& !had(fact.id, other.id)?
-			{
-				code_attackers[index].push(at);
+/// without building on it, by which it lists nobody.
+struct Codes {
+	vouchers: Vec<Vec<usize>>,
+	attackers: Vec<Vec<usize>>,
+}
+
+impl Codes {
+	/// Those of `facts`, where `had(a, b)` says whether `a` is `b` or one of its ancestors.
+	fn of<E>(
+		facts: &[Fact],
+		had: &mut impl FnMut(ChangeId, ChangeId) -> Result<bool, E>,
+	) -> Result<Self, E> {
+		let mut vouchers: Vec<Vec<usize>> = vec![Vec::new(); facts.len()];
+		let mut attackers: Vec<Vec<usize>> = vec![Vec::new(); facts.len()];
+		for (index, fact) in facts.iter().enumerate() {
+			let Some(by_code) = fact.by_code else {
+				continue;
+			};
+			for (at, other) in facts.iter().enumerate() {
+				if at < index && other.codes.contains(&by_code.code) && had(other.id, fact.id)? {
+					vouchers[index].push(at);
+				}
+				if at != index
+					&& other
+						.code_revokes
+						.contains(&(by_code.code, by_code.recovery_key))
+					&& !had(fact.id, other.id)?
+				{
+					attackers[index].push(at);
+				}
 			}
 		}
+		Ok(Self {
+			vouchers,
+			attackers,
+		})
 	}
-	Ok((vouchers, code_attackers))
+
+	/// Whether the code by which fact `at` lists its author lists them; [`CodeHolds::No`] for
+	/// one that lists its author by none.
+	fn holds(&self, at: usize, labels: &[Label]) -> CodeHolds {
+		let (vouchers, attackers) = (&self.vouchers[at], &self.attackers[at]);
+		let any = |of: &[usize], label: Label| of.iter().any(|&at| labels[at] == label);
+		if any(attackers, Label::Counts) {
+			CodeHolds::No
+		} else if any(vouchers, Label::Counts) {
+			if any(attackers, Label::Undecided) {
+				CodeHolds::Unless
+			} else {
+				CodeHolds::Yes
+			}
+		} else if any(vouchers, Label::Undecided) {
+			CodeHolds::Undecided
+		} else {
+			CodeHolds::No
+		}
+	}
+
+	/// The facts that would set fact `at` aside by revoking the code by which it lists its author:
+	/// none where one of `listings`, those that list the author for it, counts.
+	fn ending(&self, at: usize, labels: &[Label], listings: &[usize]) -> &[usize] {
+		let is_listed = listings.iter().any(|&at| labels[at] == Label::Counts);
+		if !is_listed && self.holds(at, labels) == CodeHolds::Unless {
+			&self.attackers[at]
+		} else {
+			&[]
+		}
+	}
 }
 
 /// The anchors and the makings of groups' records to take to count next, after a round of
@@ -1285,21 +1329,20 @@ fn next_deciding(
 /// or it lists its author by a recovery code that a counting change it builds on names and
 /// no counting revocation of the code sets aside, no counting revocation sets it aside, and,
 /// in a space with members, its author's role allows it and no counting change lowers that
-/// role without knowing of it. `listings` says which facts before each list its author, and
-/// `attackers` which revocations set it aside; `vouchers` which facts it builds on name the
-/// code it lists its author by, and `code_attackers` which revocations of that code do not
-/// build on it.
+/// role without knowing of it. `listings` says which facts before each list its author,
+/// `attackers` which revocations set it aside, and `codes` which facts name and revoke the
+/// code that it lists its author by.
 ///
 /// Facts may wait for each other, as where one that revokes a key waits for what a key that it
-/// listed did. Then, of those that wait only for others that would set them aside, the one by
-/// the author who comes first counts, a space's members by when they became admins, and keys as
-/// `order` says; and the rest is decided from there. So something is always decided, and nobody
-/// who comes later, such as one who was removed, keeps what the others decide from counting.
+/// listed did. Then, of those that wait only for others that would set them aside, the
+/// [`first_waiting`] counts, and the rest is decided from there. So something is always decided,
+/// and nobody who comes later, such as one who was removed, keeps what the others decide from
+/// counting.
 fn label(
 	facts: &[Fact],
 	(ai_agents, refused): (&BTreeSet<KeyBytes>, &BTreeSet<usize>),
 	(listings, attackers): (&[Vec<usize>], &[BTreeSet<usize>]),
-	(vouchers, code_attackers): (&[Vec<usize>], &[Vec<usize>]),
+	codes: &Codes,
 	members: Option<&Members<'_>>,
 	order: impl Fn(&KeyBytes) -> Order,
 ) -> Vec<Label> {
@@ -1326,44 +1369,25 @@ fn label(
 				continue;
 			}
 			let fact = &facts[index];
+			let is = |label: Label| {
+				let labels = &labels;
+				move |at: &usize| labels[*at] == label
+			};
 			// A key that a group in the space lists, by what the change knows, is listed.
 			let lists_itself = (fact.root && fact.lists(&fact.author))
 				|| members.is_some_and(|members| members.listed_through_groups(index));
 			// A listing by a code counts once a counting change that it builds on names the
 			// code, and every counting revocation of the code builds on it.
-			let by_code = vouchers[index]
-				.iter()
-				.any(|&at| labels[at] == Label::Counts)
-				&& code_attackers[index]
-					.iter()
-					.all(|&at| labels[at] == Label::SetAside);
-			let code_revoked = code_attackers[index]
-				.iter()
-				.any(|&at| labels[at] == Label::Counts);
-			let may_be_by_code = !code_revoked
-				&& vouchers[index]
-					.iter()
-					.any(|&at| labels[at] != Label::SetAside);
-			let named_by_code = !code_revoked
-				&& vouchers[index]
-					.iter()
-					.any(|&at| labels[at] == Label::Counts);
-			let listed_before = lists_itself
-				|| listings[index]
-					.iter()
-					.any(|&at| labels[at] == Label::Counts);
-			let listed = listed_before || by_code;
+			let by_code = codes.holds(index, &labels);
+			let listed_before = lists_itself || listings[index].iter().any(is(Label::Counts));
+			let listed = listed_before || by_code == CodeHolds::Yes;
 			let may_be_listed = lists_itself
-				|| may_be_by_code
+				|| by_code != CodeHolds::No
 				|| listings[index]
 					.iter()
 					.any(|&at| labels[at] != Label::SetAside);
-			let mut revoked = attackers[index]
-				.iter()
-				.any(|&at| labels[at] == Label::Counts);
-			let mut not_revoked = attackers[index]
-				.iter()
-				.all(|&at| labels[at] == Label::SetAside);
+			let mut revoked = attackers[index].iter().any(is(Label::Counts));
+			let mut not_revoked = attackers[index].iter().all(is(Label::SetAside));
 			// In a space with members, what the author's role allows, and the changes that
 			// lower that role without knowing of this one, which set it aside as revocations
 			// do. The first change is decided by its listing alone.
@@ -1371,13 +1395,16 @@ fn label(
 			if let Some(members) = members
 				&& !fact.root
 			{
+				// Whose change it is hangs on the code where nothing else that it knows lists it.
+				not_revoked &= !members.waits_for_code(index, &labels);
 				match members.verdict(index, &labels) {
 					Verdict::Undecided => allowed = false,
 					Verdict::Refused => (allowed, refused) = (false, true),
 					Verdict::Allowed { .. } => match members.kept(index, &labels) {
 						Kept::Yes => {}
 						Kept::No => (revoked, not_revoked) = (true, false),
-						Kept::Undecided => not_revoked = false,
+						Kept::Undecided(_) => not_revoked = false,
+						Kept::Unsure => allowed = false,
 					},
 				}
 			}
@@ -1386,7 +1413,9 @@ fn label(
 			} else if !may_be_listed || revoked || refused {
 				Label::SetAside
 			} else {
-				if (listed_before || named_by_code) && allowed {
+				if (listed_before || matches!(by_code, CodeHolds::Unless | CodeHolds::Yes))
+					&& allowed
+				{
 					waiting.push(index);
 				}
 				continue;
@@ -1397,11 +1426,25 @@ fn label(
 		if changed {
 			continue;
 		}
-		let first = waiting.into_iter().min_by_key(|&index| {
-			let member = members.map(|members| members.seniority_of_author(index, &labels));
-			(member, order(&facts[index].author), index)
-		});
+		let first = first_waiting(
+			&waiting,
+			|index| {
+				let of_code = codes.ending(index, &labels, &listings[index]);
+				let mut revoking: Vec<usize> =
+					attackers[index].iter().chain(of_code).copied().collect();
+				revoking.retain(|&at| labels[at] == Label::Undecided);
+				let kept = members.map(|members| members.kept(index, &labels));
+				(revoking, kept.map_or_default(Kept::lowering))
+			},
+			|at| {
+				let member = members.map(|members| members.seniority_of_author(at, &labels));
+				(member, order(&facts[at].author))
+			},
+		);
 		if let Some(first) = first {
+			if let Some(members) = members {
+				members.settle(first, &labels);
+			}
 			labels[first] = Label::Counts;
 		} else if let Some(index) = labels.iter().position(|label| *label == Label::Undecided) {
 			// What all that it builds on leaves undecided, as whether a claim that made its
@@ -1411,6 +1454,32 @@ fn label(
 			return labels;
 		}
 	}
+}
+
+/// Which of the facts `waiting` counts first, though undecided ones could set it aside: one
+/// that none by somebody who comes before its author could, as `comes` ranks the authors. `by`
+/// finds those that could for each: those of which one is enough, and, for each path that still
+/// gives its author the role, those of which one lowers it. So what somebody ended stays ended,
+/// though that waits for what the one it ends wrote. Where somebody could set aside each, it is
+/// the one for which the first of those who could comes last. Of several, it is the one whose
+/// author comes first, and then the earliest.
+fn first_waiting<R: Ord>(
+	waiting: &[usize],
+	by: impl Fn(usize) -> (Vec<usize>, Vec<Vec<usize>>),
+	comes: impl Fn(usize) -> R,
+) -> Option<usize> {
+	waiting.iter().copied().min_by_key(|&index| {
+		let own = comes(index);
+		let first_of = |others: &[usize]| {
+			(others.iter().map(|&at| Reverse(comes(at))))
+				.filter(|Reverse(theirs)| *theirs < own)
+				.max()
+		};
+		let (alone, by_path) = by(index);
+		// It takes one for every path, so the path that is hardest to lower tells.
+		let together = by_path.iter().map(|path| first_of(path)).min().flatten();
+		(first_of(&alone).max(together), own, index)
+	})
 }
 
 /// How a key comes among others, for which of two changes that set each other aside counts:

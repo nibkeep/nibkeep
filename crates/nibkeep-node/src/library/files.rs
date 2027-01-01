@@ -19,7 +19,7 @@ use nibkeep_std::{
 use nibkeep_time::{Day, Edtf};
 
 use super::entities::NewValue;
-use super::noted::PlainFile;
+use super::noted::{PlainFile, SaidPath};
 use super::policies::{self, ChosenBy, Facts, Kept, NewRule, Place, size_of};
 use super::sources::{FileFrom, FoundElsewhere};
 use super::{Library, media};
@@ -369,7 +369,7 @@ impl Library {
 		let policies = self.read_policies(space)?;
 		let state = self.space(space)?.stored.log().state();
 		let mut facts = policies::facts_of(state, file)?;
-		facts.places.push((self.info.device, place.to_owned()));
+		(facts.places).push((self.info.device, SaidPath::new(place)));
 		let own = policies::own_choices(state, file)?;
 		Ok(policies.choose(&own, &facts).needs.kept)
 	}
@@ -436,7 +436,7 @@ impl Library {
 			fields: [CONTENT].into_iter().collect(),
 			media_type: media_type.clone(),
 			size: Some(metadata.len()),
-			places: vec![(self.info.device, found.path.clone())],
+			places: vec![(self.info.device, SaidPath::new(&found.path))],
 		};
 		facts
 			.fields
@@ -591,7 +591,7 @@ impl Library {
 			let Some(Value::Reference(file)) = values(&ORIGIN_OF)?.first().cloned() else {
 				continue;
 			};
-			if !self.has_found_at(space, origin, &found.path)? {
+			if (self.has_found_at(space, origin, &found.path)?).is_none() {
 				continue;
 			}
 			let file = state.canonical(file)?;

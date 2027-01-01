@@ -4,6 +4,7 @@
 //! A binary of its own, as it lowers the process's limit of open files.
 
 #![cfg(unix)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
 
 mod common;
 

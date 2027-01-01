@@ -13,6 +13,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use crate::marks;
+
 /// What was found damaged in a space: its state file, which is made anew from the log file,
 /// or its log file, which is repaired, as [`crate::StoredLog::repair`] says, and its state
 /// file with it. A damaged log file outweighs a damaged state file.
@@ -62,7 +64,7 @@ pub(crate) fn note(log: &Path, damage: Damage) {
 	}
 	let path = mark_path(log);
 	let written = match damage {
-		Damage::Log => fs::write(&path, LOG),
+		Damage::Log => marks::replace(&path, LOG),
 		// Only where there is none, so that a damaged log file that another program marked
 		// meanwhile stays marked.
 		Damage::State => OpenOptions::new()

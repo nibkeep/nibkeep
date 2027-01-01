@@ -26,7 +26,7 @@ use nibkeep_sync::{Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Timestamp;
 
-use crate::folder;
+use crate::{folder, sized};
 
 use std::io::Read as _;
 
@@ -354,7 +354,7 @@ impl World {
 			.expect("receives");
 		let offer = MailboxOffer {
 			sealed,
-			size: bytes.len() as u64,
+			size: sized(bytes.len() as u64),
 			kept,
 		};
 		let taken = self
@@ -393,7 +393,15 @@ impl World {
 		let owner = self.owner.clone();
 		self.blob_key(&owner, sealed);
 		self.store
-			.takes_blobs(&caller, self.space, &[MailboxOffer { sealed, size, kept }])
+			.takes_blobs(
+				&caller,
+				self.space,
+				&[MailboxOffer {
+					sealed,
+					size: sized(size),
+					kept,
+				}],
+			)
 			.expect("answers")[0]
 	}
 }
@@ -948,7 +956,7 @@ fn temporary_files_go_after_thirty_days_and_parts_after_a_week() {
 		.expect("receives");
 	let offer = MailboxOffer {
 		sealed: part_hash,
-		size: 3000,
+		size: sized(3000),
 		kept: true,
 	};
 	assert_eq!(
@@ -1019,7 +1027,11 @@ fn a_blob_that_the_mailbox_holds_takes_the_label_that_it_is_offered_with() {
 		assert!(world.upload(&owner, bytes, *sealed, false));
 	}
 	let used = world.state(&owner).used;
-	let offer = |sealed: Hash, size: u64, kept: bool| MailboxOffer { sealed, size, kept };
+	let offer = |sealed: Hash, size: u64, kept: bool| MailboxOffer {
+		sealed,
+		size: sized(size),
+		kept,
+	};
 	world.clock.advance(20 * DAY);
 	// Offered as temporary, it counts as having come now; as kept, it stays for good, also as
 	// a replica offers it as temporary later.
@@ -1072,7 +1084,7 @@ fn a_temporary_file_that_becomes_a_kept_one_counts_as_uploaded() {
 		assert!(world.upload(&owner, &bytes, sealed, false));
 		offers.push(MailboxOffer {
 			sealed,
-			size: 9_000,
+			size: sized(9_000),
 			kept: true,
 		});
 	}
@@ -1542,6 +1554,9 @@ fn the_endpoint_key_and_the_database_are_made_readable_by_their_owner_alone() {
 	let secret = mailbox::endpoint_secret(&folder).expect("makes it");
 	assert_eq!(mailbox::endpoint_secret(&folder).expect("reads it"), secret);
 	drop(mailbox::MailboxStore::open(&folder, Settings::default()).expect("opens"));
+	for name in [mailbox::ENDPOINT_KEY, mailbox::DATABASE] {
+		assert!(nibkeep_testkit::is_private(&folder.join(name)), "{name}");
+	}
 	#[cfg(unix)]
 	{
 		use std::os::unix::fs::PermissionsExt as _;
@@ -1556,6 +1571,11 @@ fn the_endpoint_key_and_the_database_are_made_readable_by_their_owner_alone() {
 		assert_eq!(mode(mailbox::DATABASE), 0o600);
 		assert_eq!(mode(mailbox::BLOBS), 0o700);
 	}
+	// One that others can read is no secret any more, so the relay does not start with it.
+	nibkeep_testkit::let_others_read(&folder.join(mailbox::ENDPOINT_KEY));
+	let refused = mailbox::endpoint_secret(&folder).expect_err("others read it");
+	assert_eq!(refused.kind(), std::io::ErrorKind::PermissionDenied);
+	assert!(refused.to_string().contains("others can read"), "{refused}");
 }
 
 #[test]
@@ -1739,7 +1759,7 @@ fn blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connectio
 	world.blob_key(&owner, second_hash);
 	let offer = |sealed| MailboxOffer {
 		sealed,
-		size: 6_000,
+		size: sized(6_000),
 		kept: true,
 	};
 	// Each connection is told that it may send its blob whole.
@@ -1774,31 +1794,6 @@ fn blob_bytes_count_as_they_come_against_the_count_of_the_day_on_every_connectio
 }
 
 #[test]
-fn a_mailbox_takes_no_empty_blob_and_notes_none() {
-	let mut world = World::new("mailbox empty blob", Settings::default(), GIB);
-	let owner = world.owner.clone();
-	let empty = MailboxOffer {
-		sealed: Hash::of(b""),
-		size: 0,
-		kept: true,
-	};
-	world.blob_key(&owner, empty.sealed);
-	assert_eq!(world.takes_offer(&owner, &empty), None);
-	// Nor from a replica that sends it all the same.
-	assert!(!world.receive(&owner, &empty, 0, &[]));
-	let caller = world.caller(&owner);
-	let wanted = world
-		.store
-		.wanted_blobs(&caller, world.space, &BTreeSet::new(), 10)
-		.expect("lists");
-	assert_eq!(wanted, [empty.sealed], "it holds nothing of it");
-	// No part of it waits either, which would keep out one of another size.
-	let other = MailboxOffer { size: 10, ..empty };
-	assert_eq!(world.takes_offer(&owner, &other), Some(0));
-	world.assert_counted();
-}
-
-#[test]
 fn a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone() {
 	let settings = Settings {
 		upload: 10_000,
@@ -1813,12 +1808,12 @@ fn a_blob_that_comes_over_midnight_leaves_the_count_of_the_new_day_alone() {
 	world.blob_key(&owner, second_hash);
 	let first_offer = MailboxOffer {
 		sealed: first_hash,
-		size: 6_000,
+		size: sized(6_000),
 		kept: true,
 	};
 	let second_offer = MailboxOffer {
 		sealed: second_hash,
-		size: 3_000,
+		size: sized(3_000),
 		kept: true,
 	};
 	// Midnight passes while the first comes, and the replica uploads the second meanwhile.
@@ -1860,12 +1855,12 @@ fn a_blob_takes_its_size_and_label_from_the_transfer_that_completes_it() {
 	world.blob_key(&infected, sealed);
 	let honest = MailboxOffer {
 		sealed,
-		size: 5_000,
+		size: sized(5_000),
 		kept: true,
 	};
 	let lying = MailboxOffer {
 		sealed,
-		size: 1,
+		size: sized(1),
 		kept: false,
 	};
 	// A transfer cut after 1,200 bytes leaves a part.
@@ -1919,7 +1914,7 @@ fn a_blob_that_a_connection_still_sends_is_not_taken_from_another() {
 	world.blob_key(&owner, free_hash);
 	let offers = [(sent_hash, 5_000), (free_hash, 3_000)].map(|(sealed, size)| MailboxOffer {
 		sealed,
-		size,
+		size: sized(size),
 		kept: true,
 	});
 	// A transfer cut after 1,200 bytes leaves a part.
@@ -1958,7 +1953,7 @@ fn a_second_transfer_of_a_blob_on_its_way_is_refused_and_the_first_goes_on() {
 	world.blob_key(&owner, sealed);
 	let offer = MailboxOffer {
 		sealed,
-		size: 3_000,
+		size: sized(3_000),
 		kept: true,
 	};
 	// Two devices of one user upload the same photo at once.
@@ -2002,7 +1997,7 @@ fn temporary_files_go_for_room_only_as_bytes_that_count_come() {
 	world.blob_key(&infected, fake);
 	let offer = MailboxOffer {
 		sealed: fake,
-		size: 8_000,
+		size: sized(8_000),
 		kept: true,
 	};
 	assert_eq!(world.takes_offer(&infected, &offer), Some(0));
@@ -2043,7 +2038,7 @@ fn what_an_order_hides_is_not_counted_when_it_expires() {
 	world.blob_key(&owner, sealed);
 	let offer = MailboxOffer {
 		sealed,
-		size: 3_000,
+		size: sized(3_000),
 		kept: true,
 	};
 	assert!(!world.receive(&owner, &offer, 0, &bytes[..1_200]));
@@ -2386,7 +2381,7 @@ fn a_blob_of_a_key_removed_meanwhile_stops_at_its_part() {
 	world.blob_key(&stolen, sealed);
 	let offer = MailboxOffer {
 		sealed,
-		size: bytes.len() as u64,
+		size: sized(bytes.len() as u64),
 		kept: true,
 	};
 	assert_eq!(world.takes_offer(&stolen, &offer), Some(0));

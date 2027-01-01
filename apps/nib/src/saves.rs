@@ -53,7 +53,7 @@ struct Device {
 impl Devices {
 	/// Those that told this device of saves.
 	pub(crate) fn of(library: &Library) -> Result<Self, NodeError> {
-		let telling = library.devices_with_saves()?;
+		let telling = library.saves()?.devices()?;
 		if telling.is_empty() {
 			return Ok(Self(BTreeMap::new()));
 		}
@@ -103,7 +103,7 @@ impl Devices {
 	/// The save that a command was given, of this device or another.
 	pub(crate) fn find(&self, library: &Library, named: &Named) -> Result<Save, CliError> {
 		let Some(given) = &named.device else {
-			return Ok(library.save(named.id)?);
+			return Ok(library.saves()?.get(named.id)?);
 		};
 		let is_given = |device: &Device| {
 			device.handle.to_lowercase() == given.to_lowercase()
@@ -111,7 +111,7 @@ impl Devices {
 		};
 		let mut found = (self.0.iter()).filter(|(_, device)| is_given(device));
 		match (found.next(), found.next()) {
-			(Some((&key, _)), None) => Ok(library.save_of(key, named.id)?),
+			(Some((&key, _)), None) => Ok(library.saves()?.of_device(key, named.id)?),
 			_ => Err(CliError::NoDeviceOfSaves(given.clone())),
 		}
 	}
@@ -174,8 +174,9 @@ pub(crate) fn list(
 	zone: &jiff::tz::TimeZone,
 	output: &mut dyn Write,
 ) -> Result<(), CliError> {
-	let mut saves = library.saves_in_folder(space, folder)?;
-	let others = library.saves_on_other_devices(space, folder)?;
+	let kept = library.saves()?;
+	let mut saves = kept.in_folder(space, folder)?;
+	let others = kept.on_other_devices(space, folder)?;
 	if !others.is_empty() {
 		saves.extend(others);
 		saves.sort_by_key(|save| std::cmp::Reverse(save.kept_at));
@@ -222,7 +223,7 @@ pub(crate) fn show<E: Environment>(
 ) -> Result<(), CliError> {
 	let devices = Devices::of(library)?;
 	let save = devices.find(library, named)?;
-	let changed = library.save_change(&save, (false, context))?;
+	let changed = library.saves()?.change(&save, (false, context))?;
 	if json {
 		let mut value = devices.json(&save);
 		value["diff"] = diff_json(&changed);
@@ -278,7 +279,7 @@ pub(crate) fn diff<E: Environment>(
 		let saves: Vec<&Save> = std::iter::once(&from).chain(&to).collect();
 		unlock_for(library, &saves, asking)?;
 	}
-	let diffs = library.save_diff((&from, to.as_ref()), (secrets, context))?;
+	let diffs = (library.saves()?).diff((&from, to.as_ref()), (secrets, context))?;
 	if json {
 		return print_json(&diff_json(&diffs), output);
 	}
@@ -310,8 +311,9 @@ pub(crate) fn purge<E: Environment>(
 			.filter(|save| save.device.is_none())
 			.map(|save| save.id)
 			.collect();
-		library.delete_saves(&own)?;
-		library.delete_saves_of_others(&of_others, environment.rng())?;
+		let kept = library.saves()?;
+		kept.delete(&own)?;
+		kept.delete_on_other_devices(&of_others, environment.rng())?;
 	}
 	if json {
 		let listed: Vec<serde_json::Value> = saves.iter().map(|save| devices.json(save)).collect();

@@ -164,6 +164,9 @@ pub(crate) enum Lie {
 	TamperedPayload,
 	/// A recipe that a change's header does not name.
 	TamperedRecipe,
+	/// It lists the key of each sealed blob as another's, and sends each change with the
+	/// wrapped key of another.
+	SwappedKeys,
 	/// It sends each blob with one byte changed.
 	WrongBlob,
 	/// It lists and sends what it held when the lie began, and takes nothing.
@@ -182,6 +185,20 @@ pub(crate) enum Lie {
 	/// It lists a log that nobody put in the mailbox, takes whatever comes in it, asks for its
 	/// blobs, and reads out orders on it.
 	ClaimedLog,
+}
+
+/// Lists the key of each sealed blob as the key of the next.
+fn swap_blob_keys(held: &mut [Holding]) {
+	let mut named: Vec<&mut Hash> = (held.iter_mut())
+		.filter_map(|holding| match holding {
+			Holding::BlobKey { sealed, .. } => Some(sealed),
+			_ => None,
+		})
+		.collect();
+	for at in 1..named.len() {
+		let (before, after) = named.split_at_mut(at);
+		std::mem::swap(before[at - 1], after[0]);
+	}
 }
 
 /// What a lying relay remembers to lie with.
@@ -651,6 +668,9 @@ impl Mailboxes for Lying {
 				!matches!(holding, Holding::RecordKey { .. } | Holding::BlobKey { .. })
 			});
 		}
+		if self.lying(Lie::SwappedKeys) {
+			swap_blob_keys(&mut held);
+		}
 		if self.lying(Lie::ForgedChange) {
 			let parcel = self.forged(log, newest(&held));
 			self.lies().made.insert(parcel.id(), parcel.clone());
@@ -703,7 +723,7 @@ impl Mailboxes for Lying {
 			if self.lying(Lie::TamperedRecipe) {
 				parcel.recipe = self.forged(log, None).recipe;
 			}
-			if self.lying(Lie::TamperedPayload) {
+			if self.lying(Lie::TamperedPayload) || self.lying(Lie::SwappedKeys) {
 				let held = self.store.holdings(caller, log)?;
 				let other = held.iter().find_map(|holding| match holding {
 					Holding::Change { id: other, .. } if *other != id => {
@@ -711,8 +731,12 @@ impl Mailboxes for Lying {
 					}
 					_ => None,
 				});
-				if let Some(other) = other.and_then(|other| other.payload) {
-					parcel.payload = Some(other);
+				if let Some(other) = other {
+					if self.lying(Lie::SwappedKeys) {
+						parcel.keys = other.keys;
+					} else if other.payload.is_some() {
+						parcel.payload = other.payload;
+					}
 				}
 			}
 		}

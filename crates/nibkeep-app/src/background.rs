@@ -104,14 +104,10 @@ fn read(path: &Path) -> Option<Json> {
 	serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
-/// Writes a small JSON file whole: to a file beside it first, then in its place.
+/// Writes a small JSON file whole.
 fn write(path: &Path, json: &Json) -> Result<(), Failure> {
-	let written = path.with_extension("json.new");
-	let failed = |error: std::io::Error| {
-		Failure::Request(format!("{} cannot be written: {error}", path.display()))
-	};
-	std::fs::write(&written, json.to_string()).map_err(failed)?;
-	std::fs::rename(&written, path).map_err(failed)
+	nibkeep_node::write_whole(path, json.to_string().as_bytes())
+		.map_err(|error| Failure::Request(format!("{} cannot be written: {error}", path.display())))
 }
 
 /// Whether the person left syncing in the background on for the library in `folder`.

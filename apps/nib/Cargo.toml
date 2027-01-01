@@ -27,6 +27,7 @@ path = "src/bin/nibsync.rs"
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
+nibkeep-drives = { workspace = true }
 nibkeep-model = { workspace = true }
 nibkeep-import = { workspace = true }
 nibkeep-git = { workspace = true }

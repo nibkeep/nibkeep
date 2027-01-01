@@ -168,6 +168,33 @@ impl Statements for Failing {
 			.unwrap_or_else(|never| match never {}))
 	}
 
+	fn tell_apart(
+		&mut self,
+		id: StatementId,
+		entity: EntityId,
+	) -> Result<StatementId, Self::Error> {
+		let Ok(own) = self.memory.tell_apart(id, entity);
+		// Only a statement that shares its ID writes anything here.
+		if own != id {
+			self.write()?;
+		}
+		Ok(own)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, Self::Error> {
+		Ok(self
+			.memory
+			.going_by(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, Self::Error> {
+		Ok(self
+			.memory
+			.named_by(id)
+			.unwrap_or_else(|never| match never {}))
+	}
+
 	fn put(&mut self, statement: &Statement, origin: Origin) -> Result<(), Self::Error> {
 		self.write()?;
 		let Ok(()) = self.memory.put(statement, origin);

@@ -181,7 +181,26 @@ pub(super) fn is_kept(save: &Save, found: &Found) -> bool {
 	}
 }
 
+/// The saves that this device keeps of what programs saved in its places, and those that the
+/// person's other devices told it of: the person's alone, so [`Library::saves`], the one way to
+/// them, gives none to an AI client.
+#[derive(Clone, Copy)]
+pub struct KeptSaves<'a> {
+	library: &'a Library,
+}
+
 impl Library {
+	/// The saves that this device keeps, and those that the person's other devices told it of.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client: what the
+	/// person's programs saved and no commit recorded is in no space that the client may read.
+	pub fn saves(&self) -> Result<KeptSaves<'_>, NodeError> {
+		self.check_reads_saves()?;
+		Ok(KeptSaves { library: self })
+	}
+
 	/// Whether this replica has kept saves.
 	pub(super) fn has_saves(&self) -> bool {
 		Saves::are_in(self.directory())
@@ -211,79 +230,6 @@ impl Library {
 		}
 		self.with_saves(|saves| saves.last_open(folder))
 			.unwrap_or_default()
-	}
-
-	/// What programs saved in a folder's place on this device, the newest first, as far as it
-	/// is kept: each save that a command found, or the program that keeps places in step, and
-	/// that no version holds. None of it is synced.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
-	/// the folder is unknown, or the saves cannot be read.
-	pub fn saves_in_folder(
-		&self,
-		space: SpaceId,
-		folder: EntityId,
-	) -> Result<Vec<Save>, NodeError> {
-		self.check_reads_saves()?;
-		let folder = self.space(space)?.stored.log().state().canonical(folder)?;
-		if !self.has_saves() {
-			return Ok(Vec::new());
-		}
-		let _locked = self.lock_places()?;
-		Ok(self.with_saves(|saves| saves.of_folder(folder))?)
-	}
-
-	/// One of the saves that this device keeps, of any of its places.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, or is of a space that
-	/// this library does not have open, [`NodeError::AiAgentMayNot`] if the library acts as an
-	/// AI client, and an error if the saves cannot be read.
-	pub fn save(&self, id: SaveId) -> Result<Save, NodeError> {
-		self.check_reads_saves()?;
-		if !self.has_saves() {
-			return Err(NodeError::NoSave(id));
-		}
-		let _locked = self.lock_places()?;
-		self.with_saves(|saves| saves.get(id))?
-			.filter(|save| self.spaces.contains_key(&save.space))
-			.ok_or(NodeError::NoSave(id))
-	}
-
-	/// Deletes saves for good, so that nothing on this device holds any longer what only they
-	/// held. A file that still holds it is kept again by the next look at its place.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSave`] if one of them is not kept, and deletes none then,
-	/// [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if the
-	/// saves cannot be read or written.
-	pub fn delete_saves(&self, saves: &[SaveId]) -> Result<(), NodeError> {
-		self.check_reads_saves()?;
-		for &id in saves {
-			self.save(id)?;
-		}
-		let _locked = self.lock_places()?;
-		let mut rng = UnwrapErr(SysRng);
-		self.with_saves(|kept| kept.change(|keeping| keeping.purge(saves, &mut rng)))?;
-		Ok(())
-	}
-
-	/// A reader of what a save of a file holds.
-	///
-	/// # Errors
-	///
-	/// Returns [`NodeError::NoSave`] if it is of no file, is not kept any more, or is of a space
-	/// that this library does not have open, [`NodeError::NoSaveOf`] if another device told of
-	/// it, and what it holds has not come, [`NodeError::AiAgentMayNot`] if the library acts as
-	/// an AI client, and an error if it cannot be read.
-	pub fn open_save(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
-		self.check_reads_saves()?;
-		let _locked = self.lock_places()?;
-		self.read_save(save)
 	}
 
 	/// A reader of what a save of a file holds. The caller holds the lock of the places.
@@ -375,13 +321,15 @@ impl Library {
 	///
 	/// Returns [`NodeError::NoPlaceHere`] if the folder has no place on this device,
 	/// [`NodeError::PlaceLive`] if it has a live one, [`NodeError::PlaceGone`] if its place is
-	/// gone, and an error if the space or the index cannot be read.
+	/// gone, [`NodeError::AiAgentMayNot`] if the library acts as an AI client, and an error if
+	/// the space or the index cannot be read.
 	pub fn keep_saves(
 		&mut self,
 		space: SpaceId,
 		folder: EntityId,
 		keeping: Keeping<'_>,
 	) -> Result<KeptInStep, NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		self.catch_up()?;
 		let kept = self.kept_at(space, folder)?;
@@ -725,6 +673,10 @@ impl Library {
 	/// holds of the drafts of the user's devices.
 	pub(crate) fn check_saves(&self) -> SavesReport {
 		let mut report = SavesReport::default();
+		// The saves are the person's: the report of an AI client's check says nothing of them.
+		if self.check_reads_saves().is_err() {
+			return report;
+		}
 		if self.has_saves() {
 			let checked = (self.lock_places()).and_then(|_locked| {
 				Ok(self.with_saves(|saves| Ok((saves.count()?, saves.check()?)))?)
@@ -754,6 +706,77 @@ impl Library {
 			self.with_saves(|saves| saves.change(|keeping| keeping.forget_space(space)))?;
 		}
 		self.forget_drafts(space)
+	}
+}
+
+impl KeptSaves<'_> {
+	/// What programs saved in a folder's place on this device, the newest first, as far as it
+	/// is kept: each save that a command found, or the program that keeps places in step, and
+	/// that no version holds. None of it is synced.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the folder is unknown, or the saves cannot be read.
+	pub fn in_folder(&self, space: SpaceId, folder: EntityId) -> Result<Vec<Save>, NodeError> {
+		let folder = self
+			.library
+			.space(space)?
+			.stored
+			.log()
+			.state()
+			.canonical(folder)?;
+		if !self.library.has_saves() {
+			return Ok(Vec::new());
+		}
+		let _locked = self.library.lock_places()?;
+		Ok(self.library.with_saves(|saves| saves.of_folder(folder))?)
+	}
+
+	/// One of the saves that this device keeps, of any of its places.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if it is not kept, or not any more, or is of a space that this
+	/// library does not have open, and an error if the saves cannot be read.
+	pub fn get(&self, id: SaveId) -> Result<Save, NodeError> {
+		if !self.library.has_saves() {
+			return Err(NodeError::NoSave(id));
+		}
+		let _locked = self.library.lock_places()?;
+		self.library
+			.with_saves(|saves| saves.get(id))?
+			.filter(|save| self.library.spaces.contains_key(&save.space))
+			.ok_or(NodeError::NoSave(id))
+	}
+
+	/// Deletes saves for good, so that nothing on this device holds any longer what only they
+	/// held. A file that still holds it is kept again by the next look at its place.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if one of them is not kept, and deletes none then, and an
+	/// error if the saves cannot be read or written.
+	pub fn delete(&self, saves: &[SaveId]) -> Result<(), NodeError> {
+		for &id in saves {
+			self.get(id)?;
+		}
+		let _locked = self.library.lock_places()?;
+		let mut rng = UnwrapErr(SysRng);
+		self.library
+			.with_saves(|kept| kept.change(|keeping| keeping.purge(saves, &mut rng)))?;
+		Ok(())
+	}
+
+	/// A reader of what a save of a file holds.
+	///
+	/// # Errors
+	///
+	/// Returns [`NodeError::NoSave`] if it is of no file, is not kept any more, or is of a space
+	/// that this library does not have open, [`NodeError::NoSaveOf`] if another device told of it,
+	/// and what it holds has not come, and an error if it cannot be read.
+	pub fn open(&self, save: &Save) -> Result<Box<dyn Read>, NodeError> {
+		let _locked = self.library.lock_places()?;
+		self.library.read_save(save)
 	}
 }
 

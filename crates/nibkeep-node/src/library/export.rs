@@ -414,10 +414,11 @@ fn blobs_of(statement: &Statement) -> Vec<Hash> {
 		.collect()
 }
 
-/// A statement's value, as an export writes it, without when it was recorded or replaced.
-fn value_json(statement: &Statement) -> Map<String, Json> {
+/// A statement's value, as an export writes it, without when it was recorded or replaced, with
+/// `id`, the one it was written with.
+fn value_json(id: StatementId, statement: &Statement) -> Map<String, Json> {
 	let mut value = Map::new();
-	value.insert("statement".to_owned(), json!(statement.id.to_string()));
+	value.insert("statement".to_owned(), json!(id.to_string()));
 	json::value(&statement.value, &mut value);
 	if !statement.qualifiers.is_empty() {
 		value.insert(
@@ -426,6 +427,16 @@ fn value_json(statement: &Statement) -> Map<String, Json> {
 		);
 	}
 	value
+}
+
+/// The IDs that these statements were written with, ordered.
+fn named_ids<'a, S: Statements>(
+	storage: &S,
+	ids: impl IntoIterator<Item = &'a StatementId>,
+) -> Result<Vec<StatementId>, S::Error> {
+	let named = ids.into_iter().map(|&id| storage.named_by(id));
+	let named = named.collect::<Result<BTreeSet<_>, _>>()?;
+	Ok(named.into_iter().collect())
 }
 
 /// The statements of `written` that the statement `id` replaced (`docs/spec/model.md`,
@@ -507,7 +518,7 @@ where
 					continue;
 				}
 				let statement = recorded.statement;
-				let mut value = value_json(&statement);
+				let mut value = value_json(storage.named_by(id)?, &statement);
 				if kind == ExportKind::Full {
 					// A value that a purge stated again came in the purge, later than it was
 					// first recorded.
@@ -607,6 +618,7 @@ where
 				continue;
 			}
 			edited |= pending.current;
+			let replaced = named_ids(storage, &replaced)?;
 			let replaced: Vec<String> = replaced.iter().map(ToString::to_string).collect();
 			pending.value.insert("replaces".to_owned(), json!(replaced));
 		}
@@ -677,11 +689,12 @@ where
 			let Some(first) = edits.iter().min_by_key(|edit| (edit.at, edit.id)) else {
 				continue;
 			};
-			let id = merge_id(&value.statement, &value.heads);
+			let heads = named_ids(state.storage(), &value.heads)?;
+			let id = merge_id(&value.statement, &heads);
 			let mut merged = value.statement.into_owned();
 			merged.id = id;
-			let mut object = value_json(&merged);
-			let heads: Vec<String> = value.heads.iter().map(ToString::to_string).collect();
+			let mut object = value_json(id, &merged);
+			let heads: Vec<String> = heads.iter().map(ToString::to_string).collect();
 			object.insert("edits".to_owned(), json!(heads));
 			values.push(Pending {
 				at: first.at,

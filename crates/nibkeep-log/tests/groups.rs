@@ -12,6 +12,7 @@
 //! [technical design: groups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#138-groups
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use crate::common::{DRIFT, counts_in, pair, send, text, texts};
 use nibkeep_base::{EntityId, SpaceId, StatementId};
@@ -19,7 +20,7 @@ use nibkeep_crypto::RecoveryCode;
 use nibkeep_crypto::{DecryptionKey, EncryptionKey, SigningKey};
 use nibkeep_governance::{
 	Anchor, GroupRef, Joining, RecoveryListing, RecoveryStatement, list_by_recovery_code,
-	replica_record, state_recovery_code,
+	recovery_record, replica_record, revoke_recovery_code, state_recovery_code,
 };
 use nibkeep_log::{ChangeId, Log, LogError, Parcel, SpaceKeys};
 use nibkeep_model::storage::Infallibly;
@@ -354,6 +355,7 @@ impl Families {
 			.space
 			.purge(&key, &keys, [statement], wall, &mut self.rng)
 			.expect("makes the purge")
+			.only()
 	}
 
 	/// Device `by` names an entity of the space.
@@ -511,6 +513,35 @@ fn through_a_group_a_person_has_the_lower_role_and_over_every_path_the_highest()
 }
 
 #[test]
+fn nobody_acts_on_a_role_through_a_group_that_they_did_not_know_they_had() {
+	// The household becomes editors of the family, and the son writes before he hears of it.
+	let mut families = household_in_family("unknown in the space", &[MOTHER, SON], VIEWER);
+	let record = families.group_record();
+	let promoting = families.give_role_to(Which::Space, 0, record, EDITOR);
+	let before = families.caption(1, "before he knew");
+	families.sync_all();
+	assert!(families.counts(&promoting));
+	assert!(!families.counts(&before));
+	let after = families.caption(1, "once he knew");
+	families.sync_all();
+	assert!(families.counts(&after));
+	// The same where the household makes him an editor, which the space knows by an anchor.
+	let mut families = household_in_family("unknown in the group", &[MOTHER, SON], EDITOR);
+	families.give_role(Which::Group, 0, SON, VIEWER);
+	families.anchor(0);
+	families.sync_all();
+	families.give_role(Which::Group, 0, SON, EDITOR);
+	let anchoring = families.anchor(0);
+	let before = families.caption(1, "before he knew");
+	families.sync_all();
+	assert!(families.counts(&anchoring));
+	assert!(!families.counts(&before));
+	let after = families.caption(1, "once he knew");
+	families.sync_all();
+	assert!(families.counts(&after));
+}
+
+#[test]
 fn a_group_is_never_an_admin_of_a_space() {
 	let mut families = household_in_family("never an admin", &[MOTHER, SON, GRANDMA], EDITOR);
 	let record = families.group_record();
@@ -653,6 +684,71 @@ fn a_device_that_a_group_lists_by_a_code_counts_in_the_space_by_its_own_anchor()
 }
 
 #[test]
+fn a_revoked_code_makes_no_member_of_a_group_an_admin() {
+	let mut families = household_in_family(
+		"a revoked code in a space with a group",
+		&[MOTHER, SON, GRANDMA],
+		EDITOR,
+	);
+	let code = RecoveryCode::generate(&mut families.rng);
+	let (family, mother) = (families.space.id, families.space.members[MOTHER]);
+	let stated = RecoveryStatement::sign(&code, mother, families.devices[0].key.id());
+	let naming = state_recovery_code(family, &stated, &mut families.rng);
+	families.commit(Which::Space, 0, vec![naming]);
+	families.sync_all();
+	let key = code.signing_key().verifying_key();
+	let record = recovery_record(family, mother, &key);
+	let revoking = revoke_recovery_code(record, &key, &mut families.rng);
+	let revoked = families.commit(Which::Space, 0, vec![revoking]);
+	// The son's phone, which the household alone lists, lists itself by the mother's code,
+	// with her as its owner, whether it knows that she revoked the code or not.
+	for knows in [false, true] {
+		if knows {
+			families.sync_all();
+		}
+		let phone = &families.devices[1];
+		let (key, encryption) = (phone.key.clone(), phone.encryption.clone());
+		let signed = RecoveryListing::sign(
+			&code,
+			(family, replica_record(family, key.verifying_key()), mother),
+			key.verifying_key(),
+			&encryption,
+		);
+		let of = (mother, false);
+		let mut listing = common::listing(&mut families.rng, family, (&key, &encryption), of);
+		listing.push(list_by_recovery_code(&signed, &mut families.rng));
+		let by_code = families.commit(Which::Space, 1, listing);
+		let removed = families.give_role(Which::Space, 1, GRANDMA, NONE);
+		let caption = families.caption(1, "as an editor");
+		families.sync_all();
+		assert!(families.counts(&revoked));
+		assert!(!families.counts(&by_code), "knows: {knows}");
+		assert!(!families.counts(&removed), "knows: {knows}");
+		assert!(families.counts(&caption), "knows: {knows}");
+	}
+}
+
+#[test]
+fn of_two_keys_that_revoke_each_other_one_that_a_group_alone_lists_goes() {
+	// The mother's laptop, the third device, is listed in the household alone.
+	let mut families = Families::new("a key of a group alone", &[MOTHER, SON, MOTHER]);
+	families.list(Which::Group, 0, 2);
+	families.invite(Which::Group, 0, 1, EDITOR);
+	families.add_group(0, EDITOR);
+	families.agree(0);
+	families.anchor(0);
+	families.sync_all();
+	let of_phone = families.revoke(Which::Space, 2, 0);
+	let of_laptop = families.revoke(Which::Space, 0, 2);
+	families.sync_all();
+	assert!(families.counts(&of_laptop));
+	assert!(!families.counts(&of_phone));
+	let caption = families.caption(0, "from the phone");
+	families.sync_all();
+	assert!(families.counts(&caption));
+}
+
+#[test]
 fn a_removal_from_a_group_takes_effect_in_a_space_at_its_first_anchors() {
 	let mut families = household_in_family("first anchors", &[MOTHER, SON, GRANDMA], EDITOR);
 	// The mother removes the son from the household. Not knowing, he captions twice; the
@@ -696,6 +792,36 @@ fn a_removed_members_own_anchor_keeps_nothing() {
 	families.sync_all();
 	assert!(!families.counts(&own));
 	assert!(!families.counts(&caption));
+}
+
+#[test]
+fn an_anchor_that_ends_its_own_author_takes_no_other_with_it() {
+	let mut families = Families::new("ending oneself", &[MOTHER, SON, FATHER]);
+	families.invite(Which::Group, 0, 1, EDITOR);
+	families.invite(Which::Group, 0, 2, EDITOR);
+	families.add_group(0, EDITOR);
+	families.agree(0);
+	families.anchor(0);
+	families.sync_all();
+	// The household leaves, which the son reads and anchors himself, and the father does not
+	// know as he anchors what he has.
+	families.withdraw(0);
+	families.sync(Which::Group, 0, 1);
+	let ending_himself = families.anchor(1);
+	let other = families.anchor(2);
+	families.sync_all();
+	assert!(!families.counts(&ending_himself));
+	assert!(families.counts(&other));
+	let caption = families.caption(2, "until an anchor counts");
+	families.sync_all();
+	assert!(families.counts(&caption));
+	// The mother is in the space herself: hers says that the household left.
+	families.anchor(0);
+	families.sync_all();
+	let after = families.caption(2, "after");
+	families.sync_all();
+	assert!(!families.counts(&after));
+	assert!(families.counts(&caption) && families.counts(&other));
 }
 
 #[test]

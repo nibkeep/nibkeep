@@ -28,6 +28,8 @@
 //! The C function itself is the app's, as are the app's own operations: this crate has no
 //! `unsafe` code.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod at_login;
 pub mod background;
 pub mod backups;

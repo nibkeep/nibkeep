@@ -1595,8 +1595,10 @@ fn sync_one(
 		// Saves what a sync that failed received.
 		drop(syncing);
 		connection.close();
+		// A sync that broke off may have ended a replica too.
+		let settled = library.settle_keys(now(), rng);
 		let mut synced = synced?;
-		library.settle_keys(now(), rng)?;
+		settled?;
 		// The files that the sync left apart move now, so that what follows finds them; if
 		// that fails, what came is settled all the same.
 		let moved = if synced.blobs_follow {
@@ -1948,8 +1950,10 @@ pub fn answer_connection(
 	drop(syncing);
 	connection.close();
 	let mut deleted = Vec::new();
+	// A sync that broke off may have ended a replica too.
+	let settled = library.settle_keys(now(), rng);
 	let synced = synced.map_err(NodeError::from).and_then(|synced| {
-		library.settle_keys(now(), rng)?;
+		settled?;
 		// What a restore that came brought back, and a wait that the marks changed.
 		let _ = library.settle_waiting(now());
 		// The sync is done; a later one settles what this one could not.

@@ -4,6 +4,8 @@
 //! The library's files are specified in `docs/spec/storage.md`, and the reasons for the
 //! engine's shape in `docs/Technical-design.md`.
 
+#![cfg_attr(test, allow(clippy::disallowed_methods, clippy::disallowed_macros))]
+
 pub mod at_login;
 mod background;
 mod backup;
@@ -20,6 +22,7 @@ mod place;
 pub mod plugins;
 pub mod pointer;
 mod power;
+pub mod programs;
 mod recovery_file;
 mod rename;
 mod role;
@@ -35,6 +38,7 @@ pub use backup::{
 };
 pub use engines::{ENGINE_VERSION, REPLICA_VERSION, name_program};
 pub use error::NodeError;
+pub use info::write_whole;
 pub use library::accounts::{
 	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
 };
@@ -81,8 +85,8 @@ pub use library::places::{
 	BlameLine, BrowsedFolders, Change, CloneFolder, Commit, Committed, CommittedFolder,
 	CopiesRemoved, CutShort, DIFF_CONTEXT, FileDiff, FolderEntry, FolderEntryKind, FolderHere,
 	FolderLogEntry, FolderPoint, FolderSecrets, GitReader, GitRepository, InOpenFolder, Keeping,
-	KeptInStep, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict, PlaceMode,
-	PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
+	KeptInStep, KeptSaves, MadeSecret, OpenFolder, Paces, PlaceChange, PlaceClash, PlaceConflict,
+	PlaceMode, PlaceStage, PlaceStages, PlaceStanding, PlaceStarted, PlaceStatus, PlaceholderName,
 	REPLACED_LIBRARY, RecordedRepository, Resolution, Resolved, Reverted, SettledClash, StageHolds,
 	StartPreview, TakenAway, ToClone, Updated, Written, is_safe_path, path_in_place,
 };

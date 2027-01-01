@@ -18,6 +18,8 @@
 //! # }
 //! ```
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod bucket;
 
 use std::io;

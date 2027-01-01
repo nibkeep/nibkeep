@@ -782,12 +782,7 @@ impl Drop for Taken {
 
 /// Makes an empty file, readable by its owner alone.
 fn empty_private_file(path: &Path) -> io::Result<()> {
-	let mut options = fs::OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	drop(options.open(path)?);
-	Ok(())
+	nibkeep_drives::make_private_file(path).map(drop)
 }
 
 /// Copies at most `length` bytes of `from` to the file `to`, readable by its owner alone, in
@@ -796,11 +791,8 @@ fn copy_bytes(from: &mut dyn io::Read, to: &Path, length: u64) -> io::Result<(Ha
 	if let Some(folder) = to.parent() {
 		private_folder(folder)?;
 	}
-	let mut options = fs::OpenOptions::new();
-	options.write(true).create(true).truncate(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	let mut file = options.open(to)?;
+	super::private_file(to)?;
+	let mut file = fs::OpenOptions::new().write(true).truncate(true).open(to)?;
 	let mut from = io::Read::take(from, length);
 	let mut hasher = Hasher::new();
 	let mut buffer = vec![0; 64 * 1024];

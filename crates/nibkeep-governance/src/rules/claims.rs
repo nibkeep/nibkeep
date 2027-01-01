@@ -149,21 +149,10 @@ where
 	/// as an admin's rejection, which another member saw within 30 days after the claim took
 	/// effect, however it is dated, voids it. `None` while one is undecided.
 	pub(super) fn void(&mut self, claim: usize, seen: Option<Timestamp>) -> Option<bool> {
-		let id = self.facts[claim].id;
-		let claims = &self.facts[claim].claims;
 		let deadline = seen.map(|seen| after(seen, 2 * WAIT_MILLIS));
 		for later in 0..self.facts.len() {
-			let fact = &self.facts[later];
-			// A change counts if its author may touch the entity that each operation is
-			// scoped to, whose statements alone it removes: so one scoped to another entity,
-			// such as its author's own record, which every member may touch, withdraws nothing.
-			let withdraws = fact.retracts.iter().any(|&(scope, statement)| {
-				claims.iter().any(|&(record, claimed)| {
-					claimed == statement && scope.is_none_or(|scope| scope == record)
-				})
-			});
-			let rejects = fact.rejects.contains(&id);
-			if !(withdraws || rejects) || !(self.counts)(later)? {
+			let withdraws = self.withdraws(later, claim);
+			if !(withdraws || self.rejects(later, claim)) || !(self.counts)(later)? {
 				continue;
 			}
 			if withdraws {
@@ -181,6 +170,23 @@ where
 			}
 		}
 		Some(false)
+	}
+
+	/// Whether fact `at` withdraws the claim that fact `claim` made, if it counts. A change
+	/// counts if its author may touch the entity that each operation is scoped to, whose
+	/// statements alone it removes: so one scoped to another entity, such as its author's own
+	/// record, which every member may touch, withdraws nothing.
+	pub(super) fn withdraws(&self, at: usize, claim: usize) -> bool {
+		self.facts[at].retracts.iter().any(|&(scope, statement)| {
+			(self.facts[claim].claims.iter()).any(|&(record, claimed)| {
+				claimed == statement && scope.is_none_or(|scope| scope == record)
+			})
+		})
+	}
+
+	/// Whether fact `at` rejects the claim that fact `claim` made, if it counts.
+	pub(super) fn rejects(&self, at: usize, claim: usize) -> bool {
+		self.facts[at].rejects.contains(&self.facts[claim].id)
 	}
 
 	/// Of the facts `among`, in their order, those that build on fact `made` and whose authors

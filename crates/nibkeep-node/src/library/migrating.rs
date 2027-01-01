@@ -151,9 +151,14 @@ impl Library {
 		rng: &mut impl CryptoRng,
 	) -> Result<Statement, NodeError> {
 		let storage = self.space(space)?.stored.log().state().storage();
-		let from = || write.replaces.iter().copied();
+		// By the IDs that they were written with, which every device knows them by.
+		let from = (write.replaces.iter())
+			.map(|&id| storage.named_by(id))
+			.collect::<Result<BTreeSet<_>, _>>()?;
+		let from = || from.iter().copied();
 		let mut id = migration::statement_id(space, migration, from(), n);
 		if storage.contains(id)?
+			|| storage.going_by(id)? != [id]
 			|| storage.superseded_at(id)?.is_some()
 			|| !storage.removals(id)?.is_empty()
 		{
@@ -178,6 +183,10 @@ impl Library {
 		for migration in &migrations {
 			if self.old_shapes(space, migration)?.is_empty() {
 				continue;
+			}
+			// Written unasked, it waits for a key that nobody who was ended holds.
+			if !self.settle_writing_key(space, wall_millis, rng)? {
+				break;
 			}
 			// What it writes is read as the newer versions of the types say, such as a field
 			// whose last writer wins, so the space learns of them first.
@@ -497,7 +506,7 @@ impl Library {
 				if seen.len() >= HISTORY_STEPS || !seen.insert(id) {
 					continue;
 				}
-				if let Some(written) = wrote_from.get(&id) {
+				if let Some(written) = wrote_from.get(&storage.named_by(id)?) {
 					follows
 						.entry(statement.id)
 						.or_default()

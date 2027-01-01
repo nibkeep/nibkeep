@@ -29,6 +29,8 @@
 //! entities, one of which it deletes. The library is opened with
 //! its files in the system's cache, as they are right after they were written.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::fs::File;

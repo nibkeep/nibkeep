@@ -1,6 +1,8 @@
 //! The key file of a replica: its keys at rest, unlocked by a passphrase or the platform's
 //! keystore.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;

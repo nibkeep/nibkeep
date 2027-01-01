@@ -21,7 +21,7 @@ use nibkeep_sync::mailbox::{MOST_RECOVERY_KEYS, RecoverySigner, SignedRecovery};
 
 use super::Library;
 use super::policies::assert;
-use super::revocation::Makers;
+use super::revocation::{Ending, Makers};
 use crate::NodeError;
 use crate::recovery_file::{RECOVERY_FILE, RecoveryFile};
 
@@ -903,15 +903,11 @@ impl Library {
 		// The new key is sealed to this replica too, which needs its encryption key on its
 		// record: a library's first replica states it only now, or as it first syncs.
 		self.record_own_endpoint(wall_millis, rng)?;
-		let roster = self.roster(personal)?;
-		self.rotate_revoking(
-			personal,
-			&[],
-			&[(code.record, code.key.clone())],
-			&roster,
-			wall_millis,
-			rng,
-		)?;
+		let ending = Ending {
+			codes: &[(code.record, code.key.clone())],
+			..Ending::default()
+		};
+		self.rotate(personal, &ending, wall_millis, rng)?;
 		// And in every other space that names it, each with a new key. The personal space's
 		// revocation is made: a space where this fails revokes after the next sync.
 		let _ = self.carry_codes(wall_millis, rng);

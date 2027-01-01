@@ -101,8 +101,9 @@ impl Library {
 	/// # Errors
 	///
 	/// Returns [`NodeError::NoRevision`] if a revision is not the folder's,
-	/// [`NodeError::NoPlaceHere`] if the copy is asked for and the space has none here, and an
-	/// error if the space or the copy cannot be read.
+	/// [`NodeError::NoPlaceHere`] if the copy is asked for and the space has none here,
+	/// [`NodeError::AiAgentMayNot`] if it is asked for and the library acts as an AI client, and
+	/// an error if the space or the copy cannot be read.
 	pub fn folder_diff(
 		&self,
 		space: SpaceId,
@@ -277,6 +278,7 @@ impl Library {
 		folder: EntityId,
 		shown: Shown,
 	) -> Result<(Vec<FileDiff>, Vec<String>), NodeError> {
+		self.check_reads_saves()?;
 		let _locked = self.lock_places()?;
 		let root = self.root_here(space, folder)?;
 		let index = self.index()?;

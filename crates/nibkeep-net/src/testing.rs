@@ -4,6 +4,8 @@
 //! says, unless it is one that nothing trusts. And a relay's mailboxes, kept in memory, at a
 //! mailbox endpoint of their own ([`TestMailbox`]).
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -14,7 +16,7 @@ use nibkeep_base::MailboxId;
 use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_relay::forward::Access;
 use nibkeep_relay::testing::Local;
-use nibkeep_sync::mailbox::{MailboxLink, Mailboxes, MemoryMailboxes, Token};
+use nibkeep_sync::mailbox::{LONGEST_CONNECTION, MailboxLink, Mailboxes, MemoryMailboxes, Token};
 use tokio::runtime::Runtime;
 
 use crate::{MailboxServer, Network};
@@ -161,9 +163,19 @@ impl<M: Mailboxes + Clone + Send + 'static> TestMailbox<M> {
 	/// If the endpoint cannot start.
 	#[must_use]
 	pub fn serve(secret: &[u8; 32], mailboxes: M) -> Self {
+		Self::serve_each(secret, mailboxes, LONGEST_CONNECTION)
+	}
+
+	/// As [`TestMailbox::serve`] says, with connections that last for `longest` at most.
+	///
+	/// # Panics
+	///
+	/// If the endpoint cannot start.
+	#[must_use]
+	pub fn serve_each(secret: &[u8; 32], mailboxes: M, longest: Duration) -> Self {
 		let network = Network::start_mailboxes(secret, None).expect("the endpoint starts");
-		let server =
-			MailboxServer::start(network, mailboxes.clone(), |_, _| {}).expect("it serves");
+		let started = MailboxServer::start_with(network, mailboxes.clone(), |_, _| {}, longest);
+		let server = started.expect("it serves");
 		Self {
 			key: Ed25519SigningKey::from_bytes(secret),
 			mailboxes,

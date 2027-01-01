@@ -1,5 +1,7 @@
 //! The crate's integration tests, one binary of them: each file is a module.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod accounts;
 mod addresses;
 mod ai_agent_keys;
@@ -33,7 +35,9 @@ mod import;
 mod infected_backups;
 mod infected_files;
 mod infected_in_groups;
+mod infected_kinds;
 mod infected_mailbox;
+mod infected_member_simulation;
 mod infected_simulation;
 mod invitations;
 mod languages;
@@ -109,9 +113,11 @@ mod spaces;
 mod sync;
 mod thumbnails;
 mod types;
+mod unread_changes;
 mod users;
 mod values_that_change;
 mod verify;
 mod versions;
 mod waiting;
 mod who_holds;
+mod writing_keys;

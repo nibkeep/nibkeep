@@ -71,7 +71,7 @@ async fn a_certificate_whose_key_has_not_come_yet_leaves_the_last_pair() {
 	let scratch = folder.join("renewal");
 	std::fs::create_dir_all(&scratch).expect("a folder");
 	let (new_certificate, new_key, second) = testing::self_signed(&scratch).expect("a certificate");
-	std::fs::copy(&new_certificate, &certificate).expect("copied");
+	std::fs::rename(&new_certificate, &certificate).expect("moved");
 	let refused = wait_for(&mut seen, |event| {
 		matches!(event, Event::CertificateRead | Event::CertificateNotRead(_))
 	})
@@ -89,7 +89,7 @@ async fn a_certificate_whose_key_has_not_come_yet_leaves_the_last_pair() {
 			.is_ok()
 	);
 	// Then its key.
-	std::fs::copy(&new_key, &key).expect("copied");
+	std::fs::rename(&new_key, &key).expect("moved");
 	let read = wait_for(&mut seen, |event| {
 		matches!(event, Event::CertificateRead | Event::CertificateNotRead(_))
 	})

@@ -48,6 +48,40 @@ impl Header for Change {
 	}
 }
 
+/// The header of a governing change that is not made yet, to ask whether it would count.
+struct Planned {
+	author: KeyId,
+	at: Timestamp,
+	space: SpaceId,
+}
+
+impl Header for Planned {
+	/// No other change's, as none has a header with this hash.
+	fn id(&self) -> ChangeId {
+		ChangeId::from_hash(Hash::of(b"a planned change"))
+	}
+
+	fn author(&self) -> KeyId {
+		self.author
+	}
+
+	fn timestamp(&self) -> Timestamp {
+		self.at
+	}
+
+	fn is_root(&self) -> bool {
+		false
+	}
+
+	fn space(&self) -> SpaceId {
+		self.space
+	}
+
+	fn purges_or_seals(&self) -> bool {
+		false
+	}
+}
+
 /// Whether the space's first change governs it, the governing changes that the replica can
 /// read, in their order, and their statuses.
 type Facts = (bool, Vec<Fact>, BTreeMap<ChangeId, Status>);
@@ -89,6 +123,21 @@ struct Ancestors {
 	/// For each revocation, how deep its walk went, and the changes it found.
 	walked: BTreeMap<ChangeId, (u64, BTreeSet<ChangeId>)>,
 }
+
+/// Whether a change that makes a field secret for good by `before` does so no longer by
+/// `after`, and whether another still makes such a field secret.
+fn lost_marks(before: &Governance, after: &Governance) -> (bool, bool) {
+	let (mut lost, mut others_stay) = (false, false);
+	for (field, marks) in before.secret_fields() {
+		let stay = after.made_secret(field);
+		if !stay.is_some_and(|stay| marks.is_subset(stay)) {
+			lost = true;
+			others_stay |= stay.is_some();
+		}
+	}
+	(lost, others_stay)
+}
+
 impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// What the governing changes that count say, read from them and their statuses unless
 	/// known already.
@@ -160,7 +209,12 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 		// What it decided before, by the groups it followed then.
 		self.governance(keys)?;
-		self.following = following;
+		let mut before = std::mem::replace(&mut self.following, following);
+		for followed in self.following.values_mut() {
+			if let Some(old) = before.remove(&followed.group()) {
+				followed.keep_decided(old);
+			}
+		}
 		self.govern(keys)
 	}
 
@@ -484,7 +538,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			false
 		} else if let Some(payload) = &payload
 			&& ((ai_agent && !fits_an_ai_agent(payload))
-				|| self.writes_secret_plainly(change, payload, &governance)?)
+				|| self.plain_parts(change, payload, &governance)?.any())
 		{
 			false
 		} else {
@@ -990,6 +1044,63 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok((governed, facts, statuses))
 	}
 
+	/// Whether a governing change that `author` made at `at` of these operations would count on
+	/// these parents, by the governing changes that this replica can read.
+	pub(super) fn would_count(
+		&self,
+		(author, at): (KeyId, Timestamp),
+		operations: &[Operation],
+		parents: &BTreeSet<ChangeId>,
+		keys: &SpaceKeys,
+	) -> Result<bool, LogError> {
+		let (governed, mut facts, _) = self.read_facts(keys)?;
+		if !governed {
+			return Ok(true);
+		}
+		let planned = Planned {
+			author,
+			at,
+			space: self.space,
+		};
+		let mut ancestry = self.fact_ancestry(&facts)?;
+		if let Some(ancestry) = &mut ancestry {
+			let mut known = BTreeSet::new();
+			for (index, fact) in facts.iter().enumerate() {
+				if self.had_by_any(fact.id(), parents)? {
+					known.insert(index);
+				}
+			}
+			ancestry.push(known);
+		}
+		let mut fact = Fact::read(&planned, operations);
+		fact.keep_signed();
+		// The clock is past every accepted change, so it comes last, as in the ancestry.
+		facts.push(fact);
+		let counting = decide(
+			&facts,
+			ancestry.as_deref(),
+			(self.space, Some(&self.following)),
+			|ancestor, of| {
+				if of == planned.id() {
+					Ok(ancestor == of || self.had_by_any(ancestor, parents)?)
+				} else {
+					self.had(ancestor, of)
+				}
+			},
+		)?;
+		Ok(counting.contains(&planned.id()))
+	}
+
+	/// Whether a change is one of these or an ancestor of one.
+	fn had_by_any(&self, change: ChangeId, of: &BTreeSet<ChangeId>) -> Result<bool, LogError> {
+		for &of in of {
+			if self.had(change, of)? {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
 	/// A governing change's status and what it says, if the replica can read it and it has
 	/// the form it must; `governed` notes whether it is a change without parents. A change
 	/// read before is not read again, but for its status.
@@ -1181,6 +1292,61 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		Ok(Roster::new(self.space, &self.governing_statements(keys)?))
 	}
 
+	/// The counting changes that end a replica or a recovery code: the revocations of
+	/// replicas' keys and of codes, and in a space with members every removal
+	/// ([`Log::removals`]). Whoever they ended may hold every space key whose rotation does not
+	/// build on them.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn ends(&self, keys: &SpaceKeys) -> Result<BTreeSet<ChangeId>, LogError> {
+		self.with_ends(keys, BTreeSet::clone)
+	}
+
+	/// Whether `keys` choose the key to write with for the ends that the log knows of now, or
+	/// it is taken as it is ([`SpaceKeys::choose`]).
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::Storage`] if the history cannot be read.
+	pub fn is_key_chosen(&self, keys: &SpaceKeys) -> Result<bool, LogError> {
+		self.with_ends(keys, |ends| keys.fits(ends))
+	}
+
+	/// Refuses to seal with a key that was chosen before the log learned of an end, as whoever
+	/// it ended may hold the key.
+	///
+	/// # Errors
+	///
+	/// Returns [`LogError::OutdatedKey`] then, and [`LogError::Storage`] if the history cannot
+	/// be read.
+	pub fn check_writing_key(&self, keys: &SpaceKeys) -> Result<(), LogError> {
+		if self.is_key_chosen(keys)? {
+			Ok(())
+		} else {
+			Err(LogError::OutdatedKey)
+		}
+	}
+
+	/// What `read` tells of the ends ([`Log::ends`]).
+	fn with_ends<T>(
+		&self,
+		keys: &SpaceKeys,
+		read: impl FnOnce(&BTreeSet<ChangeId>) -> T,
+	) -> Result<T, LogError> {
+		if let Some(ends) = self.ends.borrow().as_ref() {
+			return Ok(read(ends));
+		}
+		let mut ends: BTreeSet<ChangeId> = self.revocations(keys)?.into_iter().collect();
+		ends.extend(self.removals(keys)?);
+		let roster = self.roster(keys)?;
+		ends.extend((roster.codes()).flat_map(|code| code.revoked_by.iter().copied()));
+		let told = read(&ends);
+		*self.ends.borrow_mut() = Some(ends);
+		Ok(told)
+	}
+
 	/// Decides again which changes count, after a governing change could be read, and takes
 	/// in or sets aside every change whose decision changed. A change that counted and is set
 	/// aside leaves the state stale; what it purged is no longer purged, unless a change that
@@ -1226,6 +1392,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			&self.following,
 		);
 		*self.governance.borrow_mut() = Some(after.clone());
+		*self.ends.borrow_mut() = None;
 		let unchanged = *before == after;
 		for fact in &facts {
 			match (counting.contains(&fact.id()), statuses[&fact.id()]) {
@@ -1241,6 +1408,7 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				_ => {}
 			}
 		}
+		self.ignore_misfits()?;
 		// Whether an ordinary change counts depends on what the counting governing changes
 		// say alone.
 		if !unchanged {
@@ -1250,6 +1418,23 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			&& let Some(fresh) = self.state.storage().ordinary().empty_like()
 		{
 			self.rebuild(fresh, keys)?;
+		}
+		Ok(())
+	}
+
+	/// Has the governing changes that were read, and that do not have the form that they must,
+	/// add nothing: one may have been taken in by the rules of an earlier version.
+	fn ignore_misfits(&mut self) -> Result<(), LogError> {
+		let misfits: Vec<ChangeId> = (self.facts.borrow().iter())
+			.filter(|(_, read)| read.is_none())
+			.map(|(&id, _)| id)
+			.collect();
+		for id in misfits {
+			match self.read(self.history.status(id))? {
+				Some(Status::Ignored) | None => continue,
+				Some(status) => self.stale |= status == Status::Applied,
+			}
+			self.set_status(id, Status::Ignored)?;
 		}
 		Ok(())
 	}
@@ -1301,16 +1486,16 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			.is_some_and(|view| view.lost_listings(before.view().unwrap_or(&View::default())));
 		// A change that makes a field secret for good, which counts now: the ordinary changes
 		// that it does not build on may have written the field in plain since, or at the same
-		// time, and then add nothing. What it builds on stays as it was.
+		// time, and then add nothing. What it builds on was written before the field became
+		// secret, and adds what it holds, also where another such change, which did not know
+		// it, came first and it added nothing.
 		let built_on = self.ancestors_of_marks(after, before)?;
 		// One that no longer counts: those whose payloads added nothing, as they wrote the
-		// field in plain, may add what they hold again.
-		let freed = self.ancestors_of_marks(before, after)?;
-		if newly_governed
-			|| !losing.is_empty()
-			|| !built_on.is_empty()
-			|| !freed.is_empty()
-			|| purges_again
+		// field in plain, may add what they hold again; and if another still makes the field
+		// secret, those that only the first built on add nothing any more. A purge may add only
+		// some of what it states again, so it is decided again either way.
+		let (unmarked, exposed) = lost_marks(before, after);
+		if newly_governed || !losing.is_empty() || !built_on.is_empty() || unmarked || purges_again
 		{
 			for id in self.read(self.history.ids())? {
 				let Some(change) = self.read(self.history.change(id))? else {
@@ -1318,14 +1503,16 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				};
 				let ordinary = change.kind() == Kind::Ordinary;
 				let unseen = ordinary && built_on.iter().any(|ancestors| !ancestors.contains(&id));
-				let unmarked = ordinary
-					&& freed.iter().any(|ancestors| !ancestors.contains(&id))
-					&& self.read(self.history.status(id))? == Some(Status::Ignored);
+				let added_nothing = ordinary
+					&& (unmarked || !built_on.is_empty())
+					&& (!change.purges().changes.is_empty()
+						|| self.read(self.history.status(id))? == Some(Status::Ignored));
 				if newly_governed
 					|| losing.contains(change.author().as_bytes())
 					|| (purges_again && change.purges_or_restores())
 					|| unseen
-					|| unmarked
+					|| added_nothing
+					|| (ordinary && exposed)
 				{
 					candidates.insert(id);
 				}
@@ -1343,31 +1530,33 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			walked: BTreeMap::new(),
 		};
 		let mut recount = false;
-		let read_payloads = !built_on.is_empty();
+		// All of them too where they were taken in by the rules of an earlier version.
+		let read_payloads = !built_on.is_empty() || exposed || !before.governed();
+		let by = (before, after, read_payloads);
 		for id in candidates {
-			recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
+			recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 		}
 		// Changes that come to count, or no longer, as what restores comes to count too, are
 		// counted again until none does.
 		while recount {
 			recount = false;
 			for id in self.recount_purges()? {
-				recount |= self.decide_change(id, (after, read_payloads), &mut ancestors, keys)?;
+				recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 			}
 		}
 		Ok(())
 	}
 
-	/// Decides again whether an accepted ordinary change counts, and takes it in or sets it
-	/// aside; from what its payload writes too if it was set aside or added nothing, or,
-	/// with `read_payloads`, as a field became secret for good. One that counts and writes
-	/// plainly what its author knew to be secret adds nothing, and one that no longer does
-	/// adds what it holds. Returns whether it was set aside after its header was acted on, so
-	/// that what it purged is to be counted again.
+	/// Decides again whether an accepted ordinary change counts, by `governance`, where it was
+	/// decided by `before`, and takes it in or sets it aside; from what its payload writes too if
+	/// it was set aside or added nothing, or, with `read_payloads`, as a field became secret for
+	/// good. The parts of one that counts that write a secret in plain add nothing, and those
+	/// that no longer do add what they hold. Returns whether it was set aside after its header
+	/// was acted on, so that what it purged is to be counted again.
 	fn decide_change(
 		&mut self,
 		id: ChangeId,
-		(governance, read_payloads): (&Governance, bool),
+		(before, governance, read_payloads): (&Governance, &Governance, bool),
 		ancestors: &mut Ancestors,
 		keys: &SpaceKeys,
 	) -> Result<bool, LogError> {
@@ -1402,42 +1591,53 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 			return Err(error);
 		}
 		// An AI agent's change that writes what an AI agent may not is set aside, once its
-		// payload can be read; one that writes plainly what its author knew to be secret
-		// counts by its header, and its payload adds nothing. One that cannot be read yet is
-		// decided when it is completed, as is one set aside that comes to count.
+		// payload can be read; one that writes a secret in plain counts by its header, and that
+		// part of its payload adds nothing. One that cannot be read yet is decided when it is
+		// completed, as is one set aside that comes to count.
 		let ai_agent = governance.is_ai_agent(accepted.change.author().as_bytes());
 		// What added nothing for good stays so: a purged change has no payload left, and one
 		// that does not fit never will.
 		let added_nothing =
 			accepted.status == Status::Ignored && !self.read(self.history.is_change_purged(id))?;
-		let read =
-			ai_agent || read_payloads || accepted.status == Status::SetAside || added_nothing;
+		let states_again = !accepted.change.purges().changes.is_empty();
+		let read = ai_agent
+			|| read_payloads
+			|| states_again
+			|| accepted.status == Status::SetAside
+			|| added_nothing;
 		let payload = match payload {
 			Some(payload) => Some(payload),
 			None if counts && read => read_payload(&accepted, keys).ok().flatten(),
 			None => None,
 		};
-		let mut plainly = None;
+		// Whether its payload adds anything, without the parts that write a secret in plain, and
+		// whether the state holds what it does, as these are the parts that they were.
+		let mut adds = None;
 		if counts
 			&& read
 			&& let Some(payload) = &payload
 		{
 			counts = !ai_agent || fits_an_ai_agent(payload);
-			plainly = Some(self.writes_secret_plainly(&accepted.change, payload, governance)?);
+			let plain = self.plain_parts(&accepted.change, payload, governance)?;
+			let nothing = plain.leave_out_of(&mut payload.clone())
+				|| !self.payload_fits(&accepted.change, payload)?;
+			let is_held = accepted.status != Status::Applied
+				|| !states_again
+				|| plain == self.plain_parts(&accepted.change, payload, before)?;
+			adds = Some((!nothing, is_held));
 		}
 		match (counts, accepted.status) {
 			// What its header says stays acted on.
-			(true, Status::Applied) if plainly == Some(true) => {
+			(true, Status::Applied) if matches!(adds, Some((false, _))) => {
 				self.set_status(id, Status::Ignored)?;
 				self.stale = true;
 				Ok(false)
 			}
-			(true, Status::Ignored)
-				if added_nothing
-					&& plainly == Some(false)
-					&& let Some(payload) = &payload
-					&& self.payload_fits(&accepted.change, payload)? =>
-			{
+			(true, Status::Applied) if matches!(adds, Some((_, false))) => {
+				self.stale = true;
+				Ok(false)
+			}
+			(true, Status::Ignored) if added_nothing && matches!(adds, Some((true, _))) => {
 				self.set_status(id, Status::Pending)?;
 				self.complete(id, keys)?;
 				Ok(false)
@@ -1465,17 +1665,17 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		}
 	}
 
-	/// The ancestors of each change that makes a field secret for good by `of` and not by
-	/// `other`.
+	/// The ancestors of each change that makes a field secret for good by `after` and not by
+	/// `before`.
 	fn ancestors_of_marks(
 		&self,
-		of: &Governance,
-		other: &Governance,
+		after: &Governance,
+		before: &Governance,
 	) -> Result<Vec<BTreeSet<ChangeId>>, LogError> {
 		let mut ancestors = Vec::new();
-		for (field, marks) in of.secret_fields() {
+		for (field, marks) in after.secret_fields() {
 			for &mark in marks {
-				if !other
+				if !before
 					.made_secret(field)
 					.is_some_and(|known| known.contains(&mark))
 				{
@@ -1578,7 +1778,8 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 		while recount {
 			recount = false;
 			for id in self.recount_purges()? {
-				recount |= self.decide_change(id, (&governance, false), &mut ancestors, keys)?;
+				let by = (&governance, &governance, false);
+				recount |= self.decide_change(id, by, &mut ancestors, keys)?;
 			}
 		}
 		Ok(())
@@ -1631,8 +1832,9 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 	/// or one that restores came to count or stopped: what a counting change purges stays
 	/// purged unless a counting change that builds on it restores it, and what none of them
 	/// purges so is no longer purged. What comes to be purged again, as after a
-	/// change that restored it was set aside, is destroyed again. Returns the changes that
-	/// are no longer purged, which may count or not.
+	/// change that restored it was set aside, is destroyed again. Returns the changes to be
+	/// decided again: those that are no longer purged, and those purged that are set aside,
+	/// maybe for what a replica that never read them does not know.
 	fn recount_purges(&mut self) -> Result<Vec<ChangeId>, LogError> {
 		let mut purging: Vec<(ChangeId, Purges)> = Vec::new();
 		let mut all_restoring = BTreeSet::new();
@@ -1703,7 +1905,13 @@ impl<S: Statements, H: History<Error = S::Error>> Log<S, H> {
 				self.destroyed.restored.blobs.remove(&sealed);
 			}
 		}
-		Ok(unpurged)
+		let mut again = unpurged;
+		for &change in changes.keys() {
+			if self.read(self.history.status(change))? == Some(Status::SetAside) {
+				again.push(change);
+			}
+		}
+		Ok(again)
 	}
 
 	/// What the counting changes that purge, `purging`, keep purged, each item by the first

@@ -120,6 +120,10 @@ fn short(hash: &str) -> Option<String> {
 
 /// What Git prints for these arguments in the workspace, trimmed, if it runs and succeeds.
 /// It takes no lock that it can do without, so that a build never keeps a commit waiting.
+#[expect(
+	clippy::disallowed_methods,
+	reason = "a build takes the Git that whoever builds has, as Cargo takes their compiler"
+)]
 fn git(workspace: &Path, arguments: &[&str]) -> Option<String> {
 	let output = Command::new("git")
 		.args(arguments)

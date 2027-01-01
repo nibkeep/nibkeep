@@ -3,6 +3,7 @@
 //! take in every order. Changes that no device's log makes are made with `Change::create`,
 //! and the one bad signature by flipping one bit of a real one.
 
+use nibkeep_testkit::Only as _;
 use std::collections::BTreeSet;
 
 use nibkeep_base::cbor::{self, Value as Cbor};
@@ -284,7 +285,8 @@ impl Maker {
 		let parcel = self.devices[device]
 			.space
 			.purge(&key, &keys, [statement], wall, &mut rng)
-			.expect("makes the purge");
+			.expect("makes the purge")
+			.only();
 		self.rng = rng;
 		parcel
 	}

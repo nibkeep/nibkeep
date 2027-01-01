@@ -2,8 +2,9 @@
 //! mailboxes reads and writes it: a replica's [`Holder`] with the peer it syncs with, or a
 //! mailbox with the replica that uses it ([`crate::mailbox`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
+use std::num::NonZeroU64;
 
 use nibkeep_base::{Hash, SpaceId, StatementId};
 use nibkeep_log::{ChangeId, Parcel, WrappedBlobKey, WrappedKey};
@@ -12,11 +13,11 @@ use crate::session::Peer;
 use crate::{BlobBytes, Challenge, Holder, Holding, Listed, SyncError};
 
 /// A blob offered through `nibkeep/blob/1` or to a mailbox: its sealed hash and whole size,
-/// and, to a mailbox, whether it is to keep it.
+/// which holds a tag at least, and, to a mailbox, whether it is to keep it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Offered {
 	pub(crate) sealed: Hash,
-	pub(crate) size: u64,
+	pub(crate) size: NonZeroU64,
 	/// `Some` in an offer to a mailbox: whether it keeps the blob until an order releases
 	/// it, or for 30 days at most.
 	pub(crate) kept: Option<bool>,
@@ -24,6 +25,11 @@ pub(crate) struct Offered {
 
 /// What one side of a sync holds of a space, and takes in, with whom it syncs given.
 pub(crate) trait Side {
+	/// The spaces to sync, in the order in which this side syncs them as the initiator, as
+	/// [`Holder::in_turn`] says. A mailbox only answers.
+	fn in_turn(&mut self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, SyncError> {
+		Ok(spaces)
+	}
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError>;
 	fn listed(&mut self, space: SpaceId) -> Result<Listed, SyncError>;
 	/// A wrapped key that this side listed by its item's ID, if it still holds it.
@@ -36,6 +42,16 @@ pub(crate) trait Side {
 		id: ChangeId,
 		complete: bool,
 	) -> Result<Option<Parcel>, SyncError>;
+	/// Which of the changes that this side is about to send go behind the others, as
+	/// [`Holder::behind`] says. A mailbox, which does not know which changes count, names none.
+	fn behind(
+		&mut self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, SyncError> {
+		let _ = (space, changes);
+		Ok(BTreeMap::new())
+	}
 	/// The changes that this side is about to send a mailbox.
 	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError>;
 	fn account(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError>;
@@ -129,6 +145,10 @@ pub(crate) struct WithPeer<'h, H> {
 }
 
 impl<H: Holder> Side for WithPeer<'_, H> {
+	fn in_turn(&mut self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, SyncError> {
+		self.holder.in_turn(spaces).map_err(SyncError::holder)
+	}
+
 	fn prepare(&mut self, space: SpaceId) -> Result<(), SyncError> {
 		self.holder.prepare(space).map_err(SyncError::holder)
 	}
@@ -158,6 +178,14 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		self.holder
 			.parcel(space, &self.peer, id)
 			.map_err(SyncError::holder)
+	}
+
+	fn behind(
+		&mut self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, SyncError> {
+		(self.holder.behind(space, changes)).map_err(SyncError::holder)
 	}
 
 	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError> {
@@ -311,7 +339,7 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		};
 		let offers: Vec<(Hash, u64)> = offers
 			.iter()
-			.map(|offer| (offer.sealed, offer.size))
+			.map(|offer| (offer.sealed, offer.size.get()))
 			.collect();
 		self.holder
 			.takes_blobs(space, peer, &offers)
@@ -326,7 +354,7 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		bytes: &mut dyn Read,
 	) -> Result<bool, SyncError> {
 		self.holder
-			.receive_blob_from(space, offer.sealed, (offer.size, offset), bytes)
+			.receive_blob_from(space, offer.sealed, (offer.size.get(), offset), bytes)
 			.map_err(SyncError::holder)
 	}
 

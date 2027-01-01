@@ -4,16 +4,18 @@
 //!
 //! [files: purging versions]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/files.md#7-purging-versions
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use nibkeep_base::Hash;
+use nibkeep_log::{Change, ChangeId};
 use nibkeep_model::Value;
 use nibkeep_node::{DAY, Library, NodeError, Syncing};
 use nibkeep_std::CONTENT;
 
 use crate::common::devices::{Devices, bytes};
 use crate::common::in_process::{pipes, sync_in_memory};
+use crate::common::{changes_of, keys_since, own_key};
 use crate::packs::edit;
 use crate::receiving::Cut;
 use crate::versions::File;
@@ -123,6 +125,88 @@ fn a_device_makes_what_the_others_are_read_from_if_none_comes() {
 	assert_eq!(devices.blobs(0), 2, "a pack, and the newest version");
 	devices.sync(0, laptop);
 	assert_eq!(file.held_on(&devices, laptop), all_but(5, &[0]));
+}
+
+/// Revokes a device's replica on another device.
+fn revoke(devices: &mut Devices, on: usize, lost: usize) {
+	let lost = own_key(&devices.libraries[lost]).id();
+	let lost = (devices.libraries[on].replicas().expect("lists").into_iter())
+		.find(|replica| (replica.signing.as_ref()).is_some_and(|key| key.id() == lost))
+		.expect("lists it")
+		.id;
+	let at = devices.tick();
+	(devices.libraries[on].revoke(&[lost], at, &mut devices.rng)).expect("revokes");
+}
+
+/// How many changes the NAS wrote knowing of a governing change that came since it held
+/// `before`, each of them under the key that it writes with now.
+fn wrote_with_the_newest_key(devices: &mut Devices, before: &BTreeMap<ChangeId, Change>) -> usize {
+	let personal = devices.personal();
+	let at = devices.tick();
+	let own = own_key(&devices.libraries[0]).id();
+	let held = changes_of(&mut devices.libraries[0], personal, at);
+	devices.add(0, "one more", b"one more");
+	let holds = changes_of(&mut devices.libraries[0], personal, at);
+	let newest = (holds.iter().find(|(id, _)| !held.contains_key(*id)))
+		.expect("it wrote it")
+		.1
+		.epoch();
+	let wrote = keys_since(before, &held, own);
+	assert!(
+		wrote.iter().all(|key| *key == newest),
+		"{wrote:?}, not {newest}"
+	);
+	wrote.len()
+}
+
+/// What a device writes in place of what a purge takes, it writes as the sync ends, which may
+/// have brought the end of another device, too.
+#[test]
+fn what_a_device_makes_as_a_sync_ends_is_closed_to_whom_that_sync_ended() {
+	let (mut devices, laptop, file) = with_versions("purging, and an end", 5);
+	let phone = devices.pair("phone", None);
+	devices.sync(0, laptop);
+	revoke(&mut devices, laptop, phone);
+	let before = devices.sealed(laptop);
+	file.purge(&mut devices, laptop, 0).expect("purges");
+	assert_eq!(lose_new(&devices, laptop, &before), 2);
+	let (personal, at) = (devices.personal(), devices.tick());
+	let before = changes_of(&mut devices.libraries[0], personal, at);
+	devices.sync(0, laptop);
+	assert_eq!(
+		file.held_on(&devices, 0),
+		all_but(5, &[0]),
+		"it made a pack"
+	);
+	assert_ne!(wrote_with_the_newest_key(&mut devices, &before), 0);
+}
+
+/// Neither key is safe after two revocations at once, so a device makes one more: in a change
+/// that governs the space, before which it gives versions other sources, but none under a key
+/// that one of the ended devices holds.
+#[test]
+fn nothing_is_made_for_a_purge_that_is_set_aside_while_no_key_is_safe() {
+	let (mut devices, laptop, file) = with_versions("purging, two ends", 5);
+	let [phone, tablet, desktop] = ["phone", "tablet", "desktop"].map(|it| devices.pair(it, None));
+	for device in [laptop, phone, tablet, desktop] {
+		devices.sync(0, device);
+	}
+	revoke(&mut devices, laptop, phone);
+	file.purge(&mut devices, phone, 0).expect("purges");
+	devices.sync(phone, tablet);
+	devices.sync(tablet, laptop);
+	revoke(&mut devices, 0, desktop);
+	let (personal, at) = (devices.personal(), devices.tick());
+	let before = changes_of(&mut devices.libraries[0], personal, at);
+	// The NAS learns of the purge and of the phone's end at once.
+	devices.sync(0, laptop);
+	assert_eq!(
+		devices.libraries[0].set_aside().expect("lists").len(),
+		2,
+		"the pack too"
+	);
+	wrote_with_the_newest_key(&mut devices, &before);
+	assert_eq!(file.held_on(&devices, 0), all_but(5, &[]));
 }
 
 #[test]

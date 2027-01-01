@@ -624,7 +624,7 @@ impl Library {
 					Ok(working.statement(id)?.map(|statement| statement.entity))
 				})?;
 				for operation in &made {
-					working.apply(operation, at)?;
+					working.try_out(operation, at)?;
 				}
 				operations.extend(made);
 			}
@@ -1610,7 +1610,10 @@ where
 			let shown = resolve(state, types, languages, entity, &field, dating.day)?.0;
 			let target = form_of(state, entity, &field, &shown, of.as_ref())?;
 			// Forms of one value share its valid time.
-			let group = target.qualifiers.alternative().unwrap_or(target.id);
+			let group = match target.qualifiers.alternative() {
+				Some(group) => group,
+				None => state.storage().named_by(target.id)?,
+			};
 			let qualifiers = dated(target.qualifiers.valid_time().cloned())
 				.with(fields::ALTERNATIVE, Value::Text(group.to_string()));
 			let qualifiers = in_language(qualifiers, &value, language);
@@ -2174,8 +2177,9 @@ where
 		[corrected] if correcting => {
 			let group = corrected.qualifiers.alternative();
 			let others = state.forms(entity, field, corrected.id)?.len() > 1;
+			let named = state.storage().named_by(corrected.id)?;
 			(group.is_some() || others).then(|| Form {
-				group: group.unwrap_or(corrected.id),
+				group: group.unwrap_or(named),
 				language: corrected.qualifiers.language().map(str::to_owned),
 			})
 		}

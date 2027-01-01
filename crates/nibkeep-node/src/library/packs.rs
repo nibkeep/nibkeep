@@ -13,6 +13,7 @@ use nibkeep_store::{Counts, Loose, Made, Packed};
 
 use super::Library;
 use super::entities::display_name;
+use super::opening::remember_wrong;
 use super::planner::SMALL_PACK;
 use crate::role::{PackingLook, Records};
 use crate::{MemberRole, NodeError};
@@ -111,8 +112,8 @@ impl Library {
 		let keeps = |length: Option<u64>| all || length.is_some_and(|length| length <= SMALL_PACK);
 		let own = self.replica.signing.verifying_key().id();
 		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-		open.stored
-			.take_in_packs((own, &open.keys), &keeps, (most, stop))?;
+		let (_, dropped) = (open.stored).take_in_packs((own, &open.keys), &keeps, (most, stop))?;
+		remember_wrong(&self.directory, &dropped);
 		Ok(())
 	}
 
@@ -403,11 +404,13 @@ impl Library {
 		(wall_millis, stop): (u64, &dyn Fn() -> bool),
 		rng: &mut impl CryptoRng,
 	) -> Result<Packed, NodeError> {
-		let signing = &self.replica.signing;
-		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
-		let by = (signing, &open.keys);
-		let what = (file, SHRINKS_BY);
-		Ok((open.stored).pack_versions(by, what, (wall_millis, stop), rng)?)
+		self.sealing(space, (wall_millis, rng), |library, rng| {
+			let signing = &library.replica.signing;
+			let open = (library.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+			let by = (signing, &open.keys);
+			let what = (file, SHRINKS_BY);
+			Ok((open.stored).pack_versions(by, what, (wall_millis, stop), rng)?)
+		})
 	}
 
 	/// Lets go of the recipes of a space that packs make spare, and returns how many went.

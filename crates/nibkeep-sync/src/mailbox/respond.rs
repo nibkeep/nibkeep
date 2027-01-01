@@ -3,7 +3,8 @@
 
 use std::collections::BTreeSet;
 use std::io::Read;
-use std::time::Instant;
+use std::num::NonZeroU64;
+use std::time::{Duration, Instant};
 
 use nibkeep_base::cbor::{self, ToCbor, Value};
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
@@ -115,8 +116,8 @@ pub type Decided<T> = Result<T, Refusal>;
 pub struct MailboxOffer {
 	/// Its sealed hash.
 	pub sealed: Hash,
-	/// Its whole size, in bytes.
-	pub size: u64,
+	/// Its whole size, in bytes: a tag's at least, so none is empty.
+	pub size: NonZeroU64,
 	/// Whether it is a kept file; else a temporary one.
 	pub kept: bool,
 }
@@ -703,6 +704,13 @@ fn respond_with<T: Transport, M: Mailboxes>(
 	Ok(Served::Mailbox { caller, logs })
 }
 
+/// How long the relay waits for the next request in a connection whose requests took `spent` so
+/// far: a replica that asks now and then, and never syncs, would hold its place for good.
+fn wait_for_request(spent: Duration) -> Result<Duration, SyncError> {
+	let left = REQUESTS_TIME.checked_sub(spent).ok_or(SyncError::Busy)?;
+	Ok(left.min(REQUEST_WAIT))
+}
+
 /// Answers the requests of `caller`, whose hello the relay answered, and its sync, if it
 /// syncs, until it ends: what the sync did.
 fn answer_requests<T: Transport, M: Mailboxes>(
@@ -713,11 +721,7 @@ fn answer_requests<T: Transport, M: Mailboxes>(
 	let started = Instant::now();
 	let mut asked = 0;
 	loop {
-		// A replica that asks now and then, and never syncs, would hold its place for good.
-		let left = REQUESTS_TIME
-			.checked_sub(started.elapsed())
-			.ok_or(SyncError::Busy)?;
-		transport.next_within(left.min(REQUEST_WAIT));
+		transport.next_within(wait_for_request(started.elapsed())?);
 		let request = Request::receive(transport)?;
 		// Who may do what is asked anew for each request, as one may change it.
 		let access =
@@ -1227,5 +1231,187 @@ fn mailbox_offer(offer: &Offered) -> MailboxOffer {
 		sealed: offer.sealed,
 		size: offer.size,
 		kept: offer.kept.unwrap_or(false),
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_crypto::SigningKey;
+
+	use super::*;
+	use crate::TransportError;
+	use crate::blob::{BlobMessage, receive_hello};
+	use crate::mailbox::MemoryMailboxes;
+	use crate::session::hello_of;
+
+	/// A side of a connection, as the side that a hello comes to sees it, and that hello.
+	#[derive(Clone, PartialEq, Eq)]
+	struct Connection {
+		binding: [u8; 32],
+		peer: [u8; 32],
+		own: [u8; 32],
+		hello: Vec<u8>,
+	}
+
+	impl Transport for Connection {
+		fn send(&mut self, _: &[u8]) -> Result<(), TransportError> {
+			Ok(())
+		}
+
+		fn receive(&mut self) -> Result<Vec<u8>, TransportError> {
+			Ok(self.hello.clone())
+		}
+
+		fn binding(&self) -> [u8; 32] {
+			self.binding
+		}
+
+		fn own_endpoint(&self) -> [u8; 32] {
+			self.own
+		}
+
+		fn peer_endpoint(&self) -> [u8; 32] {
+			self.peer
+		}
+	}
+
+	/// What a signature is made for, and as what.
+	#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+	enum As {
+		Hello,
+		RecoveryHello,
+		RecoveryJoin,
+	}
+
+	impl As {
+		fn sign(
+			self,
+			key: &SigningKey,
+			on: &Connection,
+			(new, mailbox): (KeyId, MailboxId),
+		) -> Ed25519Signature {
+			let hello = hello_message(&on.binding, &on.peer, &on.own);
+			match self {
+				Self::Hello => key.sign_ed25519(HELLO, &hello),
+				Self::RecoveryHello => key.sign_ed25519(RECOVERY_HELLO, &hello),
+				Self::RecoveryJoin => key.sign_ed25519(
+					RECOVERY_JOIN,
+					&recovery_join_message(&on.binding, &on.peer, &on.own, &new, mailbox),
+				),
+			}
+		}
+	}
+
+	#[test]
+	fn a_connection_waits_for_requests_for_so_long_all_told() {
+		let second = Duration::from_secs(1);
+		let waits = |spent| wait_for_request(spent).ok();
+		assert_eq!(waits(Duration::ZERO), Some(REQUEST_WAIT));
+		assert_eq!(waits(REQUESTS_TIME.saturating_sub(second)), Some(second));
+		assert_eq!(waits(REQUESTS_TIME), Some(Duration::ZERO));
+		assert_eq!(waits(REQUESTS_TIME + second), None);
+	}
+
+	/// Every hello, signed for one connection and sent on each that differs from it in the
+	/// binding, in an endpoint or in which side is which, and signed as each other hello: it
+	/// checks only as what it was signed as, where it was signed for.
+	#[test]
+	fn a_hello_checks_only_in_its_connection_and_as_what_it_is() {
+		let key = SigningKey::from_bytes(&[1; 32]);
+		let new = SigningKey::from_bytes(&[2; 32]);
+		let mailbox = MailboxId::from_random_bytes([3; 16]);
+		let named = (new.id(), mailbox);
+		let here = Connection {
+			binding: [4; 32],
+			peer: [5; 32],
+			own: [6; 32],
+			hello: Vec::new(),
+		};
+		let mut elsewhere = vec![Connection {
+			peer: here.own,
+			own: here.peer,
+			..here.clone()
+		}];
+		for changed in 0..8_u8 {
+			let other = |bit: u8, is: [u8; 32]| if changed & bit == 0 { is } else { [7; 32] };
+			elsewhere.push(Connection {
+				binding: other(1, here.binding),
+				peer: other(2, here.peer),
+				own: other(4, here.own),
+				hello: Vec::new(),
+			});
+		}
+		for on in elsewhere {
+			for signed_as in [As::Hello, As::RecoveryHello, As::RecoveryJoin] {
+				let signature = || signed_as.sign(&key, &here, named);
+				let checks = |kind: As| on == here && signed_as == kind;
+				let short = key.short_key();
+				let sync = SyncMessage::Hello(Box::new(short), signature(), Vec::new()).encode();
+				assert_eq!(hello_of(&sync, &on).is_ok(), checks(As::Hello), "sync");
+				let mut blobs = Connection {
+					hello: BlobMessage::Hello(Box::new(short), signature()).encode(),
+					..on.clone()
+				};
+				assert_eq!(
+					receive_hello(&mut blobs).is_ok(),
+					checks(As::Hello),
+					"blobs"
+				);
+				let to_mailbox = checked(&on, &short, &signature(), mailbox);
+				assert_eq!(to_mailbox.is_ok(), checks(As::Hello), "mailbox");
+				// A recovery key that opens no mailbox is refused only once it checked.
+				let mut mailboxes = MemoryMailboxes::new();
+				let found = find(&on, &mut mailboxes, &short, &signature());
+				let of_a_hello = matches!(
+					found,
+					Err(SyncError::NotAllowed(
+						"a recovery key that opens no mailbox"
+					))
+				);
+				assert_eq!(of_a_hello, checks(As::RecoveryHello), "recovery hello");
+				// The new device's own signature is for the connection that it comes on.
+				let joining = RecoveryHello {
+					key: new.short_key(),
+					signature: As::Hello.sign(&new, &on, named),
+					recovery: short,
+					recovery_signature: signature(),
+					mailbox,
+				};
+				let joins = recovering(&on, &joining).is_ok();
+				assert_eq!(joins, checks(As::RecoveryJoin), "recovery join");
+			}
+		}
+	}
+
+	#[test]
+	fn a_recovery_code_joins_only_the_device_and_the_mailbox_that_it_signed() {
+		let (code, new, other) = (
+			SigningKey::from_bytes(&[1; 32]),
+			SigningKey::from_bytes(&[2; 32]),
+			SigningKey::from_bytes(&[3; 32]),
+		);
+		let mailboxes = [4, 5].map(|byte| MailboxId::from_random_bytes([byte; 16]));
+		let on = Connection {
+			binding: [6; 32],
+			peer: [7; 32],
+			own: [8; 32],
+			hello: Vec::new(),
+		};
+		let signed_for = (new.id(), mailboxes[0]);
+		for device in [&new, &other] {
+			for mailbox in mailboxes {
+				let hello = RecoveryHello {
+					key: device.short_key(),
+					signature: As::Hello.sign(device, &on, (device.id(), mailbox)),
+					recovery: code.short_key(),
+					recovery_signature: As::RecoveryJoin.sign(&code, &on, signed_for),
+					mailbox,
+				};
+				assert_eq!(
+					recovering(&on, &hello).is_ok(),
+					(device.id(), mailbox) == signed_for
+				);
+			}
+		}
 	}
 }

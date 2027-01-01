@@ -392,13 +392,7 @@ fn passphrase_file(test: &Test, name: &str, contents: &str) -> std::path::PathBu
 	let folder = test.here.with_extension("passphrases");
 	std::fs::create_dir_all(&folder).expect("makes a folder");
 	let path = folder.join(name);
-	std::fs::write(&path, contents).expect("writes the file");
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))
-			.expect("makes it private");
-	}
+	nibkeep_testkit::write_private(&path, contents);
 	path
 }
 
@@ -472,28 +466,24 @@ fn a_passphrase_file_must_be_private_and_hold_one() {
 		)),
 		"{error}"
 	);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let open = passphrase_file(&test, "open", "correct horse");
-		std::fs::set_permissions(&open, std::fs::Permissions::from_mode(0o640))
-			.expect("lets the group read it");
-		assert_eq!(
-			test.nib(&[
-				"--passphrase-file",
-				open.to_str().expect("UTF-8"),
-				"init",
-				"--name",
-				"Ada"
-			])
-			.expect_err("readable by others")
-			.to_string(),
-			format!(
-				"others can read the passphrase file {}; make it yours alone, such as with chmod 600",
-				open.display()
-			)
-		);
-	}
+	let open = passphrase_file(&test, "open", "correct horse");
+	nibkeep_testkit::let_others_read(&open);
+	assert_eq!(
+		test.nib(&[
+			"--passphrase-file",
+			open.to_str().expect("UTF-8"),
+			"init",
+			"--name",
+			"Ada"
+		])
+		.expect_err("readable by others")
+		.to_string(),
+		format!(
+			"others can read the passphrase file {}; {}",
+			open.display(),
+			nibkeep_drives::how_to_make_private(&open)
+		)
+	);
 	assert!(!test.here.join(".nib").exists(), "nothing was started");
 	assert_eq!(test.asked, 0);
 }

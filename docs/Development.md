@@ -18,7 +18,7 @@ What cargo starts in the workspace, such as `cargo run --bin nib` and the tests,
 
 Continuous integration runs the same checks on Linux, and the tests on Linux, Windows and macOS. It also checks the minimum Rust version from `Cargo.toml`, and that the crates meant for phones build for iOS and Android. To check those phone targets yourself, add them with `rustup target add aarch64-apple-ios aarch64-linux-android` and run `cargo check` with `--target` and the crates listed under `phones` in `.github/workflows/ci.yml`. Some dependencies compile C code for phones (BLAKE3, SQLite, ring), which needs Xcode for iOS and the Android NDK for Android. Without Xcode, `cargo check --locked --target aarch64-apple-ios -p netdev -p netwatch`, which CI runs too, checks the networking crates for iOS.
 
-macOS and iOS are checked only in the weekly run and when the workflow is started by hand. The long tests, which run the simulations with many seeds, every fuzz target and power cuts, and the end-to-end tests are run by hand, as the sections below describe.
+macOS and iOS are checked only in the weekly run and when the workflow is started by hand. The long tests, which run the simulations with many seeds, every small case, every fuzz target and power cuts, and the end-to-end tests are run by hand, as the sections below describe.
 
 ## End-to-end tests
 
@@ -129,6 +129,33 @@ NIBKEEP_LAZYFS=~/Work/lazyfs/lazyfs/build/lazyfs cargo test -p nibkeep-store --t
 
 `NIBKEEP_POWER_LOSS_ROUNDS` sets how many power cuts each makes, and how many crashes `place_crashes` makes; the long tests make 200. The encrypted database's test fails when LazyFS keeps its files on a btrfs disk, and passes with `CARGO_TARGET_DIR` on tmpfs; the library's passes on both.
 
+## Small cases
+
+Some tests try every small case of a rule: all that a few devices may write or do, up to a number of steps and in every order. Others write longer cases at random, the same ones each time. The usual tests take a part of the cases, or fewer steps. The rest takes about half an hour and is run by hand after a change to which changes count, to purges, secrets or keys, or to a relay's mailboxes:
+
+```sh
+cargo test --release -p nibkeep-governance --test tests -- --ignored small_cases::
+cargo test --release -p nibkeep-log --test tests -- --ignored small_cases::
+cargo test --release -p nibkeep-relay --test tests -- --ignored life::
+```
+
+## What Windows does otherwise
+
+Windows breaks what a program for Linux or macOS takes for granted. Each line is one such rule, what the code does about it, and the tests that keep it, by crate, module and name; `scripts/tests/test_guarantees.py` checks that they are there. Read them before you write code that touches files, names or programs, and add the next one that is found.
+
+- **A new file takes its rights from its folder,** and Rust's `mode` and `permissions` say nothing of who may read it. A file with a passphrase, a key or a token is made by `nibkeep_drives::make_private_file`, or in a folder by `make_private_folder`, and one that a person made is read only if `others_may_open` says no: `nibkeep-drives private::a_private_file_is_its_owners_alone_and_replaces_nothing`, `nibkeep-drives private::a_file_that_others_read_or_write_is_told_and_the_command_closes_it`, `nibkeep-drives private::what_is_made_in_a_private_folder_is_private_too`, `nibkeep-cli init::a_passphrase_file_must_be_private_and_hold_one`.
+- **A program started by its name alone is looked for in the current folder first,** where anyone may have put one. Programs start through `nibkeep_node::programs`, by a full path: `nibkeep-node programs::a_program_is_never_found_in_the_folder_that_this_one_runs_in`, `nibkeep-node programs::a_program_starts_by_its_full_path_alone`, `nibkeep-node at_login::windows_own_programs_run_and_none_of_the_current_folder`.
+- **A name may lead elsewhere:** `C:notes` to another drive, `notes.txt:hidden` into a file, `NUL.txt` to a device, and `notes.` to `notes`. Every name that comes from another device passes `fits_this_system`: `nibkeep-node paths::windows_takes_only_names_it_can_write`, `nibkeep-node checkouts::a_file_whose_name_windows_reads_as_another_path_is_checked_out_nowhere_there`, `nibkeep-node secret_files::a_secret_file_whose_name_windows_reads_as_another_path_is_saved_nowhere_there`, `nibkeep-node place_git::a_repository_whose_name_windows_reads_as_another_path_is_not_cloned_there`.
+- **Names in other case are one file,** as on macOS: `nibkeep-node paths::names_of_git_and_the_library_are_reserved_however_spelled`, `nibkeep-node secrecy::the_case_of_a_name_never_makes_a_file_ordinary`, `nibkeep-node places::nibignore_leaves_out_what_git_would_and_nothing_else`, `nibkeep-node folders::a_folder_renamed_in_case_alone_is_renamed_everywhere`.
+- **A link to a folder is a junction,** which a person makes without an administrator's rights, and which is no symbolic link to a program that asks for one: `nibkeep-drives junction::a_junction_leads_to_its_folder_and_goes_without_it`, `nibkeep-node place_devices::an_update_writes_nothing_through_a_link_that_comes_on_its_way_meanwhile`.
+- **A file that a program has open is neither replaced nor deleted,** nor a folder renamed with one in it, so what fails for that is tried again: `nibkeep-node rename::a_folder_waits_for_the_program_that_holds_a_file_in_it`, `nibkeep-node place_in_step::a_file_that_a_program_keeps_open_waits_until_it_is_closed_or_a_day_is_over`, `nibkeep-node place_saves_unasked::a_file_that_a_program_writes_is_kept_once_it_is_closed`.
+- **A rename replaces a file that is there,** and a path longer than 260 characters needs another form: `nibkeep-drives rename::a_long_path_and_other_case_are_renamed_and_nothing_is_replaced`, `nibkeep-cli folders::a_clone_reads_its_long_paths_where_it_is_then`.
+- **A canonical path begins with `\\?\`,** which Windows' own tools do not read: `nibkeep-node at_login::canonical_paths_are_written_as_windows_tools_write_them`.
+- **A backslash parts folders,** so Git takes `\\server\share` in a clone's address for a folder on another computer, which Windows then signs in to: `nibkeep-node place_git::addresses_that_could_make_git_run_anything_but_a_clone_are_refused`.
+- **A file has no number in what Rust says of it,** as it has on Unix, so one put in another's place is told from it by what Windows says of the open file: `nibkeep-drives number::an_open_file_is_told_from_the_one_that_took_its_place`, `nibkeep-node walk::a_file_put_in_another_s_place_is_neither_read_nor_taken_for_it`.
+- **An empty file on demand is there always,** as nothing of it could be fetched: `nibkeep-drives cloud::an_empty_file_is_never_away`, `nibkeep-node place_on_demand::an_empty_file_is_on_the_disk_whatever_was_there_before`.
+- **A drive's letter says nothing of what is behind it:** another drive tomorrow, a share, or none: `nibkeep-node place::a_drive_that_is_not_there_is_not_taken_for_a_network_drive`, `nibkeep-node place::a_share_is_a_network_drive`.
+
 ## Fuzzing
 
 Everything that NibKeep reads from a disk or another device has a fuzz target in `fuzz/`, its own workspace, which starts from a copy of the workspace's lock file. Fuzzing needs nightly Rust and `cargo install --locked cargo-fuzz@0.13.2`:
@@ -136,10 +163,18 @@ Everything that NibKeep reads from a disk or another device has a fuzz target in
 ```sh
 cp Cargo.lock fuzz/
 cd fuzz
-cargo +nightly fuzz run log corpus/log seeds/log -- -max_total_time=300
+cargo test write_large_inputs -- --ignored
+for target in $(cargo +nightly fuzz list); do
+  for length in 8192 1048576; do
+    cargo +nightly fuzz run "$target" "corpus/$target" "seeds/$target" -- -max_len=$length \
+      -malloc_limit_mb=32 -rss_limit_mb=1024 -timeout=60 -max_total_time=300
+  done
+done
 ```
 
-New inputs go to `corpus/`, which is not kept. An input that fails goes to `artifacts/`; once the bug is fixed, copy it into `seeds/<target>/`, so that every push replays it with `cargo test --manifest-path fuzz/Cargo.toml`.
+Each target runs for 10 minutes: first with short inputs, of which it tries many, then with inputs of up to 1 MiB, which are long enough to pass the limits on how many items and pieces are read. No reader takes 32 MiB at once or 60 seconds for one, so an input that does has found a fault.
+
+New inputs go to `corpus/`, which is not kept. An input that fails goes to `artifacts/`; once the bug is fixed, copy it into `seeds/<target>/`, so that every push replays it with `cargo test --manifest-path fuzz/Cargo.toml`. The replay also makes large inputs, up to the 16 MiB of the longest message (`fuzz/tests/large/`), and on Linux it limits the time and the memory that each input takes.
 
 ## Coverage
 

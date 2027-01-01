@@ -587,6 +587,176 @@ fn an_invitation_takes_three_tries_and_expires() {
 }
 
 #[test]
+fn the_right_invitation_code_typed_after_its_time_ran_out_adds_nobody() {
+	let mut rng = TestRng::new("an invitation typed too late");
+	let mut ada = user_library("Ada", "laptop", &mut rng);
+	let mut bea = user_library("Bea", "phone", &mut rng);
+	let at = now() + 100_000;
+	let space = ada
+		.create_space("Household", at, &mut rng)
+		.expect("makes it");
+	let shown = PairingCode::generate(&mut rng);
+	let ada_network = ada.network(NetworkOptions::LOCAL).expect("starts");
+	let timeout = Duration::from_secs(2);
+	let (over, done) = (AtomicBool::new(false), AtomicBool::new(false));
+	let asked = AtomicUsize::new(0);
+	// The first try ends only once the time is over, which a wrong code does not renew.
+	let wrong_try = |_: &NodeError, _| {
+		std::thread::sleep(timeout);
+		over.store(true, Ordering::Relaxed);
+	};
+	let (invited, joined) = std::thread::scope(|scope| {
+		let invited = scope.spawn(|| {
+			let invited = invite(
+				&mut ada,
+				&ada_network,
+				&Invitation {
+					space,
+					role: MemberRole::Editor,
+					person: None,
+				},
+				&shown,
+				&mut |_| {
+					asked.fetch_add(1, Ordering::Relaxed);
+					true
+				},
+				Showing {
+					timeout,
+					wrong_try: &wrong_try,
+				},
+				&|| at + 1_000,
+				&mut TestRng::new("Ada, too late"),
+			);
+			over.store(true, Ordering::Relaxed);
+			while !done.load(Ordering::Relaxed) {
+				if let Ok(Some(late)) = ada_network.accept(Some(Duration::from_millis(50))) {
+					late.end_with(&nibkeep_sync::end_message(Reason::Busy));
+				}
+			}
+			invited
+		});
+		let mut type_in = |typed: &PairingCode| {
+			let bea_network = bea.network(NetworkOptions::LOCAL).expect("starts");
+			bea_network.remember(
+				ada_network.endpoint(),
+				&ada_network.local_addresses(),
+				Some(&shown.invitation_announcement()),
+			);
+			join_space(
+				&mut bea,
+				&bea_network,
+				typed,
+				TIMEOUT,
+				&|| at + 1_000,
+				&mut rng,
+			)
+		};
+		let first = type_in(&mistyped(&shown));
+		assert!(first.is_err(), "{first:?}");
+		while !over.load(Ordering::Relaxed) {
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		let joined = type_in(&shown);
+		done.store(true, Ordering::Relaxed);
+		(invited.join().expect("Ada ran"), joined)
+	});
+	assert!(
+		matches!(invited, Err(NodeError::InvitationExpired)),
+		"{invited:?}"
+	);
+	assert!(joined.is_err(), "{joined:?}");
+	assert_eq!(asked.into_inner(), 0, "nobody is asked about a late code");
+	assert_eq!(roles(&ada, space).len(), 1);
+	assert_eq!(bea.spaces(), vec![bea.personal_space()]);
+}
+
+/// A device on the network that announces the digits of an invitation's code that it does not
+/// have, and guesses it: an admin that never gets to offer anything.
+struct Guesser;
+
+impl nibkeep_sync::Inviting for Guesser {
+	type Error = std::io::Error;
+
+	fn offer<R: nibkeep_crypto::rand_core::CryptoRng>(
+		&mut self,
+		_: &nibkeep_governance::InvitationRequest,
+		_: &[u8; 32],
+		_: &mut R,
+	) -> Result<Option<nibkeep_governance::Offer>, Self::Error> {
+		Err(std::io::Error::other("it guessed the code"))
+	}
+
+	fn grant<R: nibkeep_crypto::rand_core::CryptoRng>(
+		&mut self,
+		_: &str,
+		_: &mut R,
+	) -> Result<nibkeep_governance::InvitationGrant, Self::Error> {
+		Err(std::io::Error::other("it guessed the code"))
+	}
+
+	fn record<R: nibkeep_crypto::rand_core::CryptoRng>(
+		&mut self,
+		_: &mut R,
+	) -> Result<(), Self::Error> {
+		Err(std::io::Error::other("it guessed the code"))
+	}
+}
+
+#[test]
+fn an_invitation_code_that_a_person_typed_is_guessed_three_times_at_most() {
+	let mut rng = TestRng::new("strangers who invite");
+	let mut bea = user_library("Bea", "phone", &mut rng);
+	let typed: PairingCode = "37-482-177".parse().expect("a code");
+	let strangers: Vec<nibkeep_node::Network> = (21..=28)
+		.map(|byte| {
+			nibkeep_node::Network::start(&[byte; 32], NetworkOptions::LOCAL).expect("starts")
+		})
+		.collect();
+	let bea_network = bea.network(NetworkOptions::LOCAL).expect("starts");
+	for stranger in &strangers {
+		bea_network.remember(
+			stranger.endpoint(),
+			&stranger.local_addresses(),
+			Some(&typed.invitation_announcement()),
+		);
+	}
+	let guesses = AtomicUsize::new(0);
+	let done = AtomicBool::new(false);
+	let joined = std::thread::scope(|scope| {
+		for (index, network) in strangers.iter().enumerate() {
+			let (guesses, done) = (&guesses, &done);
+			scope.spawn(move || {
+				let mut rng = TestRng::new(&format!("inviting guesser {index}"));
+				let guess: PairingCode = format!("37-482-20{index}").parse().expect("a code");
+				while !done.load(Ordering::Relaxed) {
+					let Ok(Some(mut connection)) = network.accept(Some(Duration::from_millis(50)))
+					else {
+						continue;
+					};
+					guesses.fetch_add(1, Ordering::Relaxed);
+					let invited =
+						nibkeep_sync::invite(&mut connection, &mut Guesser, &guess, &mut rng);
+					assert!(matches!(invited, Err(SyncError::WrongCode)), "{invited:?}");
+				}
+			});
+		}
+		let joined = join_space(
+			&mut bea,
+			&bea_network,
+			&typed,
+			TIMEOUT,
+			&|| now() + 60_000,
+			&mut rng,
+		);
+		done.store(true, Ordering::Relaxed);
+		joined
+	});
+	assert!(joined.is_err_and(|error| error.is_wrong_code()));
+	assert_eq!(guesses.into_inner(), nibkeep_node::CODE_TRIES);
+	assert_eq!(bea.spaces(), vec![bea.personal_space()]);
+}
+
+#[test]
 fn a_mistyped_invitation_code_is_typed_again() {
 	let mut rng = TestRng::new("an invitation typed again");
 	let mut ada = user_library("Ada", "laptop", &mut rng);

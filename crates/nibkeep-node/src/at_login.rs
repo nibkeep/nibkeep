@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
@@ -24,7 +24,7 @@ pub mod app;
 
 use crate::info::write_file;
 use crate::locks::take_alone;
-use crate::{Background, BackgroundOptions, Closed, Library, NodeError};
+use crate::{Background, BackgroundOptions, Closed, Library, NodeError, programs};
 
 /// The list of libraries that the service syncs from login, and the copy that serves them.
 const LIST: &str = "sync-at-login";
@@ -393,7 +393,8 @@ pub fn service_running(settings: &Path) -> Result<bool, NodeError> {
 /// within a few seconds, as one that is gone.
 #[must_use]
 pub fn service_version(program: &Path) -> Option<String> {
-	let mut child = Command::new(program)
+	let mut child = programs::command(program)
+		.ok()?
 		.arg("--version")
 		.stdin(Stdio::null())
 		.stdout(Stdio::piped())
@@ -486,7 +487,7 @@ fn name_in(list: &mut AtLogin, own: &Path, version_of: &VersionOf<'_>) -> (bool,
 ///
 /// Returns an error if it cannot be started.
 pub fn start_service(program: &Path) -> Result<(), NodeError> {
-	let mut command = Command::new(program);
+	let mut command = programs::command(program).map_err(NodeError::file(program))?;
 	command
 		.stdin(Stdio::null())
 		.stdout(Stdio::null())
@@ -1642,6 +1643,8 @@ mod run {
 
 	#[cfg(test)]
 	mod tests {
+		use std::ffi::OsString;
+		use std::os::windows::ffi::OsStringExt as _;
 		use std::path::Path;
 
 		use super::value_of;
@@ -1655,6 +1658,12 @@ mod run {
 			for path in ["C:\\a\" --service \"b.exe", "C:\\a\nb.exe", "C:\\a\0b.exe"] {
 				assert!(value_of(Path::new(path)).is_err(), "{path:?}");
 			}
+			// Half of a pair of UTF-16, as a folder's name on Windows may hold.
+			let mut wide: Vec<u16> = r"C:\Ada ".encode_utf16().collect();
+			wide.push(0xd800);
+			wide.extend(r"\nibsync.exe".encode_utf16());
+			let path = OsString::from_wide(&wide);
+			assert!(value_of(Path::new(&path)).is_err(), "{path:?}");
 		}
 	}
 }
@@ -1864,7 +1873,8 @@ foreach ($program in $programs) {{
 		use std::os::windows::process::CommandExt;
 		const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 		let system = system_folder()?;
-		let mut command = Command::new(system.join(r"WindowsPowerShell\v1.0\powershell.exe"));
+		let program = system.join(r"WindowsPowerShell\v1.0\powershell.exe");
+		let mut command = crate::programs::command(&program)?;
 		command
 			.current_dir(&system)
 			.creation_flags(CREATE_NO_WINDOW)
@@ -1918,7 +1928,7 @@ foreach ($program in $programs) {{
 		use std::time::{Duration, Instant};
 
 		use super::{
-			FirewallBlock, PATIENCE, blocks_script, netsh_script, parse_blocks, powershell_command,
+			FirewallBlock, blocks_script, netsh_script, parse_blocks, powershell_command,
 			powershell_output, system_folder, without_verbatim,
 		};
 
@@ -1941,6 +1951,8 @@ foreach ($program in $programs) {{
 			let here = format!("-WorkingDirectory '{}'", folder.display());
 			let there = format!("-WorkingDirectory '{}'", system.display());
 			assert!(script.contains(&there), "{script}");
+			// Without `/d`, `cmd` would run what the person's registry names for each start.
+			assert!(script.contains("/d /s /c"), "{script}");
 			for script in [script.replace(&there, &here), script] {
 				let ran = powershell_command(&script)
 					.expect("PowerShell is found")
@@ -2014,12 +2026,16 @@ foreach ($program in $programs) {{
 			);
 		}
 
+		/// How long a test waits for PowerShell, which takes far longer than a person waits
+		/// while the other tests keep the computer busy.
+		const UNHURRIED: Duration = Duration::from_mins(2);
+
 		#[test]
 		fn the_script_runs_to_its_end_in_windows_powershell() {
 			// Programs with quotes of every kind, which no rule names, and no network: the
 			// script gets to its end, and what it prints, without a byte order mark, parses.
 			let programs = [PathBuf::from(r"C:\Ada's O’Brien ‘tools‛\nib.exe")];
-			let printed = powershell_output(&blocks_script(&[], &programs), PATIENCE)
+			let printed = powershell_output(&blocks_script(&[], &programs), UNHURRIED)
 				.expect("PowerShell starts");
 			assert_eq!(printed.trim_end(), "end", "{printed:?}");
 			// And what this computer's own networks and rules come to: no rule blocks a
@@ -2040,7 +2056,7 @@ foreach ($program in $programs) {{
 			// its interface, so each must be one that Windows gives a network.
 			let indices = powershell_output(
 				"Get-NetConnectionProfile | ForEach-Object { $_.InterfaceIndex }",
-				PATIENCE,
+				UNHURRIED,
 			)
 			.expect("PowerShell starts");
 			let indices: Vec<u32> = indices

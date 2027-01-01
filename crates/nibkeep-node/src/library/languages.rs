@@ -71,7 +71,11 @@ impl Library {
 	/// hold the lists.
 	pub(crate) fn refresh_languages(&mut self) -> Result<(), NodeError> {
 		let state = self.spaces[&self.info.personal].stored.log().state();
-		let (settings, statements) = read_lists(state, &self.info)?;
+		let (settings, mut statements) = read_lists(state, &self.info)?;
+		// Also by the IDs that operations name them by.
+		for id in statements.clone() {
+			statements.insert(state.storage().named_by(id)?);
+		}
 		self.languages = settings.in_use();
 		self.language_statements = statements;
 		Ok(())

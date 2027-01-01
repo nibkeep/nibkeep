@@ -25,6 +25,7 @@ use rusqlite::{
 use crate::blobs::{BlobLock, ignore_missing, sync_directory};
 use crate::file::{APPLICATION_ID, prepare_once, synchronize_fully};
 use crate::lock_file::LockFile;
+use crate::marks;
 use crate::salvage::past_damage;
 
 /// The most bytes that a sealed blob kept as a row has.
@@ -119,7 +120,7 @@ impl SmallBlobs {
 		if result.as_ref().is_err_and(is_damage) {
 			self.close();
 			// A mark that cannot be written now is, as the next read meets the damage.
-			let _ = fs::write(self.folder.join(MARK), []);
+			let _ = marks::put(&self.folder.join(MARK));
 		}
 		result
 	}
@@ -506,7 +507,7 @@ pub(crate) fn check(folder: &Path) -> io::Result<Vec<String>> {
 	};
 	let problems: Vec<String> = problems.into_iter().filter(|found| found != "ok").collect();
 	if !problems.is_empty() {
-		fs::write(folder.join(MARK), [])?;
+		marks::put(&folder.join(MARK))?;
 	}
 	Ok(problems)
 }

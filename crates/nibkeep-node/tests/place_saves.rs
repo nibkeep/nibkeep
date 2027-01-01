@@ -96,7 +96,13 @@ impl Place {
 }
 
 pub(crate) fn list(library: &Library, folder: EntityId) -> Vec<Save> {
-	(library.saves_in_folder(library.personal_space(), folder)).expect("lists")
+	list_in(library, library.personal_space(), folder)
+}
+
+/// Those of a folder of `space`.
+fn list_in(library: &Library, space: nibkeep_base::SpaceId, folder: EntityId) -> Vec<Save> {
+	let saves = library.saves().expect("the person's");
+	saves.in_folder(space, folder).expect("lists")
 }
 
 /// The path of each save, what it holds, and whether it is past, the newest first.
@@ -104,9 +110,13 @@ pub(crate) fn texts(library: &Library, folder: EntityId) -> Vec<(String, String,
 	(list(library, folder).into_iter())
 		.map(|save| {
 			let mut text = String::new();
-			(library.open_save(&save).expect("opens"))
-				.read_to_string(&mut text)
-				.expect("reads");
+			(library
+				.saves()
+				.expect("the person's")
+				.open(&save)
+				.expect("opens"))
+			.read_to_string(&mut text)
+			.expect("reads");
 			(save.path, text, save.is_past)
 		})
 		.collect()
@@ -227,7 +237,12 @@ fn a_new_file_named_goes_by_force_once_a_save_of_it_is_kept() {
 	// Nothing goes that was not named, and what went comes back.
 	assert!(place.root.join("drafts/other.md").exists());
 	let save = list(&place.library, place.folder).remove(0);
-	place.library.restore_save(&save).expect("restores");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&save)
+		.expect("restores");
 	assert_eq!(place.read("drafts/new.md"), "never committed\n");
 	// A folder that it leaves empty goes too, unless the space holds the folder.
 	let both = [new[0].clone(), "drafts/other.md".to_owned()];
@@ -432,7 +447,9 @@ fn checking_the_library_reads_the_saves_and_names_a_damaged_one() {
 	assert_eq!(damaged[0].path, "video");
 	place
 		.library
-		.delete_saves(&[damaged[0].id])
+		.saves()
+		.expect("the person's")
+		.delete(&[damaged[0].id])
 		.expect("deletes");
 	assert!(place.library.verify(now()).expect("checks").is_sound());
 }
@@ -442,9 +459,14 @@ fn save_of(place: &Place, text: &str) -> Save {
 	(list(&place.library, place.folder).into_iter())
 		.find(|save| {
 			let mut held = String::new();
-			(place.library.open_save(save).expect("opens"))
-				.read_to_string(&mut held)
-				.expect("reads");
+			(place
+				.library
+				.saves()
+				.expect("the person's")
+				.open(save)
+				.expect("opens"))
+			.read_to_string(&mut held)
+			.expect("reads");
 			held == text
 		})
 		.expect("is kept")
@@ -470,7 +492,12 @@ fn a_save_comes_back_and_what_was_there_is_kept_first() {
 	place.write("a.md", "a, third\n");
 	// The third was never looked at: bringing the first back keeps it.
 	let first = save_of(&place, "a, first\n");
-	let written = place.library.restore_save(&first).expect("restores");
+	let written = place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&first)
+		.expect("restores");
 	assert_eq!(written.written, ["a.md"]);
 	assert_eq!(written.aside, []);
 	let third = save_of(&place, "a, third\n");
@@ -478,9 +505,19 @@ fn a_save_comes_back_and_what_was_there_is_kept_first() {
 	assert_eq!(place.read("a.md"), "a, first\n");
 	assert_eq!(place.status().changes.len(), 1);
 	// Once more writes nothing, as the file holds it.
-	let again = place.library.restore_save(&first).expect("restores");
+	let again = place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&first)
+		.expect("restores");
 	assert_eq!((again.written.len(), again.kept.len()), (0, 0));
-	place.library.restore_save(&third).expect("restores");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&third)
+		.expect("restores");
 	assert_eq!(place.read("a.md"), "a, third\n");
 }
 
@@ -499,7 +536,9 @@ fn a_save_comes_back_where_its_file_is_now() {
 	assert_eq!(
 		place
 			.library
-			.restore_save(&first)
+			.saves()
+			.expect("the person's")
+			.restore(&first)
 			.expect("restores")
 			.written,
 		["docs/plan.md"]
@@ -510,14 +549,24 @@ fn a_save_comes_back_where_its_file_is_now() {
 		.remove_in_folder(personal, place.folder, &["docs".to_owned()], true)
 		.expect("removes");
 	assert!(!place.root.join("docs").exists());
-	place.library.restore_save(&first).expect("restores");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&first)
+		.expect("restores");
 	assert_eq!(place.read("docs/plan.md"), "a, first\n");
 	// So does one that the space never had.
 	place.write("new.md", "new\n");
 	place.status();
 	fs::remove_file(place.root.join("new.md")).expect("deletes");
 	let new = save_of(&place, "new\n");
-	place.library.restore_save(&new).expect("restores");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.restore(&new)
+		.expect("restores");
 	assert_eq!(place.read("new.md"), "new\n");
 }
 
@@ -534,23 +583,42 @@ fn saves_compare_with_each_other_and_with_the_copy() {
 	let (one, two) = (save_of(&place, "one\n"), save_of(&place, "one\ntwo\n"));
 	let library = &place.library;
 	let edited = Change::Edited;
-	let to_copy = library.save_diff((&one, None), (false, 0)).expect("tells");
+	let to_copy = library
+		.saves()
+		.expect("the person's")
+		.diff((&one, None), (false, 0))
+		.expect("tells");
 	let lines = "+two\n+three".to_owned();
 	assert_eq!(hunks(&to_copy), [("a.md", &edited, lines)]);
 	let between = library
-		.save_diff((&one, Some(&two)), (false, 0))
+		.saves()
+		.expect("the person's")
+		.diff((&one, Some(&two)), (false, 0))
 		.expect("tells");
 	assert_eq!(hunks(&between), [("a.md", &edited, "+two".to_owned())]);
-	let same = library.save_diff((&two, Some(&two)), (false, 0));
+	let same = library
+		.saves()
+		.expect("the person's")
+		.diff((&two, Some(&two)), (false, 0));
 	nibkeep_testkit::assert_empty!(same.expect("tells"));
 	// What each changed: from the version, from the save before it, or from nothing.
-	let changed = library.save_change(&one, (false, 0)).expect("tells");
+	let changed = library
+		.saves()
+		.expect("the person's")
+		.change(&one, (false, 0))
+		.expect("tells");
 	let lines = "-a.md\n+one".to_owned();
 	assert_eq!(hunks(&changed), [("a.md", &edited, lines)]);
-	let changed = library.save_change(&two, (false, 0)).expect("tells");
+	let changed = library
+		.saves()
+		.expect("the person's")
+		.change(&two, (false, 0))
+		.expect("tells");
 	assert_eq!(hunks(&changed), [("a.md", &edited, "+two".to_owned())]);
 	let changed = library
-		.save_change(&save_of(&place, "new\n"), (false, 0))
+		.saves()
+		.expect("the person's")
+		.change(&save_of(&place, "new\n"), (false, 0))
 		.expect("tells");
 	assert_eq!(
 		hunks(&changed),
@@ -566,14 +634,26 @@ fn a_save_can_be_deleted_for_good() {
 		place.status();
 	}
 	let goes = save_of(&place, "one\nhunter2\n");
-	place.library.delete_saves(&[goes.id]).expect("deletes");
+	place
+		.library
+		.saves()
+		.expect("the person's")
+		.delete(&[goes.id])
+		.expect("deletes");
 	let kept = [("a.md", "one\ntwo\n", false), ("a.md", "one\n", false)];
 	assert_eq!(place.saves(), expected(&kept));
 	assert!(matches!(
-		place.library.save(goes.id),
+		place.library.saves().expect("the person's").get(goes.id),
 		Err(NodeError::NoSave(id)) if id == goes.id
 	));
-	assert!(place.library.delete_saves(&[goes.id]).is_err());
+	assert!(
+		place
+			.library
+			.saves()
+			.expect("the person's")
+			.delete(&[goes.id])
+			.is_err()
+	);
 }
 
 /// Not of another space, which it does not keep, nor of the personal one: what the person has
@@ -585,11 +665,11 @@ fn an_ai_client_gets_no_save() {
 	let shared = library
 		.create_space("Family", now(), &mut rng)
 		.expect("makes a space");
-	let mut saves = Vec::new();
+	let mut places = Vec::new();
 	for space in [library.personal_space(), shared] {
 		let made = nibkeep_testkit::empty_directory(
 			env!("CARGO_TARGET_TMPDIR"),
-			&format!("place saves of an AI client, place {}", saves.len()),
+			&format!("place saves of an AI client, place {}", places.len()),
 		);
 		let root = resolved_path(&made).expect("resolves");
 		write_aged(&root.join("a.md"), "a\n", 700);
@@ -599,29 +679,30 @@ fn an_ai_client_gets_no_save() {
 			.folder;
 		write_aged(&root.join("diary.md"), "not for agents\n", 60);
 		library.place_status(space, folder).expect("tells");
-		let save = library.saves_in_folder(space, folder).expect("lists")[0].clone();
-		library.save_change(&save, (false, 3)).expect("tells");
-		saves.push((folder, save));
+		assert_eq!(list_in(&library, space, folder).len(), 1);
+		places.push((space, folder));
 	}
 	library.enable_ai_agents(&mut rng).expect("allows");
 	library
 		.act_as_ai_agent("a client", now() + 3_000, &mut rng)
 		.expect("acts");
+	// None is reached but through these, whatever else the library comes to do with them.
 	let may_not = |error| matches!(error, NodeError::AiAgentMayNot(_));
-	for (folder, save) in &saves {
-		let (space, shown) = (save.space, (false, 3));
-		assert!((library.saves_in_folder(space, *folder)).is_err_and(may_not));
-		assert!(library.save(save.id).is_err_and(may_not));
-		assert!(library.delete_saves(&[save.id]).is_err_and(may_not));
-		// Nor does one that the program holds from before open.
-		assert!(library.open_save(save).is_err_and(may_not));
-		assert!(library.save_change(save, shown).is_err_and(may_not));
-		assert!((library.save_diff((save, None), shown)).is_err_and(may_not));
-		assert!((library.save_diff((save, Some(save)), shown)).is_err_and(may_not));
-		assert!(library.restore_save(save).is_err_and(may_not));
-		assert!((library.saves_on_other_devices(space, *folder)).is_err_and(may_not));
+	assert!(library.saves().map(drop).is_err_and(may_not));
+	for (space, folder) in places {
+		assert!((library.folder_diff(space, folder, None).map(drop)).is_err_and(may_not));
+		let read = |_: &[String]| Vec::new();
+		let copy = library.place_diff(space, folder, (false, 3), &read);
+		assert!(copy.map(drop).is_err_and(may_not));
+		let kept = library.keep_saves(space, folder, nibkeep_node::Keeping::new());
+		assert!(kept.map(drop).is_err_and(may_not));
+		let stages = library.place_stages(space, folder, "diary.md");
+		assert!(stages.map(drop).is_err_and(may_not));
+		let commit = nibkeep_node::Commit::new(None);
+		let committed = library.commit_place(space, folder, &commit, now() + 4_000, &mut rng);
+		assert!(committed.map(drop).is_err_and(may_not));
 	}
-	assert!(library.devices_with_saves().is_err_and(may_not));
-	let device = (library.replicas().expect("lists")[0].signing.clone()).expect("has one");
-	assert!((library.save_of(device.id(), saves[0].1.id)).is_err_and(may_not));
+	// Nor does a check of the library tell of them.
+	let report = library.verify(now() + 5_000).expect("checks");
+	assert_eq!(report.saves, nibkeep_node::SavesReport::default());
 }

@@ -1,6 +1,7 @@
 //! Secret fields: two layers of encryption, locking, and purging.
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use nibkeep_model::storage::{Infallibly, Statements as _};
 use std::collections::BTreeSet;
@@ -526,7 +527,8 @@ fn a_purged_value_is_gone_everywhere_and_what_it_replaced_stays_replaced() {
 		.phone
 		.log
 		.purge(&space.phone.key, &space.keys, [new], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	for (device, keys) in [
 		(&mut space.laptop, &space.keys),
 		(&mut space.archive, &space.archive_keys),
@@ -669,6 +671,74 @@ fn a_change_that_names_a_secret_without_its_value_hides_it_from_nobody() {
 	assert_eq!(values(&tablet, space.login, PASSWORD), ["hunter2"]);
 }
 
+/// A secret value under the ID of another entity's hides that one from nobody, whichever is
+/// dated first: both show, also where one purge states both again, and a purge of the ID takes
+/// both.
+#[test]
+fn secrets_of_two_entities_with_one_id_both_show() {
+	let mut space = space("secrets of one ID");
+	let ada = space.login;
+	let password = create_login(&mut space);
+	let bob = space.rng.entity_id();
+	let id = space.phone.log.space();
+	let first = (space.phone.log.parcels().infallible().into_iter())
+		.find(|parcel| parcel.change.parents().is_empty())
+		.expect("the first change");
+	let mut forged = Vec::new();
+	// Dated before Ada's password and after it.
+	for (at, value) in [(1, "planted"), (9_000, "planted later")] {
+		let statement = Statement::new(password, bob, field(PASSWORD), text(value));
+		let mut maker = Device::new(&mut space.rng, id);
+		maker.log.set_secret_fields([field(PASSWORD)]);
+		(maker.log.receive(first.clone(), &space.keys, start())).expect("takes it");
+		maker.commit(
+			&space.keys,
+			vec![Operation::replace(statement, [])],
+			start() + at,
+			&mut space.rng,
+		);
+		forged.push(maker);
+	}
+	let wall = start() + 20_000;
+	let shows = |device: &Device, bobs: &[&str]| {
+		assert_eq!(values(device, ada, PASSWORD), ["hunter2"]);
+		assert_eq!(values(device, bob, PASSWORD), bobs);
+	};
+	for order in [[0, 1, 2], [1, 0, 2], [2, 0, 1], [2, 1, 0]] {
+		let mut other = Device::new(&mut space.rng, id);
+		other.log.set_secret_fields([field(PASSWORD)]);
+		for from in order {
+			let from = if from == 2 {
+				&space.phone
+			} else {
+				&forged[from]
+			};
+			other.receive_from(from, &space.keys, wall);
+		}
+		shows(&other, &["planted"]);
+		other.log.lock_secrets();
+		nibkeep_testkit::assert_empty!(values(&other, ada, PASSWORD));
+		nibkeep_testkit::assert_empty!(values(&other, bob, PASSWORD));
+		other.log.unlock_secrets(&space.keys).expect("unlocks");
+		shows(&other, &["planted"]);
+	}
+	// The phone has only the later one, and purges what else the two changes hold.
+	space.phone.receive_from(&forged[1], &space.keys, wall);
+	shows(&space.phone, &["planted later"]);
+	let phone = &mut space.phone;
+	let mut other = Device::new(&mut space.rng, id);
+	other.log.set_secret_fields([field(PASSWORD)]);
+	(phone.log)
+		.purge(&phone.key, &space.keys, [password], wall, &mut space.rng)
+		.expect("purges");
+	other.receive_from(&forged[0], &space.keys, wall);
+	other.receive_from(&space.phone, &space.keys, wall);
+	for device in [&space.phone, &other] {
+		nibkeep_testkit::assert_empty!(values(device, ada, PASSWORD));
+		nibkeep_testkit::assert_empty!(values(device, bob, PASSWORD));
+	}
+}
+
 #[test]
 fn keys_that_open_no_secret_do_not_keep_out_the_one_that_does() {
 	let mut space = space("keys before");
@@ -734,6 +804,7 @@ fn two_purges_of_one_changes_values_at_the_same_time_count_everywhere() {
 		(device.log)
 			.purge(&device.key, &space.keys, [id], at, &mut space.rng)
 			.expect("purges")
+			.only()
 	};
 	let first = purge(&mut space.phone, username_id, wall + 1_000);
 	let second = purge(&mut space.laptop, password_id, wall + 2_000);

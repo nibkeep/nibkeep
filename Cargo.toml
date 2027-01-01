@@ -103,8 +103,8 @@ infer = { version = "0.22", default-features = false }
 image = { version = "0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 # What a place leaves out: `.nibignore` files in Git's syntax for `.gitignore`,
 # with negation and nested files, read under a file name of NibKeep's own, and nothing else
-# (technical design: places).
-ignore = "0.4.25"
+# (technical design: places). Older ones take a line `!` for one that names every file.
+ignore = "0.4.35"
 keyring-core = "1.0"
 libc = "0.2"
 # The ML-KEM-768 half of TLS's key exchange, X25519MLKEM768, which ring lacks (technical
@@ -197,7 +197,7 @@ x25519-dalek = { version = "3.0", features = ["static_secrets"] }
 # the pseudo-console it asks on, with a clipboard of the tests' own; and the drives under a
 # volume and their partition tables, and the rename that replaces nothing, which
 # nibkeep-drives has.
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_Threading"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_CloudFilters", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_CorrelationVector", "Win32_System_IO", "Win32_System_Ioctl", "Win32_System_JobObjects", "Win32_System_LibraryLoader", "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_SystemInformation", "Win32_System_SystemServices", "Win32_System_Threading"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

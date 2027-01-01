@@ -1,16 +1,21 @@
 //! The crate's integration tests, one binary of them: each file is a module.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 mod access;
 mod acme;
 mod bucket;
 mod certificate;
 mod conformance;
 mod forward;
+mod life;
+mod limits;
 mod mailbox;
 mod store;
 mod transfer;
 
 use std::net::SocketAddr;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -39,6 +44,11 @@ fn folder(name: &str) -> PathBuf {
 	let _ = std::fs::remove_dir_all(&folder);
 	std::fs::create_dir_all(&folder).expect("a folder");
 	folder
+}
+
+/// The size of a sealed blob, which is never empty.
+fn sized(bytes: u64) -> NonZeroU64 {
+	NonZeroU64::new(bytes).expect("no sealed blob is empty")
 }
 
 /// What a relay tells, as it comes.

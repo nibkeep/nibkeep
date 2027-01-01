@@ -420,7 +420,7 @@ impl<R: CryptoRng> Importing<'_, R> {
 		self.written += 1;
 		let copy = self.scratch.join(self.written.to_string());
 		let saved = (|| -> io::Result<()> {
-			let mut file = File::create(&copy)?;
+			let mut file = File::create_new(&copy)?;
 			io::copy(reader, &mut file)?;
 			file.flush()
 		})();

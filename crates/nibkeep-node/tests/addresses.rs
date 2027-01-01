@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use crate::common::devices::Devices;
 use crate::common::holders::{
-	A_WHILE, PATIENCE, Stops, Told, caller, clock, free_port, hold, hold_for_a_while, paired, told,
-	wait_until,
+	A_WHILE, Stops, Told, caller, clock, free_port, hold, hold_alone_for, hold_for_a_while, paired,
+	told, wait_until,
 };
 use crate::common::{invite_member, now, sync_in_memory, today, user_library};
 use nibkeep_model::{Value, fields};
@@ -374,7 +374,37 @@ fn a_holder_for_a_while_connects_to_a_device_at_its_address_before_it_lets_go() 
 	});
 	assert!(told(&on_laptop, "Synced(", "synced: Ok("), "{on_laptop:?}");
 	assert_eq!(why, HeldUntil::Settled, "it was not alone");
-	assert!(took < PATIENCE / 2, "let go once settled, after {took:?}");
+	assert!(took < A_WHILE / 2, "let go once settled, after {took:?}");
+}
+
+/// However long its endpoint takes to start, as on a busy phone, a holder for a while counts as
+/// alone only once it looked for others.
+#[test]
+fn a_holder_for_a_while_is_not_alone_before_it_looked_for_others() {
+	let devices = paired("for a while, a slow start");
+	let port = free_port();
+	state_on_the_desk(
+		&devices.laptop,
+		&devices.desk,
+		&[&format!("127.0.0.1:{port}")],
+	);
+	let stop = AtomicBool::new(false);
+	let (on_laptop, on_desk) = (Told::default(), Told::default());
+	let (why, _) = std::thread::scope(|scope| {
+		scope.spawn(|| hold(&devices.desk, port, &stop, &on_desk));
+		let _stops = Stops(&stop);
+		wait_until("the desk's holder starts", || told(&on_desk, "started", ""));
+		// It waits for nobody, so any start takes too long.
+		hold_alone_for(
+			Duration::ZERO,
+			&devices.laptop,
+			Vec::new(),
+			A_WHILE,
+			&on_laptop,
+		)
+	});
+	assert!(told(&on_laptop, "Synced(", "synced: Ok("), "{on_laptop:?}");
+	assert_eq!(why, HeldUntil::Settled);
 }
 
 #[test]
@@ -390,7 +420,7 @@ fn a_holder_for_a_while_that_reaches_nobody_at_an_address_was_alone() {
 	let (why, took) = hold_for_a_while(&devices.laptop, Vec::new(), A_WHILE, &on_laptop);
 	assert!(told(&on_laptop, "Synced(", "NotReached"), "{on_laptop:?}");
 	assert_eq!(why, HeldUntil::Alone);
-	assert!(took < PATIENCE, "let go after {took:?}");
+	assert!(took < A_WHILE / 2, "let go after {took:?}");
 }
 
 #[test]

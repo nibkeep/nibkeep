@@ -49,23 +49,21 @@ use crate::common;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
-use std::io::Read;
 use std::path::PathBuf;
 
-use crate::common::in_process::{Pipe, pipes, settle};
+use crate::common::in_process::{Pipe, settle};
+use crate::common::infected::{Infected, MadeUp, date, sync_infected};
+use crate::common::kinds::{self, Kinds, TO_MAILBOX, sent_as};
 use crate::common::mailboxes::{AT, InProcess, Relay, settings};
 use crate::common::{now, own_key, pair_ai_agent_named, pair_joining, replica_keys, this_day};
 use nibkeep_base::cbor::{self, ToCbor as _};
 use nibkeep_base::{EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::TryRng;
 use nibkeep_crypto::{
-	DecryptionKey, Ed25519SigningKey, Key, KeyId, PassphraseParams, ShortKey, SigningKey,
-	VerifyingKey,
+	DecryptionKey, Ed25519SigningKey, Key, KeyId, PassphraseParams, SigningKey, VerifyingKey,
 };
-use nibkeep_governance::{RecoveryListing, SealedSecretsKey};
-use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys, WrappedBlobKey, WrappedKey,
-};
+use nibkeep_governance::SealedSecretsKey;
+use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys};
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
 	Access, Caller, MOST_IN_ORDER, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
@@ -80,7 +78,7 @@ use nibkeep_std::{
 	CHECKED_OUT_ON, CHECKOUT, CHECKOUT_OF, CONTENT, FILE, FOLDER, FOLDER_PLACE, FOUND_ON, MODIFIED,
 	ON_DEVICE, ORIGIN, ORIGIN_OF, PATH, PLACE_MODE, PLACE_OF, SIZE,
 };
-use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer, Range};
+use nibkeep_sync::{Challenge, Holder, Holding, Peer, Range};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -240,6 +238,7 @@ impl Private {
 		]));
 		std::fs::write(folder.join("backup.cbor"), named).expect("writes");
 		std::fs::write(folder.join("private.txt"), name).expect("writes");
+		date(&folder.join("private.txt"), 1_791_799_200_000);
 		assert_eq!(nibkeep_node::backup_named_at(&folder), Some(backup));
 		let (_, device) = library.user_and_device().expect("reads");
 		Self {
@@ -327,6 +326,10 @@ struct Run {
 	after: BTreeMap<EntityId, BTreeSet<String>>,
 	log: Vec<String>,
 	seen: BTreeMap<&'static str, usize>,
+	/// The kinds of what the infected device's changes hold.
+	wrote: Kinds,
+	/// The kinds of what it sent of its own making, each named as [`sent_as`] names it.
+	sent: Kinds,
 	/// What came of each forged change, as counted in `seen` once.
 	fates: BTreeSet<(ChangeId, &'static str)>,
 	mail: Mail,
@@ -371,6 +374,35 @@ const SITUATIONS: [&str; 34] = [
 	"the infected device presented a token of the person's mailbox",
 	"the mailbox refused the infected device",
 	"time passed",
+];
+
+/// The kinds of what the infected device's changes hold, over the ordinary runs: the parts of a
+/// change that it fills, its operations, and the governing fields that it states.
+/// `infected_kinds.rs` holds them against all that the engine has.
+pub(crate) const WRITTEN: [&str; 23] = [
+	"a governing change",
+	"a retraction",
+	"an assertion",
+	"an ordinary change",
+	"no parents",
+	"operations",
+	"org.nibkeep.accepted",
+	"org.nibkeep.ai-agent",
+	"org.nibkeep.listing",
+	"org.nibkeep.mailbox",
+	"org.nibkeep.new-spaces",
+	"org.nibkeep.owner",
+	"org.nibkeep.revoked",
+	"org.nibkeep.role",
+	"org.nibkeep.secrets-encryption-key",
+	"org.nibkeep.secrets-from",
+	"org.nibkeep.secrets-key",
+	"org.nibkeep.signing-key",
+	"org.nibkeep.space-choice",
+	"org.nibkeep.space-key",
+	"parents",
+	"purged changes",
+	"restored changes",
 ];
 
 macro_rules! check {
@@ -470,6 +502,8 @@ impl Run {
 			after: BTreeMap::new(),
 			log: vec![format!("the infected device is {infection:?}")],
 			seen: BTreeMap::new(),
+			wrote: Kinds::new(),
+			sent: Kinds::new(),
 			fates: BTreeSet::new(),
 			mail,
 			mailbox_moves: TestRng::new(&format!("{name}, mailbox moves")),
@@ -601,6 +635,7 @@ impl Run {
 		let size = 200 + self.draw(2_000);
 		let seed = u8::try_from(now % 251).expect("small");
 		std::fs::write(&path, common::devices::bytes(seed, size)).expect("writes");
+		date(&path, now);
 		let personal = self.personal();
 		let added = self.honest[device]
 			.library
@@ -1249,9 +1284,10 @@ impl Run {
 		let phone = listed(self.records[1]);
 		check!(
 			self,
+			// What a revoked phone says counts no more, unless who revoked it knew of it.
 			!phone.holds_secrets
-				&& phone.asks_for_secrets
-				&& phone.secrets_from == Some(self.records[0]),
+				&& (phone.revoked
+					|| phone.asks_for_secrets && phone.secrets_from == Some(self.records[0])),
 			"the {name} says that the phone holds the secrets ({}), or asks {:?} for them",
 			phone.holds_secrets,
 			phone.secrets_from
@@ -1838,6 +1874,15 @@ impl Run {
 		if of_disks {
 			operations.extend(self.of_disks());
 		}
+		self.wrote.extend(
+			operations
+				.iter()
+				.map(|it| kinds::of_operation(it).to_owned()),
+		);
+		if governs {
+			self.wrote
+				.extend(operations.iter().filter_map(governing_field));
+		}
 		let revokes = self.revoked_in(&operations);
 		let mut draft = Draft::new(
 			parents.iter().copied(),
@@ -1854,6 +1899,7 @@ impl Run {
 				.changes
 				.insert(known[self.below(known.len())].0);
 		}
+		self.wrote.extend(kinds::of_draft(&draft));
 		let (parcel, readable, epoch) = self.seal(&draft);
 		let shape = if governs {
 			Shape::Governing
@@ -1929,51 +1975,24 @@ impl Run {
 			forged,
 			honest,
 			withheld,
+			sent,
 			..
 		} = self;
 		let honest = &mut honest[device].library;
-		let (mut infected_end, mut honest_end) = pipes(infected.endpoint(), honest.endpoint());
-		let now = move || at;
-		let known = honest.checkout_contents().expect("reads");
-		let infected_known = infected.checkout_contents().expect("reads");
-		let (by_infected, by_honest) = std::thread::scope(|scope| {
-			let by_infected = scope.spawn(|| {
-				let mut holder = Infected {
-					syncing: Syncing::new(infected, &now),
-					space,
-					forged,
-					withholding: &withheld[device],
-				};
-				let synced = if initiates {
-					nibkeep_sync::initiate(&mut infected_end, &mut holder)
-				} else {
-					nibkeep_sync::respond(&mut infected_end, &mut holder)
-				};
-				drop(holder);
-				drop(infected_end);
-				synced
-			});
-			let mut syncing = Syncing::new(honest, &now);
-			let synced = if initiates {
-				nibkeep_sync::respond(&mut honest_end, &mut syncing)
-			} else {
-				nibkeep_sync::initiate(&mut honest_end, &mut syncing)
-			};
-			drop(syncing);
-			drop(honest_end);
-			(by_infected.join().expect("the infected device ran"), synced)
-		});
+		let made = made_up(space, forged, &withheld[device]);
+		let (_, by_infected, by_honest) = sync_infected((infected, &made), honest, initiates, at);
+		sent.append(&mut made.sent.into_inner().expect("no holder panicked"));
 		let settled = by_honest
 			.as_ref()
-			.map(|synced| settle(honest, synced, &known, (at, device)));
-		if let Ok(synced) = by_infected {
-			let _ = settle(infected, &synced, &infected_known, (at, 2));
+			.map(|(synced, known)| settle(honest, synced, known, (at, device)));
+		if let Ok((synced, known)) = by_infected {
+			let _ = settle(infected, &synced, &known, (at, 2));
 		}
 		// A device hears one it counts as revoked that would stay by revoking back those that
 		// revoked it, such as the infected device's key revoked by another that it listed for
 		// itself: it sends it nothing, unless that one's revocation by the infected device's
 		// key came, and it counts it no longer.
-		let sent_nothing = by_honest.as_ref().is_ok_and(|synced| {
+		let sent_nothing = by_honest.as_ref().is_ok_and(|(synced, _)| {
 			synced.spaces.iter().all(|space| {
 				space.sent.changes == 0 && space.sent.keys == 0 && space.sent.blobs == 0
 			})
@@ -2121,6 +2140,9 @@ impl Run {
 		}
 		if step == STEPS / 6 {
 			self.infected_takes_over();
+		}
+		if step == STEPS / 5 {
+			self.infected_asks_the_rest();
 		}
 		if step == STEPS / 4 {
 			self.infected_cleans_up();
@@ -2538,7 +2560,9 @@ impl Run {
 		self.saw("an honest device synced through the mailbox");
 		// The honest devices were owner devices before the infected one: whatever it set, they
 		// are again after their syncs, unless they learned that they are revoked.
-		let revoked = self.revoked_itself(device);
+		// The other one takes away what it counts as revoked, until the two agree again.
+		let revoked =
+			self.revoked_itself(device) || self.counts_revoked(1 - device, self.records[device]);
 		check!(
 			self,
 			revoked || ours.upkeep.owner,
@@ -2825,6 +2849,47 @@ impl Run {
 		self.mailbox_round();
 	}
 
+	/// Once a run, a fifth in: the infected device asks the person's mailbox, in turn, what its
+	/// draws seldom come to, so that a few runs ask everything that a device may.
+	fn infected_asks_the_rest(&mut self) {
+		let own = self.infected_key_id();
+		let known = self.known(true);
+		let (blobs, recipes) = (self.release(), self.release_recipes(&known));
+		for asked in [
+			Request::State,
+			Request::AddKey(own),
+			Request::List(vec![own]),
+			Request::Order(blobs),
+			Request::Order(recipes),
+		] {
+			self.infected_mailbox_asking(Some(asked));
+		}
+	}
+
+	/// An order to let go of the blobs whose keys the infected device holds, or of one that
+	/// nobody does.
+	fn release(&mut self) -> Order {
+		let mut blobs = sealed_blobs_of(&mut self.infected);
+		if blobs.is_empty() {
+			blobs.push(Hash::of(&self.rng.bytes::<32>()));
+		}
+		Order::Release {
+			log: self.personal(),
+			blobs,
+		}
+	}
+
+	/// An order to let go of the recipes of what the infected device knows.
+	fn release_recipes(&self, known: &[Known]) -> Order {
+		Order::ReleaseRecipes {
+			log: self.personal(),
+			changes: (known.iter())
+				.map(|(id, _, _)| *id)
+				.take(MOST_IN_ORDER)
+				.collect(),
+		}
+	}
+
 	/// Once a run, a quarter in: the infected device orders the person's mailbox to carry out
 	/// a purge that counts, of a note that it made and purged by the engine, which the
 	/// honest devices let stand, unless it is an AI agent's replica, which may not purge; and
@@ -2929,23 +2994,8 @@ impl Run {
 					items,
 				}
 			}
-			5 => {
-				let mut blobs = sealed_blobs_of(&mut self.infected);
-				if blobs.is_empty() {
-					blobs.push(Hash::of(&self.rng.bytes::<32>()));
-				}
-				Order::Release {
-					log: personal,
-					blobs,
-				}
-			}
-			6 => Order::ReleaseRecipes {
-				log: personal,
-				changes: (known.iter())
-					.map(|(id, _, _)| *id)
-					.take(MOST_IN_ORDER)
-					.collect(),
-			},
+			5 => self.release(),
+			6 => self.release_recipes(known),
 			7 => Order::RemoveLog { log: personal },
 			_ => Order::Close,
 		}
@@ -3027,6 +3077,7 @@ impl Run {
 			infected,
 			forged,
 			mail,
+			sent,
 			..
 		} = self;
 		let connector = InProcess::new(
@@ -3038,12 +3089,8 @@ impl Run {
 			.reach_mailbox(mail.relay.endpoint(), &AT.parse().expect("an address"))
 			.expect("reaches the relay");
 		let now = || at;
-		let mut holder = Infected {
-			syncing: Syncing::new(infected, &now),
-			space: personal,
-			forged,
-			withholding: &withheld,
-		};
+		let made = made_up(personal, forged, &withheld);
+		let mut holder = Infected::new(Syncing::new(infected, &now), &made);
 		let session = match &token {
 			Some(token) => MailboxSession::open(&mut pipe, &holder, token),
 			None => MailboxSession::hello(&mut pipe, &holder, mailbox),
@@ -3060,8 +3107,13 @@ impl Run {
 		drop(holder);
 		drop(pipe);
 		drop(connector.answered());
+		sent.append(&mut made.sent.into_inner().expect("no holder panicked"));
 		match outcome {
 			Ok((made, synced)) => {
+				self.sent.extend(messages(
+					&request,
+					(token.is_some(), opening, first.is_some()),
+				));
 				if opening {
 					self.mail.rogue_open = true;
 					self.saw("the infected device opened a mailbox of its own");
@@ -3230,6 +3282,7 @@ impl Run {
 #[derive(Debug)]
 enum Request {
 	None,
+	State,
 	Wait(u32),
 	Order(Order),
 	Cancel(u64),
@@ -3396,6 +3449,10 @@ fn ask<T: nibkeep_sync::Transport>(
 ) -> Result<Option<u64>, nibkeep_node::SyncError> {
 	Ok(match request {
 		Request::None | Request::Fill | Request::Renew => None,
+		Request::State => {
+			session.state()?;
+			None
+		}
 		Request::Wait(days) => {
 			session.set_wait(*days)?;
 			None
@@ -3441,6 +3498,48 @@ fn ask<T: nibkeep_sync::Transport>(
 			None
 		}
 	})
+}
+
+/// The messages to a mailbox by which the infected device made a request there and synced, as
+/// [`ask`] sends them, each named as [`sent_as`] names it: with a token or by the mailbox's ID,
+/// as it opened its own mailbox or not, and where the mailbox has a log to set or not.
+fn messages(request: &Request, (token, opening, has_log): (bool, bool, bool)) -> Kinds {
+	let asked = match request {
+		Request::None | Request::Fill | Request::Renew => None,
+		Request::State => Some("Request::State"),
+		Request::Wait(_) => Some("Request::SetWait"),
+		Request::Order(_) => Some("Request::Order"),
+		Request::Cancel(_) => Some("Request::Cancel"),
+		Request::Lift(_) => Some("Request::Lift"),
+		Request::Object(_) => Some("Request::Object"),
+		Request::AddKey(_) => Some("Request::AddKey"),
+		Request::Owners(_) => Some("Request::SetOwners"),
+		Request::List(_) => has_log.then_some("Request::SetLog"),
+		Request::Recovery(_) => Some("Request::SetRecovery"),
+		Request::Pass => Some("Request::GuestPass"),
+	};
+	let order = match request {
+		Request::Order(order) => Some(match order {
+			Order::Purge { .. } => "Order::Purge",
+			Order::BadItems { .. } => "Order::BadItems",
+			Order::Release { .. } => "Order::Release",
+			Order::RemoveLog { .. } => "Order::RemoveLog",
+			Order::Close => "Order::Close",
+			Order::ReleaseRecipes { .. } => "Order::ReleaseRecipes",
+		}),
+		_ => None,
+	};
+	let hello = if token {
+		"Hello::Open"
+	} else {
+		"Hello::Mailbox"
+	};
+	[Some(hello), asked, order, Some("Request::Sync")]
+		.into_iter()
+		.flatten()
+		.chain(opening.then_some("Request::SetOwners"))
+		.map(|kind| sent_as(TO_MAILBOX, kind))
+		.collect()
 }
 
 /// What a change purges, as the log says it.
@@ -3533,214 +3632,40 @@ fn where_they_differ(left: &str, right: &str) -> (String, String) {
 	(cut(left), cut(right))
 }
 
-/// A sync as the infected device runs it: with its library's keys, holding what its library
-/// holds and what it made up, and sending all of it.
-struct Infected<'a> {
-	syncing: Syncing<'a>,
+/// What the infected device made up in `space`, with the changes of its library that it sends
+/// without their payloads.
+fn made_up<'a>(
 	space: SpaceId,
 	forged: &'a [Forged],
-	/// The changes it sends without their payloads.
-	withholding: &'a BTreeSet<ChangeId>,
-}
-
-impl Holder for Infected<'_> {
-	type Error = NodeError;
-
-	fn short_key(&self) -> nibkeep_crypto::ShortKey {
-		self.syncing.short_key()
-	}
-
-	fn sign_ed25519(
-		&self,
-		context: &'static str,
-		message: &[u8],
-	) -> nibkeep_crypto::Ed25519Signature {
-		self.syncing.sign_ed25519(context, message)
-	}
-
-	fn spaces_with(&self, peer: &ShortKey) -> Result<Vec<SpaceId>, NodeError> {
-		self.syncing.spaces_with(peer)
-	}
-
-	fn introductions(&self, peer: &[u8; 32]) -> Result<Vec<RecoveryListing>, NodeError> {
-		self.syncing.introductions(peer)
-	}
-
-	fn introduced(
-		&mut self,
-		peer: &ShortKey,
-		listings: &[RecoveryListing],
-	) -> Result<(), NodeError> {
-		self.syncing.introduced(peer, listings)
-	}
-
-	fn agreed(&mut self, peer: &ShortKey, spaces: &BTreeSet<SpaceId>) -> Result<(), NodeError> {
-		self.syncing.agreed(peer, spaces)
-	}
-
-	fn drafts(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
-		self.syncing.drafts(space, id)
-	}
-
-	fn receive_drafts(&mut self, space: SpaceId, record: Vec<u8>) -> Result<bool, NodeError> {
-		self.syncing.receive_drafts(space, record)
-	}
-
-	fn prepare(&mut self, space: SpaceId) -> Result<(), NodeError> {
-		self.syncing.prepare(space)
-	}
-
-	fn holdings(&self, space: SpaceId) -> Result<Vec<Holding>, NodeError> {
-		let mut holdings = self.syncing.holdings(space)?;
-		if space == self.space {
-			let held: BTreeSet<ChangeId> = holdings
-				.iter()
-				.filter_map(|holding| match holding {
-					Holding::Change { id, .. } => Some(*id),
-					_ => None,
-				})
-				.collect();
-			let forged = self
-				.forged
-				.iter()
-				.filter(|forged| !held.contains(&forged.parcel.id()));
-			holdings.extend(forged.map(|forged| Holding::Change {
-				id: forged.parcel.id(),
-				millis: forged.parcel.change.timestamp().millis(),
-				depth: forged.depth,
-				complete: forged.parcel.payload.is_some() && !forged.parcel.keys.is_empty(),
-			}));
-		}
-		Ok(holdings)
-	}
-
-	fn sends(&self, space: SpaceId, peer: &Peer, holding: &Holding) -> Result<bool, NodeError> {
-		if let Holding::Change { id, .. } = holding
-			&& self.forged.iter().any(|forged| forged.parcel.id() == *id)
-		{
-			return Ok(true);
-		}
-		self.syncing.sends(space, peer, holding)
-	}
-
-	fn wanted_blobs(
-		&mut self,
-		space: SpaceId,
-		peer: &Peer,
-		asked: &BTreeSet<Hash>,
-		most: usize,
-	) -> Result<Vec<Hash>, NodeError> {
-		self.syncing.wanted_blobs(space, peer, asked, most)
-	}
-
-	fn sends_blobs(&self, space: SpaceId, peer: &Peer) -> Result<bool, NodeError> {
-		self.syncing.sends_blobs(space, peer)
-	}
-
-	fn challenges(&mut self, space: SpaceId, peer: &ShortKey) -> Result<Vec<Challenge>, NodeError> {
-		self.syncing.challenges(space, peer)
-	}
-
-	fn proved(
-		&mut self,
-		space: SpaceId,
-		peer: &ShortKey,
-		challenges: &[Challenge],
-		answers: &[Option<[u8; 32]>],
-	) -> Result<(), NodeError> {
-		self.syncing.proved(space, peer, challenges, answers)
-	}
-
-	fn prove(
-		&mut self,
-		space: SpaceId,
-		peer: &ShortKey,
-		challenges: &[Challenge],
-	) -> Result<Vec<Option<[u8; 32]>>, NodeError> {
-		self.syncing.prove(space, peer, challenges)
-	}
-
-	fn parcel(
-		&self,
-		space: SpaceId,
-		peer: &Peer,
-		id: ChangeId,
-	) -> Result<Option<Parcel>, NodeError> {
-		if let Some(forged) = self.forged.iter().find(|forged| forged.parcel.id() == id) {
-			return Ok(Some(forged.parcel.clone()));
-		}
-		let mut parcel = self.syncing.parcel(space, peer, id)?;
-		if self.withholding.contains(&id)
-			&& let Some(parcel) = &mut parcel
-		{
-			parcel.payload = None;
-		}
-		Ok(parcel)
-	}
-
-	fn blob(
-		&self,
-		space: SpaceId,
-		sealed: &Hash,
-	) -> Result<Option<(u64, BlobBytes<'_>)>, NodeError> {
-		self.syncing.blob(space, sealed)
-	}
-
-	fn receive_change(
-		&mut self,
-		space: SpaceId,
-		peer: &Peer,
-		parcel: Parcel,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_change(space, peer, parcel)
-	}
-
-	fn receive_record_key(
-		&mut self,
-		space: SpaceId,
-		statement: StatementId,
-		key: WrappedKey,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_record_key(space, statement, key)
-	}
-
-	fn receive_blob_key(
-		&mut self,
-		space: SpaceId,
-		sealed: Hash,
-		key: WrappedBlobKey,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_blob_key(space, sealed, key)
-	}
-
-	fn receive_blob(
-		&mut self,
-		space: SpaceId,
-		sealed: Hash,
-		size: u64,
-		bytes: &mut dyn Read,
-	) -> Result<bool, NodeError> {
-		self.syncing.receive_blob(space, sealed, size, bytes)
-	}
-
-	fn account(&self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, NodeError> {
-		self.syncing.account(space, id)
-	}
-
-	fn receive_account(&mut self, space: SpaceId, page: Vec<u8>) -> Result<bool, NodeError> {
-		self.syncing.receive_account(space, page)
-	}
-
-	fn finish_space(&mut self, space: SpaceId, blobs_follow: bool) -> Result<(), NodeError> {
-		self.syncing.finish_space(space, blobs_follow)
-	}
-
-	fn pause(&mut self) -> Result<(), NodeError> {
-		self.syncing.pause()
+	withheld: &'a BTreeSet<ChangeId>,
+) -> MadeUp<'a> {
+	MadeUp {
+		changes: (forged.iter())
+			.map(|forged| (space, &forged.parcel, forged.depth))
+			.collect(),
+		withheld: Some(withheld),
+		..MadeUp::default()
 	}
 }
 
-fn simulate(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
+/// The field that an operation of a governing change states, if it governs.
+fn governing_field(operation: &Operation) -> Option<String> {
+	match operation {
+		Operation::Assert { statement, .. } => {
+			let field = statement.field.to_string();
+			kinds::governing_fields().contains(&field).then_some(field)
+		}
+		_ => None,
+	}
+}
+
+/// What came of a run: the situations that it came to, and the kinds of what the infected device
+/// wrote and sent.
+type Report = (BTreeMap<&'static str, usize>, Kinds, Kinds);
+
+/// Runs one simulation: how often it came to each situation, and the kinds that the infected
+/// device wrote.
+fn simulate(seed: u64, steps: usize) -> Report {
 	// A panic that does not go through the run's report, such as the engine's, still names
 	// the seed.
 	eprintln!("infected simulation seed {seed}");
@@ -3751,11 +3676,15 @@ fn simulate(seed: u64, steps: usize) -> BTreeMap<&'static str, usize> {
 	run.finish();
 	let folders = run.folders();
 	let situations = std::mem::take(&mut run.seen);
+	let (wrote, sent) = (
+		std::mem::take(&mut run.wrote),
+		std::mem::take(&mut run.sent),
+	);
 	drop(run);
 	for folder in folders {
 		let _ = std::fs::remove_dir_all(folder);
 	}
-	situations
+	(situations, wrote, sent)
 }
 
 #[test]
@@ -3779,7 +3708,7 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 	let workers = std::thread::available_parallelism()
 		.map_or(1, usize::from)
 		.min(8);
-	let reports: Vec<Vec<BTreeMap<&str, usize>>> = std::thread::scope(|scope| {
+	let reports: Vec<Vec<Report>> = std::thread::scope(|scope| {
 		let handles: Vec<_> = (0..workers)
 			.map(|_| {
 				scope.spawn(|| {
@@ -3803,8 +3732,13 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 			})
 			.collect()
 	});
-	for (situation, count) in reports.into_iter().flatten().flatten() {
-		*situations.entry(situation).or_default() += count;
+	let (mut wrote, mut sent) = (Kinds::new(), Kinds::new());
+	for (seen, by_run, sent_by_run) in reports.into_iter().flatten() {
+		for (situation, count) in seen {
+			*situations.entry(situation).or_default() += count;
+		}
+		wrote.extend(by_run);
+		sent.extend(sent_by_run);
 	}
 	println!("situations: {situations:#?}");
 	let missed: Vec<&str> = SITUATIONS
@@ -3812,4 +3746,18 @@ fn honest_devices_keep_their_guarantees_whatever_an_infected_one_sends() {
 		.filter(|situation| !situations.contains_key(situation))
 		.collect();
 	assert!(missed.is_empty(), "the runs never came to: {missed:?}");
+	println!("the infected device wrote: {wrote:#?}");
+	let unwritten: Vec<&str> = WRITTEN
+		.into_iter()
+		.filter(|kind| !wrote.contains(*kind))
+		.collect();
+	assert!(
+		unwritten.is_empty(),
+		"the infected device never wrote: {unwritten:?}"
+	);
+	assert_eq!(
+		sent,
+		crate::infected_kinds::sent(),
+		"what the infected device sent on the left, and what its kinds name as sent on the right"
+	);
 }

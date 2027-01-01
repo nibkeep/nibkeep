@@ -2307,6 +2307,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		.map(|(device, path)| json!({ "device": device.to_string(), "path": path }))
 		.collect();
 	let also: Vec<String> = purge.also.iter().map(ToString::to_string).collect();
+	let same_id: Vec<String> = purge.same_id.iter().map(ToString::to_string).collect();
 	let thumbnails: Vec<String> = purge.thumbnails.iter().map(ToString::to_string).collect();
 	let elsewhere: Vec<String> = purge.elsewhere.iter().map(ToString::to_string).collect();
 	json!({
@@ -2317,6 +2318,7 @@ fn purge_json(purge: &Purge, field: &FieldName, done: bool) -> serde_json::Value
 		"blobs": purge.blobs,
 		"elsewhere": elsewhere,
 		"also": also,
+		"same_id": same_id,
 		"thumbnails": thumbnails,
 		"checkouts": copies(&purge.checkouts),
 		"place_copies": copies(&purge.place_copies),
@@ -2608,6 +2610,14 @@ pub(crate) fn purge(
 		writeln!(
 			output,
 			"also      {}  {name}, which holds the same content",
+			short(entity)
+		)?;
+	}
+	for &entity in &purge.same_id {
+		let name = name_of(entity).unwrap_or_else(|| "(no name)".to_owned());
+		writeln!(
+			output,
+			"also      {}  {name}, which loses a secret that a faulty device gave the same ID",
 			short(entity)
 		)?;
 	}

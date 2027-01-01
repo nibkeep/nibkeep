@@ -1067,6 +1067,89 @@ fn a_purge_empties_the_stages_that_held_the_content_and_the_path_stays_unsettled
 	devices.update(DESK);
 }
 
+/// The desk's copy with a conflict at `notes.md`, whose other side is refused each of `names`,
+/// and stays as it was.
+fn refuses_for_theirs(name: &str, names: &[&str]) -> Devices {
+	let devices = clashing(name, 2);
+	devices.update(DESK);
+	let (marked, conflicts) = (devices.read(DESK, "notes.md"), devices.conflicts(DESK));
+	assert!(marked.contains("<<<<<<<"), "{marked}");
+	let files = devices.files(DESK);
+	for name in names {
+		let refused = devices.resolve(DESK, "notes.md", Resolution::TheirsAs(name));
+		assert!(refused.is_err(), "{name}: {refused:?}");
+		let now = devices.read(DESK, "notes.md");
+		assert_eq!(now, marked, "{name}: refused, but the marked copy changed");
+		assert_eq!(devices.conflicts(DESK), conflicts, "{name}");
+		assert_eq!(devices.files(DESK), files, "{name}");
+	}
+	devices
+}
+
+#[test]
+fn the_other_side_never_goes_under_a_name_that_leaves_the_folder() {
+	let outside = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		"copies, theirs as a hostile name, outside",
+	);
+	let whole = outside.join("escaped.txt");
+	let whole = whole.to_str().expect("text");
+	let leading_there = "../copies, theirs as a hostile name, outside/escaped.txt";
+	let through = format!("a/../{leading_there}");
+	let devices = refuses_for_theirs(
+		"theirs as a hostile name",
+		&[
+			"",
+			"..",
+			whole,
+			leading_there,
+			&through,
+			&through.replace('/', "\\"),
+			".git",
+			".git/config",
+			".GIT/config",
+			"GIT~1/config",
+			".nib",
+			"in/.nib/keys.cbor",
+		],
+	);
+	assert_empty!(crate::common::files(&outside));
+	devices
+		.resolve(DESK, "notes.md", Resolution::TheirsAs("theirs.md"))
+		.expect("a name of the folder's own is taken");
+	assert!(devices.is_file(DESK, "theirs.md"));
+}
+
+#[test]
+fn a_name_for_the_other_side_that_leads_through_a_link_changes_nothing() {
+	let outside = nibkeep_testkit::empty_directory(
+		env!("CARGO_TARGET_TMPDIR"),
+		"copies, theirs through a link, outside",
+	);
+	let devices = clashing("theirs through a link", 2);
+	devices.update(DESK);
+	devices.make(DESK, "linked");
+	crate::common::link_in_place_of(&devices.roots[DESK].join("linked"), &outside);
+	let marked = devices.read(DESK, "notes.md");
+	let name = Resolution::TheirsAs("linked/theirs.md");
+	let refused = devices.resolve(DESK, "notes.md", name);
+	assert!(refused.is_err(), "{refused:?}");
+	assert_empty!(crate::common::files(&outside));
+	let now = devices.read(DESK, "notes.md");
+	assert_eq!(now, marked, "refused, but the marked copy changed");
+}
+
+/// Windows reads the first as a path on its drive, and the second as a part of `other.md`.
+#[cfg(windows)]
+#[test]
+fn a_name_for_the_other_side_that_windows_reads_as_another_path_changes_nothing() {
+	refuses_for_theirs(
+		"theirs as another path",
+		&["C:nibkeep-odd-theirs", "other.md:hidden", "NUL"],
+	);
+	assert!(!std::path::Path::new("C:nibkeep-odd-theirs").exists());
+}
+
 /// Purges, on the laptop, the version of `notes.md` that holds `content`.
 fn purge_version(devices: &mut Devices, content: &[u8]) {
 	let at = devices.tick();

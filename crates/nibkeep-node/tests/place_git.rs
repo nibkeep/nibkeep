@@ -916,6 +916,58 @@ fn a_clone_is_never_made_through_a_link_nor_into_git_s_folders() {
 	}
 }
 
+#[test]
+fn a_repository_recorded_below_the_library_s_folder_is_never_cloned() {
+	let mut one = One::new("place git below nib", &[ORIGIN]);
+	let personal = one.library.personal_space();
+	let at = one.tick();
+	let [home, name] = placed(one.folder, "lib");
+	let remote = Value::Text("origin https://example.com/lib.git".to_owned());
+	let lib = one
+		.library
+		.create_entity(
+			personal,
+			&[nibkeep_std::GIT_REPOSITORY],
+			vec![home, name, (nibkeep_std::GIT_REMOTE, remote)],
+			at,
+			&mut one.rng,
+		)
+		.expect("records");
+	let listed = |one: &One| {
+		let listed = one.library.repositories_to_clone(personal, one.folder);
+		listed.expect("lists")
+	};
+	let [mut to] = <[_; 1]>::try_from(listed(&one)).expect("the one that is not here");
+	assert_eq!((to.path.as_str(), &to.refused), ("lib", &None));
+	// Once a clone was offered, its record is moved below `.nib`, at any depth.
+	let nib = make_folder(&mut one.library, (one.folder, ".nib"), at, &mut one.rng);
+	let deep = make_folder(&mut one.library, (nib, "deep"), at, &mut one.rng);
+	for (home, name, path) in [
+		(one.folder, ".nib", ".nib"),
+		(nib, "lib", ".nib/lib"),
+		(deep, "lib", ".nib/deep/lib"),
+	] {
+		let at = one.tick();
+		one.library
+			.edit_entity(
+				personal,
+				lib,
+				common::placing(home, name),
+				&common::today(),
+				at,
+				&mut one.rng,
+			)
+			.expect("moves the record");
+		nibkeep_testkit::assert_empty!(listed(&one));
+		for asked in ["lib", path] {
+			asked.clone_into(&mut to.path);
+			let prepared = one.library.prepare_clone(personal, one.folder, &to);
+			assert!(prepared.is_err(), "{asked}: {prepared:?}");
+		}
+		assert!(!one.root.join(".nib").exists());
+	}
+}
+
 /// Names that Linux and macOS take, and Windows reads as another path: a drive's own folder in
 /// place of the place's, a part of another file, a device, and a name without its end.
 const ODD_NAMES: [&str; 5] = [

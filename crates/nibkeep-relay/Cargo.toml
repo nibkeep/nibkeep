@@ -19,6 +19,7 @@ testing = ["dep:rcgen"]
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
+nibkeep-drives = { workspace = true }
 nibkeep-log = { workspace = true }
 nibkeep-sync = { workspace = true }
 nibkeep-tls = { workspace = true }

@@ -2,6 +2,8 @@
 //! day takes as long after 20,000 versions of a file as after 100
 //! ([technical design](https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#152-versions)).
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

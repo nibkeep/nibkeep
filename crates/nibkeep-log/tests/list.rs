@@ -293,6 +293,96 @@ fn a_moved_membership_keeps_its_other_fields() {
 	);
 }
 
+/// Has every device receive what every other has.
+fn sync(devices: &mut [Device], key: &SpaceKeys, wall: u64) {
+	for from in 0..devices.len() {
+		for to in 0..devices.len() {
+			if let Ok([from, to]) = devices.get_disjoint_mut([from, to]) {
+				to.receive_from(from, key, wall);
+			}
+		}
+	}
+}
+
+/// The order of a list, which every device must agree on.
+fn agreed(devices: &[Device], list: EntityId) -> Vec<EntityId> {
+	let agreed = order(&devices[0], list);
+	for device in devices {
+		assert_eq!(order(device, list), agreed);
+	}
+	agreed
+}
+
+#[test]
+fn a_move_neither_brings_back_what_another_device_deletes_nor_loses_what_it_inserts() {
+	// Each of the phone and the laptop has nine moves: any of the three items, to any of the
+	// three places.
+	for (case, phones, laptops) in (0..4).flat_map(|case| {
+		(0..9).flat_map(move |phones| (0..9).map(move |laptops| (case, phones, laptops)))
+	}) {
+		let mut shared = shared_list("three devices", 3);
+		let (rng, key, list) = (&mut shared.rng, &shared.key, shared.list);
+		let mut laptop = Device::new(rng, shared.phone.log.space());
+		laptop.receive_from(&shared.phone, key, start());
+		let mut devices = [shared.phone, shared.tablet, laptop];
+		let mut wall = start() + 1_000;
+		let mut moves = |device: &mut Device, item: EntityId, to: usize, rng: &mut TestRng| {
+			let moved = membership(device, list, item);
+			let operations = list::move_to(device.log.state(), list, moved, to, rng).infallible();
+			wall += 1_000;
+			device.commit(key, operations, wall, rng);
+		};
+		// The phone and the laptop each move an item, while the tablet deletes one of the
+		// three, or inserts one in the middle.
+		moves(&mut devices[0], shared.items[phones / 3], phones % 3, rng);
+		moves(&mut devices[2], shared.items[laptops / 3], laptops % 3, rng);
+		let mut right: BTreeSet<EntityId> = shared.items.iter().copied().collect();
+		let tablets = if let Some(&deleted) = shared.items.get(case) {
+			right.remove(&deleted);
+			let deleted = membership(&devices[1], list, deleted);
+			vec![add(
+				rng,
+				deleted,
+				"org.nibkeep.deleted",
+				Value::Boolean(true),
+			)]
+		} else {
+			let inserted = rng.entity_id();
+			right.insert(inserted);
+			list::insert(devices[1].log.state(), list, inserted, 1, rng)
+				.infallible()
+				.1
+		};
+		devices[1].commit(key, tablets, start() + 1_500, rng);
+		sync(&mut devices, key, start() + 60_000);
+		let merged = agreed(&devices, list);
+		assert_eq!(merged.len(), right.len(), "none twice");
+		assert_eq!(merged.iter().copied().collect::<BTreeSet<_>>(), right);
+
+		// Merged, an item goes where a device moves it, also as two devices move one each.
+		let (first, end) = (merged[0], merged[merged.len() - 1]);
+		moves(&mut devices[0], first, merged.len() - 1, rng);
+		moves(&mut devices[1], end, 0, rng);
+		sync(&mut devices, key, start() + 120_000);
+		let mut again = merged.clone();
+		again[1..merged.len() - 1].reverse();
+		again.reverse();
+		assert_eq!(agreed(&devices, list), again);
+		moves(&mut devices[2], first, 0, rng);
+		sync(&mut devices, key, start() + 180_000);
+		again.retain(|item| *item != first);
+		again.insert(0, first);
+		assert_eq!(agreed(&devices, list), again);
+		let member = membership(&devices[0], list, first);
+		let positions = (devices[0].log.state()).current(member, &list::POSITION);
+		assert_eq!(
+			positions.infallible().len(),
+			1,
+			"its places before are replaced"
+		);
+	}
+}
+
 proptest! {
 	#![proptest_config(ProptestConfig::with_cases(64))]
 

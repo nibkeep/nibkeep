@@ -11,7 +11,7 @@ use nibkeep_crypto::{Ed25519Signature, ShortKey, SigningKey};
 use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
 use nibkeep_net::testing::TestMailbox;
 use nibkeep_net::{NetError, Network, Options, Protocol, endpoint_text};
-use nibkeep_sync::mailbox::{MailboxSession, present_guest, z_base_32};
+use nibkeep_sync::mailbox::{MailboxSession, MemoryMailboxes, present_guest, z_base_32};
 use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
 
 const TIMEOUT: Duration = Duration::from_secs(20);
@@ -208,6 +208,33 @@ fn a_relay_answers_two_connections_from_one_endpoint_at_once() {
 		.end()
 		.expect("ends");
 	two.end().expect("ends");
+}
+
+/// A replica that goes on asking would hold one of the relay's places for good.
+#[test]
+fn a_connection_to_a_mailbox_ends_once_it_lasted_as_long_as_it_may() {
+	let longest = Duration::from_secs(1);
+	let relay = TestMailbox::serve_each(&[51; 32], MemoryMailboxes::new(), longest);
+	let token = relay.token(MailboxId::from_bytes([3; 16]), 1 << 30);
+	let network = device(52);
+	let holder = Empty {
+		key: SigningKey::from_bytes(&[53; 32]),
+		space: SpaceId::from_bytes([7; 16]),
+	};
+	let mut connection = network
+		.connect_mailbox(relay.endpoint(), &relay.addresses(), TIMEOUT)
+		.expect("connects");
+	let started = Instant::now();
+	let mut session = MailboxSession::open(&mut connection, &holder, &token).expect("opens");
+	session.state().expect("its state");
+	while session.state().is_ok() {
+		assert!(started.elapsed() < TIMEOUT, "it is still answered");
+		std::thread::sleep(Duration::from_millis(50));
+	}
+	while relay.connections() > 0 {
+		assert!(started.elapsed() < TIMEOUT, "it still has its place");
+		std::thread::sleep(Duration::from_millis(20));
+	}
 }
 
 #[test]

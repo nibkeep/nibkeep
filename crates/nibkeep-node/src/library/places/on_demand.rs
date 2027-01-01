@@ -22,13 +22,17 @@ use nibkeep_model::{Value, fields};
 use nibkeep_std::SECRET_FILE;
 use nibkeep_time::Timestamp;
 
+#[cfg(windows)]
+use super::index::RACY_NANOS;
 use super::index::{Entry, Index, Version};
 use super::locate::{Listings, Located, located_in};
 use super::pace::Pacing;
 use super::secrecy::is_nibsecret;
 use super::state::{FolderState, split};
+#[cfg(windows)]
+use super::walk::nanos;
 use super::walk::{Found, FoundKind, NIBIGNORE, glance, look};
-use super::write::{Content, Place, not_placed};
+use super::write::{Content, Place, copy_version, not_placed, same_version};
 use crate::NodeError;
 use crate::library::Library;
 use crate::rename::arrive;
@@ -215,6 +219,23 @@ fn name_file(found: &Found, name: &PlaceholderName, stays: bool) -> io::Result<(
 	}
 }
 
+/// Whether anything of a file may have changed since `read_at`, in nanoseconds since 1970, as
+/// the system says by itself, or it does not say. The system's note of a change may be of a
+/// moment shortly before it, so one made shortly before `read_at` may have come after it.
+fn may_have_changed_since(found: &Found, read_at: i64) -> bool {
+	#[cfg(windows)]
+	{
+		(nibkeep_drives::changed_at(&found.on_disk).ok())
+			.and_then(nanos)
+			.is_none_or(|changed| changed.saturating_add(RACY_NANOS) >= read_at)
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (found, read_at);
+		true
+	}
+}
+
 /// Names a folder, which the system then shows as in step.
 fn name_folder(on_disk: &Path, entity: EntityId) -> io::Result<()> {
 	#[cfg(windows)]
@@ -268,7 +289,7 @@ fn moment_of(nanos: i64) -> Option<SystemTime> {
 /// Whether programs read the file at `path` of a place unasked, so that it is never away:
 /// `.nibignore` and `.nibsecret` files.
 fn is_read_unasked(path: &str) -> bool {
-	split(path).1 == NIBIGNORE || is_nibsecret(path)
+	split(path).1.eq_ignore_ascii_case(NIBIGNORE) || is_nibsecret(path)
 }
 
 /// Whether anything in the folder at `root` has no content on the disk.
@@ -575,6 +596,14 @@ fn name_as_held(path: &str, (entry, is_secret): (&Entry, bool), found: &Found) -
 	if found.kind != FoundKind::File || !entry.untouched(found.size, found.modified) {
 		return false;
 	}
+	// The system may drop what the file holds once it has the name, so an edit that kept its
+	// size and time is looked for, where the system says that something changed.
+	if !found.away
+		&& may_have_changed_since(found, entry.read_at)
+		&& !copy_version(found).is_some_and(|holds| same_version(found, &holds, &entry.version))
+	{
+		return false;
+	}
 	// A merge of branches is on the disk alone, until a version records it.
 	let is_here_alone = is_secret || !entry.parts.is_empty();
 	let name = PlaceholderName {
@@ -610,6 +639,35 @@ mod tests {
 			assert_eq!(PlaceholderName::from_bytes(other.as_bytes()), None);
 		}
 		assert_eq!(PlaceholderName::from_bytes(&[0xff, 0xfe]), None);
+	}
+
+	/// The system notes when a file changed by a clock that is behind the one we read, so an
+	/// edit right after a look may bear a moment before it.
+	#[cfg(windows)]
+	#[test]
+	fn a_change_noted_shortly_before_a_look_may_have_come_after_it() {
+		let name = format!("nibkeep-node-changed-since-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		std::fs::write(folder.join("a.txt"), "a").expect("writes");
+		let found = look(&folder.join("a.txt")).expect("is there");
+		let changed = nibkeep_drives::changed_at(&found.on_disk).expect("NTFS says when");
+		let changed = nanos(changed).expect("a moment");
+		let tick = 15_625_000;
+		for (read_at, may) in [
+			(changed - tick, true),
+			(changed, true),
+			(changed + tick, true),
+			(changed + RACY_NANOS, true),
+			(changed + RACY_NANOS + 1, false),
+		] {
+			assert_eq!(
+				may_have_changed_since(&found, read_at),
+				may,
+				"{}",
+				read_at - changed
+			);
+		}
+		std::fs::remove_dir_all(&folder).expect("removes");
 	}
 
 	#[test]

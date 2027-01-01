@@ -7,10 +7,12 @@ use nibkeep_model::storage::Infallibly;
 use std::collections::BTreeSet;
 
 use crate::common::{DRIFT, Device, add, field, items, set, text, texts};
-use nibkeep_base::Hash;
 use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
 use nibkeep_base::small::SmallSet;
-use nibkeep_log::{Change, Draft, Kind, LogError, Parcel, Payload, Purges, Received, SpaceKeys};
+use nibkeep_base::{EntityId, Hash};
+use nibkeep_log::{
+	Change, ChangeId, Draft, Kind, LogError, Parcel, Payload, Purges, Received, SpaceKeys,
+};
 use nibkeep_model::{Operation, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::{ClockError, Timestamp};
@@ -237,6 +239,97 @@ fn a_change_with_a_bad_signature_is_rejected() {
 		);
 	}
 	nibkeep_testkit::assert_empty!(laptop.log.changes().infallible());
+}
+
+/// What a change is for, by which its header has other parts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Made {
+	/// An ordinary change that seals a value, purges one and makes a version with a recipe.
+	WithRecipe,
+	/// One that restores what a purge destroyed.
+	Restoring,
+	/// One that governs its space, whose signature is of another kind.
+	Governing,
+}
+
+/// A change of a space and an author of its own, which differs from one of another minute in
+/// every part of its header that such a change can differ in.
+fn made(rng: &mut TestRng, sort: Made, minute: u64) -> Change {
+	let (space, author) = (rng.space_id(), rng.signing_key());
+	let is_governing = sort == Made::Governing;
+	let keys = SpaceKeys::new(if is_governing { 0 } else { minute }, rng.key());
+	let operation = add(
+		rng,
+		EntityId::from_bytes([7; 16]),
+		"org.nibkeep.name",
+		text("Ada"),
+	);
+	let at = Timestamp::new(start() + minute * 60_000, 0);
+	let parent = ChangeId::from_hash(Hash::of(&minute.to_le_bytes()));
+	let mut draft = Draft::new([parent], at, Payload::from(vec![operation]));
+	match sort {
+		Made::WithRecipe => {
+			let sealed = (rng.statement_id(), Hash::of(b"a record key"));
+			draft.record_keys = [sealed].into();
+			draft.purges.statements.insert(rng.statement_id());
+			draft.recipe = Some(minute.to_le_bytes().to_vec());
+		}
+		Made::Restoring => {
+			draft.restores.changes.insert(parent);
+		}
+		Made::Governing => draft.kind = Kind::Governing,
+	}
+	Change::create(space, &keys, &author, &draft, rng).change
+}
+
+/// Each part of a header taken from another change's.
+#[test]
+fn a_changes_signature_is_of_every_part_of_its_header() {
+	let mut rng = TestRng::new("every part of a header");
+	// Those that two changes of a sort never differ in: the kind of all, what only some seal and
+	// purge, and the key epoch of one that governs.
+	let sorts: [(Made, usize, &[usize]); 3] = [
+		(Made::WithRecipe, 11, &[5]),
+		(Made::Restoring, 11, &[5, 8, 9]),
+		(Made::Governing, 10, &[1, 5, 8, 9]),
+	];
+	for (sort, parts, alike) in sorts {
+		let (change, other) = (made(&mut rng, sort, 1), made(&mut rng, sort, 2));
+		assert_eq!(change.verify(), Ok(()));
+		let (whole, others) = (items(&change), items(&other));
+		let (Cbor::Array(header), Cbor::Array(others)) = (&whole[1], &others[1]) else {
+			panic!("the headers are arrays");
+		};
+		assert_eq!((header.len(), others.len()), (parts, parts), "{sort:?}");
+		let with_header = |header: Vec<Cbor>| {
+			let mut forged = whole.clone();
+			forged[1] = Cbor::Array(header);
+			cbor::from_slice::<Change>(&cbor::encode(&Cbor::Array(forged)))
+		};
+		let mut same = Vec::new();
+		for (part, other) in others.iter().enumerate() {
+			if header[part] == *other {
+				same.push(part);
+				continue;
+			}
+			let mut header = header.clone();
+			header[part] = other.clone();
+			let forged = with_header(header).expect("a change, but for its signature");
+			assert!(forged.verify().is_err(), "{sort:?}, part {part}");
+		}
+		assert_eq!(same, alike, "{sort:?}");
+		// One of the other kind names its author in another form, so it is none.
+		let mut of_other_kind = header.clone();
+		let kind = change.kind() == Kind::Ordinary;
+		of_other_kind[5] = u64::from(kind).to_cbor();
+		assert_ne!(of_other_kind[5], header[5], "{sort:?}");
+		assert!(with_header(of_other_kind).is_err(), "{sort:?}");
+		// The last part of an ordinary change left out.
+		if let Some(shorter) = header.get(..10).filter(|_| parts == 11) {
+			let forged = with_header(shorter.to_vec()).expect("a change, but for its signature");
+			assert!(forged.verify().is_err(), "{sort:?}");
+		}
+	}
 }
 
 #[test]

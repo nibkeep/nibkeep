@@ -37,17 +37,24 @@ fn told_in(
 	space: SpaceId,
 	folder: nibkeep_base::EntityId,
 ) -> Vec<(String, String)> {
-	let mut told: Vec<(String, String)> = (library.saves_on_other_devices(space, folder))
-		.expect("lists")
-		.iter()
-		.map(|save| {
-			let mut text = String::new();
-			(library.open_save(save).expect("opens"))
-				.read_to_string(&mut text)
-				.expect("reads");
-			(save.path.clone(), text)
-		})
-		.collect();
+	let mut told: Vec<(String, String)> = (library
+		.saves()
+		.expect("the person's")
+		.on_other_devices(space, folder))
+	.expect("lists")
+	.iter()
+	.map(|save| {
+		let mut text = String::new();
+		(library
+			.saves()
+			.expect("the person's")
+			.open(save)
+			.expect("opens"))
+		.read_to_string(&mut text)
+		.expect("reads");
+		(save.path.clone(), text)
+	})
+	.collect();
 	told.sort();
 	told
 }
@@ -66,7 +73,11 @@ fn expected(drafts: &[(&str, &str)]) -> Vec<(String, String)> {
 /// The saves that a device knows of another's, the newest first.
 fn listed(devices: &Devices, device: usize) -> Vec<Save> {
 	let library = &devices.libraries[device];
-	(library.saves_on_other_devices(library.personal_space(), devices.folder)).expect("lists")
+	(library
+		.saves()
+		.expect("the person's")
+		.on_other_devices(library.personal_space(), devices.folder))
+	.expect("lists")
 }
 
 /// Writes a file on a device, which keeps it as it looks at its place.
@@ -121,7 +132,11 @@ fn the_other_devices_have_what_is_not_committed_until_it_is() {
 	let of = listed(&devices, DESK);
 	assert!(of.iter().all(|save| save.device == Some(laptop)));
 	assert_eq!(
-		devices.libraries[DESK].devices_with_saves().expect("reads"),
+		devices.libraries[DESK]
+			.saves()
+			.expect("the person's")
+			.devices()
+			.expect("reads"),
 		[laptop].into()
 	);
 
@@ -167,7 +182,13 @@ fn drafts_come_whole_where_files_move_apart() {
 	assert!(sync_apart(&mut devices, LAPTOP, DESK, Comes::Changes));
 	let of = listed(&devices, DESK);
 	assert_eq!(of.len(), 1);
-	assert!(devices.libraries[DESK].open_save(&of[0]).is_err());
+	assert!(
+		devices.libraries[DESK]
+			.saves()
+			.expect("the person's")
+			.open(&of[0])
+			.is_err()
+	);
 	// The next sync brings it, whoever connects.
 	assert!(sync_apart(&mut devices, DESK, LAPTOP, Comes::Both));
 	assert_eq!(told(&devices, DESK), expected(&[("a.md", "a, edited\n")]));
@@ -219,7 +240,9 @@ fn what_a_broken_device_told_comes_back_on_another() {
 	save(&devices, THIRD, "a.md", "a, by the third\n");
 	for save in listed(&devices, THIRD) {
 		let change = (devices.libraries[THIRD])
-			.save_change(&save, (false, 3))
+			.saves()
+			.expect("the person's")
+			.change(&save, (false, 3))
 			.expect("compares");
 		let patch = change[0].patch.as_deref().expect("a patch");
 		let shown = if save.path == "a.md" {
@@ -230,7 +253,9 @@ fn what_a_broken_device_told_comes_back_on_another() {
 		assert!(patch.contains(shown), "{patch}");
 		if save.path != "notes/later.md" {
 			let written = (devices.libraries[THIRD])
-				.restore_save(&save)
+				.saves()
+				.expect("the person's")
+				.restore(&save)
 				.expect("restores");
 			assert_eq!(written.written, [save.path.as_str()]);
 			assert_eq!(written.kept.len(), usize::from(save.path == "a.md"));
@@ -252,10 +277,15 @@ fn what_a_broken_device_told_comes_back_on_another() {
 	let kept = listed(&devices, DESK);
 	let named = [(kept[0].device.expect("another's"), kept[0].id)];
 	(devices.libraries[DESK])
-		.delete_saves_of_others(&named, &mut devices.rng)
+		.saves()
+		.expect("the person's")
+		.delete_on_other_devices(&named, &mut devices.rng)
 		.expect("deletes");
 	assert!(matches!(
-		(devices.libraries[DESK]).delete_saves_of_others(&named, &mut devices.rng),
+		(devices.libraries[DESK])
+			.saves()
+			.expect("the person's")
+			.delete_on_other_devices(&named, &mut devices.rng),
 		Err(NodeError::NoSaveOf(_))
 	));
 	devices.sync(DESK, THIRD);
@@ -269,7 +299,9 @@ fn a_device_tells_again_of_what_it_still_has() {
 	devices.sync(LAPTOP, DESK);
 	let kept = listed(&devices, DESK);
 	(devices.libraries[DESK])
-		.delete_saves_of_others(
+		.saves()
+		.expect("the person's")
+		.delete_on_other_devices(
 			&[(kept[0].device.expect("another's"), kept[0].id)],
 			&mut devices.rng,
 		)
@@ -282,8 +314,16 @@ fn a_device_tells_again_of_what_it_still_has() {
 	assert_eq!(told(&devices, DESK), expected(&[("a.md", "a, edited\n")]));
 	// Its own save deleted, it is told of nowhere once they synced.
 	let laptop = &devices.libraries[LAPTOP];
-	let own = (laptop.saves_in_folder(laptop.personal_space(), devices.folder)).expect("lists");
-	laptop.delete_saves(&[own[0].id]).expect("deletes");
+	let own = (laptop
+		.saves()
+		.expect("the person's")
+		.in_folder(laptop.personal_space(), devices.folder))
+	.expect("lists");
+	laptop
+		.saves()
+		.expect("the person's")
+		.delete(&[own[0].id])
+		.expect("deletes");
 	devices.sync_all();
 	for device in [DESK, THIRD] {
 		assert_empty!(told(&devices, device));
@@ -360,7 +400,11 @@ fn only_places_by_commits_and_no_secret_files_are_told_of() {
 	save(&devices, LAPTOP, ".env", "TOKEN=two\n");
 	save(&devices, LAPTOP, "a.md", "a, edited\n");
 	let laptop = &devices.libraries[LAPTOP];
-	let own = (laptop.saves_in_folder(laptop.personal_space(), devices.folder)).expect("lists");
+	let own = (laptop
+		.saves()
+		.expect("the person's")
+		.in_folder(laptop.personal_space(), devices.folder))
+	.expect("lists");
 	assert_eq!(own.len(), 2);
 	devices.sync(LAPTOP, DESK);
 	assert_eq!(told(&devices, DESK), expected(&[("a.md", "a, edited\n")]));
@@ -561,9 +605,13 @@ fn who_holds_the_sync_role_tells_of_saves_unasked() {
 			let library = desk.open().expect("opens");
 			// What it holds comes after the word of it.
 			let saves = library
-				.saves_on_other_devices(space, folder)
+				.saves()
+				.expect("the person's")
+				.on_other_devices(space, folder)
 				.expect("lists");
-			saves.iter().any(|save| library.open_save(save).is_ok())
+			saves
+				.iter()
+				.any(|save| library.saves().expect("the person's").open(save).is_ok())
 		});
 		stop.store(true, Ordering::SeqCst);
 	});

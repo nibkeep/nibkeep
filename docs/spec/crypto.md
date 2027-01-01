@@ -87,6 +87,38 @@ A signing key has two halves, Ed25519 ([RFC 8032](https://www.rfc-editor.org/rfc
 
 So every implementation accepts exactly the same signatures, which matters because signatures become part of hashed data. ML-DSA-65 verification is that of FIPS 204, which fixes exactly what it accepts.
 
+### What is signed
+
+Whatever a signature leaves out, someone can claim, or use the signed thing again somewhere else. So each format answers three questions: who signs it, for whom, and for where. Each answer is in the signed bytes, or the last column says what holds instead. A new signed format gets its line here first; a test fails while a context in the code has none.
+
+These are signed by both halves:
+
+| Context | Signed by | Signed bytes | For whom and where | What they leave out |
+| --- | --- | --- | --- | --- |
+| `nibkeep change`, in a change that governs its space ([Log](log.md#1-changes)) | The replica that makes the change | The header, with the space, the author, the changes it builds on, the time, and the hashes of the sealed payload and its key | Everyone in the space | Nothing: what the payload says is sealed, and its hash is signed |
+| `nibkeep listing` ([Identity](identity.md#8-spaces-of-ones-own)) | The replica that is listed | `[space, record, owner, ai-agent, encryption]` | The space, on one record, for one owner | When it was made: a listing never expires, and only a revocation ends it. The key: the record is derived from it |
+| `nibkeep space choice` ([Identity](identity.md#8-spaces-of-ones-own)) | The device that chooses | `[space, record, key, number, holds]` | The space | When it was made: the highest number stands |
+| `nibkeep recovery key` ([Identity](identity.md#11-recovery-codes)) | The recovery code | `[encryption hash, secrets encryption hash, maker]` | Every space of the person's | The space and the member, as one statement serves every space: a code counts only on the record derived from the space, the member and the code, and only where a replica of that member names it. The time: of two codes, the newer change tells |
+| `nibkeep recovery entry` ([Identity](identity.md#11-recovery-codes)) | The recovery code | `[space, member, root, key hash]` | The person who holds the code | When it was made, as nothing it names ever changes |
+| `nibkeep recovery listing` ([Identity](identity.md#11-recovery-codes)) | The recovery code | `[space, record, owner, encryption, key]` | The space, for the replica with that key | When it was made: a change that uses it counts only if every change that revokes the code builds on it |
+| `nibkeep plugin package` ([Plugins](plugins.md#1-packages)) | The plugin's author | The digest of the package's contents, whose manifest names the app and the plugin | Everyone | Who may run it: a person's approval pins one package |
+
+And these by the Ed25519 half alone, or by a key that has no other:
+
+| Context | Signed by | Signed bytes | For whom and where | What they leave out |
+| --- | --- | --- | --- | --- |
+| `nibkeep change`, in an ordinary change ([Log](log.md#1-changes)) | The replica that makes the change | The header, as above | Everyone in the space | Nothing, as above |
+| `nibkeep account` ([Log](log.md#11-accounts-of-copies)) | The replica whose copies it lists | `[header, body]`; the header names the space, the author, the page and when it was issued | Everyone in the space | Nothing: the page issued last stands |
+| `nibkeep drafts` ([Log](log.md#12-drafts)) | The replica that issues the record | `[header, body]`; the header names the personal space, the space, the replica, the author and when it was issued | The person's own replicas | Nothing: the record issued last stands |
+| `nibkeep sync hello` ([Sync](sync.md#3-syncing), [Blobs](blob.md), [Mailboxes](mailbox.md#the-hello)) | Each side of a connection | `[binding, own endpoint ID, other side's endpoint ID]` | The other side, in this connection | What is asked of a relay, a mailbox or a token: it goes in the same connection, which nobody else writes into |
+| `nibkeep 2026-12 recovery hello` ([Mailboxes](mailbox.md#8-recovery-through-a-mailbox)) | The recovery code | `[binding, own endpoint ID, relay's endpoint ID]` | The relay, in this connection | Nothing |
+| `nibkeep 2026-12 recovery join` ([Mailboxes](mailbox.md#8-recovery-through-a-mailbox)) | The recovery code | `[binding, own endpoint ID, relay's endpoint ID, key ID, mailbox]` | The relay, in this connection, for one mailbox and one new device | Nothing |
+| `nibkeep 2026-12 recovery file key` ([Identity](identity.md#11-recovery-codes)) | The recovery code | `[file key]` | The person's own replicas | The space, the relay and the mailbox, as the code signs once and mailboxes come later: the file key signs those |
+| `nibkeep 2026-12 recovery file` ([Mailboxes](mailbox.md#8-recovery-through-a-mailbox)) | The code's file key, which every replica of the person's holds | `[relay's endpoint ID, mailbox, file hash]` | The relay, for one mailbox | When it was made: an owner device, or the relay itself, can put an older file in a newer one's place |
+| `nibkeep 2026-12 mailbox token` ([Mailboxes](mailbox.md#3-tokens-and-links)) | The token's issuer | `[3, issuer, relay, mailbox, serial, storage, forwards, until, ends]` | One relay, for one mailbox | Who may use it: whoever uses the link first owns the mailbox |
+
+**Keys have no signature.** A key that is passed on is named by its hash, in a number or a statement that is signed: the number of a space key or a secrets key is taken from the key's hash ([Identity](identity.md#4-revoking-replicas)), and a change's header holds the hash of its key. A wrapped blob key has neither, so what it opens is only a claim until the whole blob is read ([Log](log.md#6-blob-keys)).
+
 ## 5. Sealing to a public key
 
 Keys that travel between devices or people, such as a space key for a new replica or a new member, are sealed to the recipient's public key with HPKE ([RFC 9180](https://www.rfc-editor.org/rfc/rfc9180.html)) in base mode, with:

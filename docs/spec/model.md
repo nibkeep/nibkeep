@@ -1,6 +1,8 @@
 # Data model
 
-- **Version:** 2
+- **Version:** 3
+
+Version 3 changes one rule of which statements count: two statements with one ID about different entities, which only a faulty or malicious device makes, both count, where version 2 kept one of them (section 6). It stores nothing new, so engines of version 2 read and write what version 3 stores. They still hide one of the two, so devices show the same only once all of them run version 3. It also sets aside the IDs by which an engine tells such statements apart (section 6), which no engine ever gave a statement.
 
 Version 2 adds byte strings, a blob's length beside its hash (section 2), and one home for each file and folder ([Files and folders](files.md)). Engines of version 1 keep what it adds as values they cannot read, so a file saved by a later engine shows there without its content. No replica syncs with an engine that knows only version 1 ([Sync](sync.md)).
 
@@ -91,7 +93,7 @@ The arrays of statement IDs are sorted by the bytes of the IDs and have no dupli
 **An operation names its entity.** An operation changes one entity, which it names: an assertion its statement's, a retraction the one it holds. It supersedes only statements of that entity, of any field. An ID it names of another entity's statement supersedes nothing, whether that statement arrives before the operation or after. So the operation alone tells what it changes, even where the statements it names are purged or unreadable, as deciding by role needs ([Log](log.md#8-which-changes-count)).
 
 - A statement is superseded from the earliest operation about its entity that superseded it.
-- Of two different statements with one ID, the one that counts is superseded by the operations about its own entity.
+- Statements about different entities with one ID (section 6) are each superseded by the operations about their own entity, and by those that name none.
 - Moving a statement to another entity is an assertion on the new entity and a retraction from the old one.
 - Operations of the earlier forms still supersede statements of any entity. Programs write only the forms of kinds `3`, `2` and `4`.
 
@@ -180,7 +182,13 @@ Forms of one value in several languages or scripts count as one value, and are s
 
 Fields that no known type defines show their values as fields with many values do.
 
-Two different statements with the same ID come only from a faulty or malicious device; the one with the smaller encoding counts. A secret statement with the ID of an ordinary one does not count, so opening secrets only adds statements (section 9). A statement asserted more than once, as by devices that run one migration at once (section 12), counts as recorded at the earliest of its system times. A statement that a purge stated again ([Log](log.md#7-purging-values)) counts from the time of the change it came from when the space decides which value was written last, and shows from the purge on.
+**Two statements with one ID** come only from a faulty or malicious device:
+
+- About different entities, they are two statements, and both count, whether secret or not. So nobody hides a value by writing one with its ID about something that they may change. Wherever an ID is named with an entity, as by an operation, or in what a statement of that entity replaced, it means that entity's statement.
+- An engine tells several about different entities apart by IDs of its own, of version 15, which no program gives a statement. So an ID of that version is no statement's: an operation that asserts a statement under one does nothing, a payload that states one in a change that governs the space adds nothing ([Log](log.md#8-which-changes-count)), and one that an operation names takes nothing away.
+- About one entity, the one with the smaller encoding counts. A secret statement with the ID of an ordinary one of its entity does not count, so opening secrets only adds statements (section 9).
+
+A statement asserted more than once, as by devices that run one migration at once (section 12), counts as recorded at the earliest of its system times. A statement that a purge stated again ([Log](log.md#7-purging-values)) counts from the time of the change it came from when the space decides which value was written last, and shows from the purge on.
 
 ## 7. Entities
 

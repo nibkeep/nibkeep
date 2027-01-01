@@ -445,3 +445,16 @@ pub(crate) fn write_at(root: &Path, path: &str, content: &[u8]) {
 		.and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(3_600)))
 		.expect("ages");
 }
+
+/// Writes content of the same length over a copy, and gives it back the time that it had: an
+/// edit that only the hash of the copy tells.
+pub(crate) fn edit_unseen(path: &Path, content: &[u8]) {
+	let before = fs::metadata(path).expect("reads");
+	assert_eq!(before.len(), content.len() as u64);
+	fs::write(path, content).expect("edits");
+	fs::File::options()
+		.write(true)
+		.open(path)
+		.and_then(|file| file.set_modified(before.modified()?))
+		.expect("keeps its time");
+}

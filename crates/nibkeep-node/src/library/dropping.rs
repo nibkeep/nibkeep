@@ -33,6 +33,7 @@ use super::Library;
 use super::accounts::Copies;
 use super::checkouts::sync_folder_of;
 use super::spaces::Personal;
+use crate::info::write_file;
 use crate::{Needs, NodeError};
 
 /// The name of the mark, in a space's folder, of a drop that this device makes.
@@ -256,8 +257,7 @@ impl Library {
 			return Err(NodeError::DropRefused(DropRefusals(refused)));
 		}
 		let mark = self.drop_mark(space);
-		fs::write(&mark, if left { LEFT } else { b"" }).map_err(NodeError::file(&mark))?;
-		sync_folder_of(&mark);
+		write_file(&mark, if left { LEFT } else { b"" })?;
 		self.settle_drop(space, wall_millis, rng)
 	}
 

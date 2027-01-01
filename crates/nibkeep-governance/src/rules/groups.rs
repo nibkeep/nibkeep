@@ -22,16 +22,17 @@
 //!
 //! [technical design: groups]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#138-groups
 
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
+use std::sync::Arc;
 
-use nibkeep_base::{EntityId, SpaceId, StatementId};
+use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
 
 use super::possible::InGroups;
 use super::roles::{Role, View};
 use super::{Fact, KeyBytes, decide, listings};
 use crate::{GroupRef, Joining};
-use nibkeep_base::ChangeId;
 
 /// What a space needs of a group's log to follow it: the group's governing changes that the
 /// replica can read, in their order, and the governing changes that each builds on. A
@@ -44,8 +45,22 @@ pub struct Followed {
 	facts: Vec<Fact>,
 	/// For each fact, the facts it builds on, by index.
 	ancestry: Vec<BTreeSet<usize>>,
+	/// The same by their IDs, which what is decided among some of the facts shares.
+	ancestors: Vec<Arc<BTreeSet<ChangeId>>>,
 	/// Each fact's index.
 	index: BTreeMap<ChangeId, usize>,
+	/// What was decided among some of the facts already.
+	decisions: RefCell<Decisions>,
+}
+
+/// What a group's rules decided among some of its changes, by the hash of those changes: in the
+/// deciding of the space's changes that goes on, or went last, and in the one before it. A
+/// space decides its changes again with each governing change that it takes in, and mostly by
+/// the same changes of its groups.
+#[derive(Clone, Debug, Default)]
+struct Decisions {
+	now: BTreeMap<Hash, Arc<Decided>>,
+	before: BTreeMap<Hash, Arc<Decided>>,
 }
 
 impl Followed {
@@ -60,10 +75,46 @@ impl Followed {
 			.collect();
 		Self {
 			group,
+			ancestors: by_id(&facts, &ancestry),
 			facts,
 			ancestry,
 			index,
+			decisions: RefCell::default(),
 		}
+	}
+
+	/// Takes over what was decided among the changes of `old`, an earlier state of the same
+	/// group's log, if each of them is here as it was there.
+	pub fn keep_decided(&mut self, old: Self) {
+		let as_it_was = self.group == old.group
+			&& (old.facts.iter().zip(&old.ancestors)).all(|(fact, ancestors)| {
+				(self.index.get(&fact.id))
+					.is_some_and(|&at| self.facts[at] == *fact && self.ancestors[at] == *ancestors)
+			});
+		if as_it_was {
+			self.decisions = old.decisions;
+		}
+	}
+
+	/// Begins to decide the space's changes, or to decide them again: keeps what the last time
+	/// used, and forgets what it did not.
+	pub(super) fn begin(&self) {
+		let mut decisions = self.decisions.borrow_mut();
+		decisions.before = std::mem::take(&mut decisions.now);
+	}
+
+	/// What the group's rules decide among the governing changes `known`, which hold every one
+	/// that each of them builds on, as [`Followed::decide_among`] says, decided once.
+	fn decided(&self, known: &BTreeSet<ChangeId>) -> Arc<Decided> {
+		let ids: Vec<u8> = (known.iter())
+			.flat_map(|id| id.hash().to_multihash())
+			.collect();
+		let which = Hash::of(&ids);
+		let Decisions { now, before } = &mut *self.decisions.borrow_mut();
+		let decided = now.entry(which).or_insert_with(|| {
+			(before.remove(&which)).unwrap_or_else(|| Arc::new(self.decide_among(known)))
+		});
+		Arc::clone(decided)
 	}
 
 	/// The group.
@@ -153,7 +204,12 @@ impl Followed {
 					})
 			},
 		);
-		let view = View::of(&facts, &ancestry, &counting).with_claims(&facts, &ancestry, &counting);
+		let ancestors = kept.iter().map(|&at| Arc::clone(&self.ancestors[at]));
+		let view = View::of(&facts, ancestors, &counting).with_claims(
+			(self.group, &facts),
+			&ancestry,
+			&counting,
+		);
 		let ai_agents = listings(&facts).ai_agents;
 		let mut decided = Decided {
 			view,
@@ -228,8 +284,16 @@ impl Decided {
 	}
 }
 
-/// What a space's change knows of each group: the group's changes, with their ancestors.
-pub(super) type Knowledge = BTreeMap<SpaceId, BTreeSet<ChangeId>>;
+/// Some changes of each group, with their ancestors, as anchors name them.
+type Named = BTreeMap<SpaceId, BTreeSet<ChangeId>>;
+
+/// For each group, some of its changes, with their ancestors, and what its rules decide among
+/// them.
+type Groups = BTreeMap<SpaceId, (BTreeSet<ChangeId>, Arc<Decided>)>;
+
+/// What a space's change knows of each group: the group's changes, with their ancestors, and
+/// what the group's rules decide of them and of the others that the space's anchors name.
+pub(super) type Knowledge = Groups;
 
 /// A key's member in a group that the routes from a space reach at a change, with the member's
 /// role there by the group changes that the change knows.
@@ -433,7 +497,7 @@ pub struct Reach {
 	/// For each governing change of the space that anchors, what it knows of each group by
 	/// its own anchors: the changes it names, with their ancestors; `None` if it names a
 	/// change that the replica holds of no group it follows, so that it cannot count yet.
-	knows: BTreeMap<ChangeId, Option<Knowledge>>,
+	knows: BTreeMap<ChangeId, Option<Named>>,
 	/// The space's records of groups, by the governing changes that make them, counting or
 	/// not, in their order: the group, the statement that adds it, and the change.
 	records: Records,
@@ -445,7 +509,11 @@ pub struct Reach {
 	in_groups: InGroups,
 	/// For each group, the changes that the counting anchors name, with their ancestors, and
 	/// what its rules decide among them.
-	groups: BTreeMap<SpaceId, (BTreeSet<ChangeId>, Decided)>,
+	groups: Groups,
+	/// The same for each anchor that is not taken to count and that names a change that none of
+	/// those does, as if it alone were taken too: whether it counts hangs on what it names.
+	/// Only while the space's changes are decided ([`Reach::take`]).
+	apart: BTreeMap<ChangeId, Groups>,
 	/// The keys of the replicas of each group that a record in the space names, whose
 	/// changes the space takes: those its governing changes list, counting or not, but AI
 	/// agents'.
@@ -463,9 +531,29 @@ pub struct Reach {
 /// not, in their order: the group, the statement that adds it, and the change.
 type Records = BTreeMap<EntityId, Vec<(GroupRef, StatementId, ChangeId)>>;
 
-/// What each group's rules decide among the changes that anchors name, by the group and those
-/// changes, kept while a space's changes are decided.
-pub(super) type DecidedGroups = BTreeMap<(SpaceId, BTreeSet<ChangeId>), Decided>;
+/// Adds what an anchor names to what others do.
+fn name(named: &mut Named, knows: &Named) {
+	for (group, changes) in knows {
+		named.entry(*group).or_default().extend(changes);
+	}
+}
+
+/// For each of some facts, those that it builds on, by their IDs, where `ancestors` says which.
+pub(super) fn by_id(facts: &[Fact], ancestors: &[BTreeSet<usize>]) -> Vec<Arc<BTreeSet<ChangeId>>> {
+	(ancestors.iter())
+		.map(|of| Arc::new(of.iter().map(|&at| facts[at].id).collect()))
+		.collect()
+}
+
+/// What each group's rules decide among the changes `named`.
+fn decide_named(named: Named, following: &BTreeMap<SpaceId, Followed>) -> Groups {
+	(named.into_iter())
+		.filter_map(|(group, known)| {
+			let decided = following.get(&group)?.decided(&known);
+			Some((group, (known, decided)))
+		})
+		.collect()
+}
 
 impl Reach {
 	/// What the space's governing changes `facts`, each building on those `ancestors` names,
@@ -491,7 +579,8 @@ impl Reach {
 			ancestors: BTreeMap::new(),
 			counting: BTreeSet::new(),
 			in_groups: InGroups::new(),
-			groups: BTreeMap::new(),
+			groups: Groups::new(),
+			apart: BTreeMap::new(),
 			known_keys: BTreeSet::new(),
 			roots: following
 				.iter()
@@ -517,7 +606,7 @@ impl Reach {
 			if fact.anchors.is_empty() {
 				continue;
 			}
-			let mut knows: Option<Knowledge> = Some(BTreeMap::new());
+			let mut knows: Option<Named> = Some(Named::new());
 			for anchor in &fact.anchors {
 				let named = following
 					.get(&anchor.group)
@@ -646,35 +735,52 @@ impl Reach {
 		&mut self,
 		counting: BTreeSet<ChangeId>,
 		following: &BTreeMap<SpaceId, Followed>,
-		decided: &mut DecidedGroups,
 	) {
-		let mut named: BTreeMap<SpaceId, BTreeSet<ChangeId>> = BTreeMap::new();
+		let mut named = Named::new();
 		for anchor in &counting {
 			if let Some(Some(knows)) = self.knows.get(anchor) {
-				for (group, changes) in knows {
-					named.entry(*group).or_default().extend(changes);
-				}
+				name(&mut named, knows);
 			}
 		}
-		self.groups = named
-			.into_iter()
-			.filter_map(|(group, known)| {
-				let followed = following.get(&group)?;
-				let found = decided
-					.entry((group, known.clone()))
-					.or_insert_with(|| followed.decide_among(&known))
-					.clone();
-				Some((group, (known, found)))
+		self.groups = decide_named(named, following);
+		self.counting = counting;
+		self.apart.clear();
+	}
+
+	/// Takes `counting` to count, as [`Reach::assume`] does, to decide the space's changes by:
+	/// so it decides the groups' changes also for each anchor that is not among them and names
+	/// more, as if it alone counted too, but for those `never` holds, which count for nothing
+	/// whatever they name.
+	pub(super) fn take(
+		&mut self,
+		counting: BTreeSet<ChangeId>,
+		never: &BTreeSet<ChangeId>,
+		following: &BTreeMap<SpaceId, Followed>,
+	) {
+		self.assume(counting, following);
+		let names_more = |knows: &Named| {
+			(knows.iter()).any(|(group, changes)| {
+				!(self.groups.get(group)).is_some_and(|(named, _)| changes.is_subset(named))
+			})
+		};
+		self.apart = (self.knows.iter())
+			.filter(|(anchor, _)| !self.counting.contains(anchor) && !never.contains(anchor))
+			.filter_map(|(anchor, knows)| {
+				let knows = knows.as_ref().filter(|knows| names_more(knows))?;
+				let mut named: Named = (self.groups.iter())
+					.map(|(group, (known, _))| (*group, known.clone()))
+					.collect();
+				name(&mut named, knows);
+				Some((*anchor, decide_named(named, following)))
 			})
 			.collect();
-		self.counting = counting;
 	}
 
 	/// Whether it gives what `other` gives: the same anchors count, naming the same changes of
 	/// the same groups, decided alike, and the same records of groups.
 	#[must_use]
 	pub fn gives_same(&self, other: &Self) -> bool {
-		let named = |reach: &Self| -> Vec<(ChangeId, Option<Knowledge>)> {
+		let named = |reach: &Self| -> Vec<(ChangeId, Option<Named>)> {
 			reach
 				.counting
 				.iter()
@@ -699,39 +805,37 @@ impl Reach {
 		&self.known_keys
 	}
 
-	/// Whether a key is an AI agent's in a group: it counts in the space only where it is
-	/// listed itself.
-	fn is_ai_agent_in(&self, group: &SpaceId, key: &KeyBytes) -> bool {
-		self.groups
-			.get(group)
-			.is_some_and(|(_, decided)| decided.ai_agents.contains(key))
+	/// The groups' changes that a change of the space is judged by: those that the counting
+	/// anchors name, and those that it names itself, if it is the anchor `own`, as if it
+	/// counted.
+	fn groups_for(&self, own: Option<&ChangeId>) -> &Groups {
+		(own.and_then(|own| self.apart.get(own))).unwrap_or(&self.groups)
 	}
 
 	/// What a change knows of the groups, if it builds on the governing changes `known` of the
 	/// space, and is `own` itself if it is one: what the counting anchors among them name, and
-	/// what `own` names if it anchors.
+	/// what `own` names if it anchors, as the group's rules decide it if `own` counts.
 	pub fn knowledge<'k>(
 		&self,
 		known: impl IntoIterator<Item = &'k ChangeId>,
 		own: Option<ChangeId>,
 	) -> Knowledge {
-		let mut knowledge = Knowledge::new();
-		let mut add = |anchor: &ChangeId| {
-			if let Some(Some(knows)) = self.knows.get(anchor) {
+		let mut named = Named::new();
+		let counting = (known.into_iter().copied()).filter(|anchor| self.counting.contains(anchor));
+		for anchor in counting.chain(own) {
+			if let Some(Some(knows)) = self.knows.get(&anchor) {
 				for (group, changes) in knows {
-					knowledge.entry(*group).or_default().extend(changes);
+					named.entry(*group).or_default().extend(changes);
 				}
 			}
-		};
-		for anchor in known {
-			if self.counting.contains(anchor) {
-				add(anchor);
-			}
 		}
-		if let Some(own) = own {
-			add(&own);
-		}
-		knowledge
+		let groups = self.groups_for(own.as_ref());
+		(named.into_iter())
+			.filter_map(|(group, known)| {
+				let (_, decided) = groups.get(&group)?;
+				Some((group, (known, Arc::clone(decided))))
+			})
+			.collect()
 	}
 
 	/// The groups in the space at a change whose knowledge is `knowledge`, with their records
@@ -756,9 +860,7 @@ impl Reach {
 			if self.roots.get(&group.group).copied().flatten() != Some(group.root) {
 				continue;
 			}
-			let (Some(known), Some((_, decided))) =
-				(knowledge.get(&group.group), self.groups.get(&group.group))
-			else {
+			let Some((known, decided)) = knowledge.get(&group.group) else {
 				continue;
 			};
 			let joining = Joining {
@@ -848,8 +950,7 @@ impl Reach {
 		let (order, hops) = self.walk(
 			tops.iter().map(|top| top.group),
 			|container, record, makings| {
-				let known = knowledge.get(&container)?;
-				let (_, decided) = self.groups.get(&container)?;
+				let (known, decided) = knowledge.get(&container)?;
 				let root = self.roots.get(&container).copied().flatten()?;
 				let (inner, addition, _) = makings.iter().find(|(.., change)| {
 					known.contains(change) && decided.makings.contains(change)
@@ -857,8 +958,7 @@ impl Reach {
 				if self.roots.get(&inner.group).copied().flatten() != Some(inner.root) {
 					return None;
 				}
-				let (group_known, (_, group_decided)) =
-					(knowledge.get(&inner.group)?, self.groups.get(&inner.group)?);
+				let (group_known, group_decided) = knowledge.get(&inner.group)?;
 				let joining = Joining {
 					space: container,
 					root,
@@ -874,13 +974,11 @@ impl Reach {
 		);
 		let mut listed: BTreeMap<KeyBytes, Vec<GroupMember>> = BTreeMap::new();
 		for group in order {
-			let (Some(known), Some((_, decided))) =
-				(knowledge.get(&group), self.groups.get(&group))
-			else {
+			let Some((known, decided)) = knowledge.get(&group) else {
 				continue;
 			};
 			for (key, member) in decided.view.listed_among(known) {
-				if self.is_ai_agent_in(&group, &key) || decided.revokes(&key, known) {
+				if decided.ai_agents.contains(&key) || decided.revokes(&key, known) {
 					continue;
 				}
 				let role = decided.view.role(member, known, |_| false).0;
@@ -898,30 +996,28 @@ impl Reach {
 	/// group, revokes a key: it is ended in the space on every path.
 	#[must_use]
 	pub fn revoked(&self, key: &KeyBytes, knowledge: &Knowledge) -> bool {
-		knowledge.iter().any(|(group, known)| {
-			self.groups
-				.get(group)
-				.is_some_and(|(_, decided)| decided.revokes(key, known))
-		})
+		(knowledge.values()).any(|(known, decided)| decided.revokes(key, known))
 	}
 
-	/// The group changes that the counting anchors name and a change whose knowledge is
-	/// `knowledge` does not know, which would lower what `routes` give `key`'s `members` there:
+	/// The group changes that a change is judged by, as [`Reach::groups_for`] says, and does
+	/// not know, as its `knowledge` says, which would lower what `routes` give `key`'s
+	/// `members` there:
 	/// those that give one of the members, or a group inside a group on a route to one of
 	/// them, a lower role; those that withdraw a group on such a route from the space or the
 	/// group it is in; and those that revoke the key, which lower every route.
 	#[must_use]
 	pub(super) fn lowerings(
 		&self,
-		key: &KeyBytes,
+		(own, key): (Option<&ChangeId>, &KeyBytes),
 		routes: &Routes,
 		members: &[GroupMember],
 		knowledge: &Knowledge,
 	) -> Vec<Lowering> {
 		let empty = BTreeSet::new();
-		let known_of = |group: &SpaceId| knowledge.get(group).unwrap_or(&empty);
+		let known_of = |group: &SpaceId| knowledge.get(group).map_or(&empty, |(known, _)| known);
+		let groups = self.groups_for(own);
 		let mut lowerings = Vec::new();
-		for (group, (_, decided)) in &self.groups {
+		for (group, (_, decided)) in groups {
 			let known = known_of(group);
 			for (change, revoked) in &decided.revocations {
 				if revoked == key && !known.contains(change) {
@@ -950,7 +1046,7 @@ impl Reach {
 				hops().map(|(at, (hop, role))| (Place::Hop(at), hop.container, hop.record, *role)),
 			);
 		for (place, group, record, given) in records {
-			let Some((named, decided)) = self.groups.get(&group) else {
+			let Some((named, decided)) = groups.get(&group) else {
 				continue;
 			};
 			let known = known_of(&group);
@@ -983,7 +1079,7 @@ impl Reach {
 			Some((Place::Hop(at), hop.group, joining))
 		});
 		for (place, group, joining) in tops.chain(hops) {
-			let Some((_, decided)) = self.groups.get(&group) else {
+			let Some((_, decided)) = groups.get(&group) else {
 				continue;
 			};
 			let known = known_of(&group);
@@ -1218,11 +1314,9 @@ impl Reach {
 	/// whose role allows changing them.
 	#[must_use]
 	pub fn is_listed_record(&self, entity: &EntityId, knowledge: &Knowledge) -> bool {
-		knowledge.iter().any(|(group, known)| {
-			self.groups.get(group).is_some_and(|(_, decided)| {
-				let keys: Vec<KeyBytes> = decided.view.listed_any_among(known).collect();
-				key_records(self.space, &keys).any(|record| record == *entity)
-			})
+		knowledge.values().any(|(known, decided)| {
+			let keys: Vec<KeyBytes> = decided.view.listed_any_among(known).collect();
+			key_records(self.space, &keys).any(|record| record == *entity)
 		})
 	}
 }
@@ -1259,12 +1353,12 @@ pub(super) struct Person {
 }
 
 /// The person whose key `key` is at a change, from the space's own listings there, `direct`,
-/// each key's member, and the keys' members in the groups that routes reach, `through`, with
-/// `joins(key)` saying whether a key joins records, as one that is not revoked does. `None`
-/// if no listing names the key.
+/// each key's member, or all that it could have, and the keys' members in the groups that
+/// routes reach, `through`, with `joins(key)` saying whether a key joins records, as one that
+/// is not revoked does. `None` if no listing names the key.
 pub(super) fn person_of(
 	key: &KeyBytes,
-	direct: &BTreeMap<KeyBytes, EntityId>,
+	direct: &BTreeMap<KeyBytes, BTreeSet<EntityId>>,
 	through: &BTreeMap<KeyBytes, Vec<GroupMember>>,
 	mut joins: impl FnMut(&KeyBytes) -> bool,
 ) -> Option<Person> {
@@ -1275,10 +1369,8 @@ pub(super) fn person_of(
 		InGroup(SpaceId, EntityId),
 	}
 	let nodes_of = |key: &KeyBytes| -> Vec<Node> {
-		let mut nodes: Vec<Node> = direct
-			.get(key)
+		let mut nodes: Vec<Node> = (direct.get(key).into_iter().flatten())
 			.map(|&record| Node::Direct(record))
-			.into_iter()
 			.collect();
 		nodes.extend(
 			through
@@ -1325,7 +1417,7 @@ pub(super) fn person_of(
 		.collect();
 	let member = direct
 		.get(key)
-		.copied()
+		.and_then(|records| records.first().copied())
 		.or_else(|| direct_records.iter().next().copied())
 		.or_else(|| {
 			reached.iter().find_map(|node| match node {
@@ -1354,9 +1446,109 @@ pub(super) fn person_of(
 #[cfg(test)]
 mod tests {
 	use nibkeep_base::Hash;
+	use nibkeep_crypto::KeyId;
 	use nibkeep_testkit::TestRng;
+	use nibkeep_time::Timestamp;
 
 	use super::*;
+	use crate::Anchor;
+	use crate::rules::Header;
+
+	/// The header of a governing change of a space or a group, by its place there.
+	struct Governing {
+		space: SpaceId,
+		place: usize,
+		author: KeyId,
+	}
+
+	impl Header for Governing {
+		fn id(&self) -> ChangeId {
+			let name = format!("change {} of {}", self.place, self.space);
+			ChangeId::from_hash(Hash::of(name.as_bytes()))
+		}
+		fn author(&self) -> KeyId {
+			self.author
+		}
+		fn timestamp(&self) -> Timestamp {
+			Timestamp::new(self.place as u64, 0)
+		}
+		fn is_root(&self) -> bool {
+			self.place == 0
+		}
+		fn space(&self) -> SpaceId {
+			self.space
+		}
+		fn purges_or_seals(&self) -> bool {
+			false
+		}
+	}
+
+	/// The governing changes of a space or a group, each on the first alone, and what they
+	/// build on.
+	fn on_the_first(
+		space: SpaceId,
+		author: KeyId,
+		count: usize,
+	) -> (Vec<Fact>, Vec<BTreeSet<usize>>) {
+		(0..count)
+			.map(|place| {
+				let fact = Fact::of_change(&Governing {
+					space,
+					place,
+					author,
+				});
+				(fact, (0..place.min(1)).collect())
+			})
+			.unzip()
+	}
+
+	#[test]
+	fn what_a_group_decides_for_an_anchor_is_kept_until_it_is_used_no_more() {
+		const ANCHORS: usize = 20;
+		let mut rng = TestRng::new("what a group decides is kept");
+		let (space, group) = (rng.space_id(), rng.space_id());
+		let author = rng.signing_key().id();
+		let followed = |count: usize| {
+			let (facts, ancestry) = on_the_first(group, author, count);
+			Followed::new(group, facts, ancestry)
+		};
+		// Each anchor names one of the group's changes, and none counts.
+		let (mut anchors, ancestry) = on_the_first(space, author, ANCHORS);
+		let mut following = BTreeMap::from([(group, followed(ANCHORS))]);
+		for (anchor, change) in anchors.iter_mut().zip(&following[&group].facts) {
+			let changes = vec![change.id];
+			anchor.anchors.push(Anchor { group, changes });
+		}
+		let mut reach = Reach::new(space, &anchors, &ancestry, &following).expect("a group");
+		let mut apart = |following: &BTreeMap<SpaceId, Followed>, never: &BTreeSet<ChangeId>| {
+			following[&group].begin();
+			reach.take(BTreeSet::new(), never, following);
+			(reach.apart.iter())
+				.map(|(anchor, groups)| (*anchor, Arc::clone(&groups[&group].1)))
+				.collect::<BTreeMap<ChangeId, Arc<Decided>>>()
+		};
+		let same = |a: &BTreeMap<_, Arc<Decided>>, b: &BTreeMap<_, Arc<Decided>>| {
+			a.len() == b.len() && a.values().zip(b.values()).all(|(a, b)| Arc::ptr_eq(a, b))
+		};
+		let first = apart(&following, &BTreeSet::new());
+		assert_eq!(first.len(), ANCHORS);
+		assert!(same(&first, &apart(&following, &BTreeSet::new())));
+		// Also once the group has more changes, but not where it has not all of these.
+		let mut longer = followed(ANCHORS + 1);
+		longer.keep_decided(following[&group].clone());
+		following.insert(group, longer);
+		assert!(same(&first, &apart(&following, &BTreeSet::new())));
+		let mut shorter = followed(ANCHORS - 1);
+		shorter.keep_decided(following[&group].clone());
+		assert!(shorter.decisions.borrow().now.is_empty());
+		// An anchor that could never count has nothing decided for it, and what was is let go.
+		let never: BTreeSet<ChangeId> = anchors.iter().map(|anchor| anchor.id).collect();
+		for _ in 0..2 {
+			assert!(apart(&following, &never).is_empty());
+		}
+		let decisions = following[&group].decisions.borrow();
+		assert!(decisions.now.is_empty() && decisions.before.is_empty());
+	}
 
 	const ROLES: [Role; 4] = [Role::None, Role::Viewer, Role::Editor, Role::Admin];
 

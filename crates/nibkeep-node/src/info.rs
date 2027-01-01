@@ -43,10 +43,20 @@ impl Info {
 	}
 }
 
-/// Writes a file as a whole: into a new file next to it, which is synced and renamed over
-/// it, so that a crash leaves either the old file or the new one. Then syncs the
-/// directory, where the file system allows it, so that the rename lasts.
+/// Writes a file as a whole, as [`write_whole`] does, naming it in an error.
 pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
+	write_whole(path, bytes).map_err(NodeError::file(path))
+}
+
+/// Writes a file as a whole: into a new file next to it, which is synced and renamed over
+/// it, so that a crash leaves either the old file or the new one, and a link in its place is
+/// replaced, never followed. Then syncs the directory, where the file system allows it, so
+/// that the rename lasts.
+///
+/// # Errors
+///
+/// Returns an error if the file cannot be written; what was there stays then.
+pub fn write_whole(path: &Path, bytes: &[u8]) -> io::Result<()> {
 	let name = path
 		.file_name()
 		.map_or_else(|| "file".into(), |name| name.to_string_lossy());
@@ -58,7 +68,7 @@ pub(crate) fn write_file(path: &Path, bytes: &[u8]) -> Result<(), NodeError> {
 	let written = write_new(&temporary, bytes).and_then(|()| fs::rename(&temporary, path));
 	if let Err(error) = written {
 		let _ = fs::remove_file(&temporary);
-		return Err(NodeError::file(path)(error));
+		return Err(error);
 	}
 	#[cfg(unix)]
 	if let Some(directory) = path

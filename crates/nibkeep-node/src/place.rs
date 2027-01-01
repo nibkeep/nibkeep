@@ -1358,7 +1358,8 @@ mod system {
 	pub(super) fn computer() -> Option<Vec<u8>> {
 		static READ: std::sync::OnceLock<Option<Vec<u8>>> = std::sync::OnceLock::new();
 		READ.get_or_init(|| {
-			let listed = std::process::Command::new("/usr/sbin/ioreg")
+			let listed = crate::programs::command(Path::new("/usr/sbin/ioreg"))
+				.ok()?
 				.args(["-rd1", "-c", "IOPlatformExpertDevice"])
 				.output()
 				.ok()?;
@@ -1388,10 +1389,8 @@ mod system {
 		{
 			return uuid.clone();
 		}
-		let uuid = std::process::Command::new("/usr/sbin/diskutil")
-			.args(["info", "-plist"])
-			.arg(mount)
-			.output()
+		let uuid = crate::programs::command(Path::new("/usr/sbin/diskutil"))
+			.and_then(|mut command| command.args(["info", "-plist"]).arg(mount).output())
 			.ok()
 			.and_then(|listed| {
 				let text = String::from_utf8_lossy(&listed.stdout);

@@ -13,6 +13,8 @@
 //! `/data/local/tmp` and started with `taskset f0` or `taskset 0f`, it measures the phone's
 //! fast or its slow cores.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::fmt::Write as _;
 use std::process::Command;
 use std::time::Instant;

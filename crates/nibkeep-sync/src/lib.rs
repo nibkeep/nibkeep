@@ -126,7 +126,7 @@ pub mod fuzzing {
 					space,
 					vec![crate::side::Offered {
 						sealed,
-						size: 7,
+						size: std::num::NonZeroU64::new(7).expect("not 0"),
 						kept: None,
 					}],
 				)
@@ -139,12 +139,12 @@ pub mod fuzzing {
 					vec![
 						crate::side::Offered {
 							sealed,
-							size: 7,
+							size: std::num::NonZeroU64::new(7).expect("not 0"),
 							kept: Some(true),
 						},
 						crate::side::Offered {
 							sealed: Hash::of(b"temporary"),
-							size: 1 << 30,
+							size: std::num::NonZeroU64::new(1 << 30).expect("not 0"),
 							kept: Some(false),
 						},
 					],

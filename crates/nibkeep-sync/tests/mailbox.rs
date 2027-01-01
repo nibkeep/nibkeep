@@ -599,6 +599,10 @@ fn a_token_is_its_issuers_and_travels_in_a_link() {
 			relay: other.endpoint,
 			..token
 		},
+		Token {
+			mailbox: relay.token(&mut rng).mailbox,
+			..token
+		},
 		Token { serial: 2, ..token },
 		Token {
 			until: token.until + 1,
@@ -2322,8 +2326,8 @@ fn a_recovery_hello_is_for_its_connection_and_its_mailbox() {
 	for mailbox in [one, two] {
 		relay.keep_recovery(&mut rng, &mut owner, mailbox, &[&code], b"file");
 	}
-	// The relay of another connection, or a hello that names another mailbox or another key
-	// than the code signed, is refused: what a relay saw of a recovery opens nothing.
+	// The relay of another connection refuses it: what a relay saw of a recovery opens
+	// nothing.
 	let other = rng.bytes();
 	let (mut ours, mut theirs) = pipes_bound(new.endpoint(), relay.endpoint, rng.bytes(), other);
 	let mut mailboxes = relay.mailboxes.clone();

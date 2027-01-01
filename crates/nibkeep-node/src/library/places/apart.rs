@@ -195,10 +195,11 @@ where
 		let from = state.statement(made)?.and_then(|statement| {
 			let note = statement.qualifiers.get(&fields::MIGRATED_FROM)?;
 			let (name, from) = migration::read_note(note)?;
-			(name == SETTLED_APART).then(|| from.first().copied())?
+			let first = (name == SETTLED_APART).then(|| from.first().copied())?;
+			Some((first?, statement.entity))
 		});
 		match from {
-			Some(from) => made = from,
+			Some((from, entity)) => made = state.storage().goes_by(from, entity)?,
 			None => break,
 		}
 	}

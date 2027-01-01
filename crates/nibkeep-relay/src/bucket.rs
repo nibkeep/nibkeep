@@ -10,6 +10,7 @@
 pub(crate) mod sigv4;
 
 use std::fmt::{self, Write as _};
+use std::fs::File;
 use std::future::Future;
 use std::io::{self, Read};
 use std::path::Path;
@@ -272,7 +273,7 @@ impl BucketKeys {
 	}
 
 	/// The keys in the file at `path`: the access key's ID on its first line, and its secret
-	/// on its second. On Unix, the file must be readable by its owner alone, as other users
+	/// on its second. The file must be readable by its owner alone, as other users
 	/// of the server could otherwise read the secret.
 	///
 	/// # Errors
@@ -282,25 +283,27 @@ impl BucketKeys {
 	pub fn read(path: &Path) -> Result<Self, String> {
 		let shown = path.display();
 		let cannot = |error| format!("cannot read the bucket's keys in {shown}: {error}");
-		let no_file = || format!("{shown} is no file");
 		// Opening a pipe would wait for its other end.
 		if !std::fs::metadata(path).map_err(cannot)?.is_file() {
-			return Err(no_file());
+			return Err(format!("{shown} is no file"));
 		}
-		// Of the file once open, so that what is read is what was looked at.
-		let mut file = std::fs::File::open(path).map_err(cannot)?;
+		Self::read_open(std::fs::File::open(path).map_err(cannot)?, path)
+	}
+
+	/// The keys in `file`, which was opened at `path`: what is read is the file that was looked
+	/// at, whatever is at the path by then.
+	fn read_open(mut file: File, path: &Path) -> Result<Self, String> {
+		let shown = path.display();
+		let cannot = |error| format!("cannot read the bucket's keys in {shown}: {error}");
 		let metadata = file.metadata().map_err(cannot)?;
-		#[cfg(unix)]
-		{
-			use std::os::unix::fs::PermissionsExt as _;
-			if metadata.permissions().mode() & 0o077 != 0 {
-				return Err(format!(
-					"{shown} holds the bucket's secret, but other users may read it: chmod 600 {shown}"
-				));
-			}
+		if nibkeep_drives::others_may_open(&file).map_err(cannot)? {
+			return Err(format!(
+				"{shown} holds the bucket's secret, but other users may read it: {}",
+				nibkeep_drives::how_to_make_private(path)
+			));
 		}
 		if !metadata.is_file() {
-			return Err(no_file());
+			return Err(format!("{shown} is no file"));
 		}
 		let mut text = Zeroizing::new(String::new());
 		file.read_to_string(&mut text).map_err(cannot)?;
@@ -976,6 +979,26 @@ pub(crate) fn escaped(text: &str) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// Who may read a file is asked of the one that is read, not of what comes to its path in
+	/// between.
+	#[test]
+	fn the_keys_are_read_from_the_file_that_was_looked_at() {
+		let name = format!("nibkeep-relay-bucket-keys-{}", std::process::id());
+		let folder = nibkeep_testkit::empty_directory(std::env::temp_dir(), &name);
+		let (path, other) = (folder.join("keys"), folder.join("other"));
+		for (path, lines) in [(&path, "id\nsecret\n"), (&other, "id-2\nanother\n")] {
+			let mut file = nibkeep_drives::make_private_file(path).expect("makes one");
+			std::io::Write::write_all(&mut file, lines.as_bytes()).expect("writes");
+		}
+		let open = File::open(&path).expect("opens");
+		std::fs::rename(&other, &path).expect("replaces");
+		let keys = BucketKeys::read_open(open, &path).expect("reads");
+		assert_eq!((keys.id(), keys.secret()), ("id", "secret"));
+		let keys = BucketKeys::read(&path).expect("reads");
+		assert_eq!((keys.id(), keys.secret()), ("id-2", "another"));
+		let _ = std::fs::remove_dir_all(&folder);
+	}
 
 	#[test]
 	fn a_bucket_is_named_by_its_url_by_path() {

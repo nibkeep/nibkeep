@@ -1,36 +1,143 @@
 //! Replays the inputs in `seeds/` through the fuzz targets, with stable Rust, so that every
-//! input that once failed keeps passing.
+//! input that once failed keeps passing; and large inputs, which are made here.
+
+mod large;
 
 use std::fs;
 use std::path::Path;
+use std::time::Duration;
 
 /// A fuzz target, by its name.
 type Target = (&'static str, fn(&[u8]));
 
+const TARGETS: [Target; 10] = [
+	("cbor", nibkeep_fuzz::cbor),
+	("log", nibkeep_fuzz::log),
+	("model", nibkeep_fuzz::model),
+	("keys", nibkeep_fuzz::keys),
+	("crypto", nibkeep_fuzz::crypto),
+	("text", nibkeep_fuzz::text),
+	("merge", nibkeep_fuzz::merge),
+	("encrypted", nibkeep_fuzz::encrypted),
+	("sync", nibkeep_fuzz::sync),
+	("pack", nibkeep_fuzz::pack),
+];
+
+/// The most time that a target may take for one input: none takes 3 seconds in a debug build.
+const MOST_TIME: Duration = Duration::from_secs(20);
+
+/// The most memory that the tests may take for themselves, used or not, in MiB. The longest
+/// message takes 430.
+const MOST_MEMORY: u64 = 768;
+
+/// Runs a target with an input, within the limits of time and memory. Only Linux, where the
+/// fuzz targets run, tells what it took.
+fn run((name, target): Target, input: &str, data: &[u8]) {
+	let before = worked();
+	target(data);
+	if let (Some(start), Some(end)) = (before, worked()) {
+		let time = end.saturating_sub(start);
+		assert!(time < MOST_TIME, "{name}, {input}: took {time:?}");
+	}
+	if let Some(memory) = taken() {
+		assert!(memory < MOST_MEMORY, "{name}, {input}: took {memory} MiB");
+	}
+}
+
+/// What a file of `/proc` says, which every Linux has: a limit that cannot be checked there
+/// fails the test. `None` on another system.
+fn told(file: &str) -> Option<String> {
+	cfg!(target_os = "linux").then(|| {
+		fs::read_to_string(file).unwrap_or_else(|error| panic!("Linux tells no {file}: {error}"))
+	})
+}
+
+/// The time that the processor worked for this thread, which other programs do not make
+/// longer.
+fn worked() -> Option<Duration> {
+	told("/proc/thread-self/stat").map(|stat| worked_in(&stat))
+}
+
+/// The times that a thread worked for the program and in the kernel, as its `stat` says: its
+/// 14th and 15th items, in hundredths of a second. The second item, the thread's name in
+/// brackets, may hold spaces and brackets, so the items are counted from its end.
+fn worked_in(stat: &str) -> Duration {
+	let (_, items) = stat.rsplit_once(')').expect("the thread's name");
+	let times: Vec<u64> = (items.split_ascii_whitespace().skip(11).take(2))
+		.map(|time| time.parse().expect("a number"))
+		.collect();
+	assert_eq!(times.len(), 2, "the times in {stat}");
+	Duration::from_millis(10 * times.iter().sum::<u64>())
+}
+
+/// The most memory that the process has taken for itself, in MiB.
+fn taken() -> Option<u64> {
+	told("/proc/self/status").map(|status| taken_in(&status))
+}
+
+/// The most memory that a process has taken for itself, in MiB, as its `status` says.
+fn taken_in(status: &str) -> u64 {
+	let peak = (status.lines())
+		.find_map(|line| line.strip_prefix("VmPeak:")?.trim().strip_suffix(" kB"))
+		.expect("the most memory");
+	peak.parse::<u64>().expect("a number") / 1024
+}
+
+#[test]
+fn what_a_run_took_is_read_from_what_linux_says() {
+	// The thread's name holds a space and brackets.
+	let stat = "4242 (a) (b c) R 1 4242 4242 0 -1 4194304 1 2 3 4 1234 56 7 8 20 0 1 0 99\n";
+	assert_eq!(worked_in(stat), Duration::from_millis(12_900));
+	let status = "Name:\tseeds\nVmPeak:\t  440320 kB\nVmSize:\t  1024 kB\n";
+	assert_eq!(taken_in(status), 430);
+}
+
 #[test]
 fn every_seed_passes() {
-	let targets: [Target; 10] = [
-		("cbor", nibkeep_fuzz::cbor),
-		("log", nibkeep_fuzz::log),
-		("model", nibkeep_fuzz::model),
-		("keys", nibkeep_fuzz::keys),
-		("crypto", nibkeep_fuzz::crypto),
-		("text", nibkeep_fuzz::text),
-		("merge", nibkeep_fuzz::merge),
-		("encrypted", nibkeep_fuzz::encrypted),
-		("sync", nibkeep_fuzz::sync),
-		("pack", nibkeep_fuzz::pack),
-	];
 	let seeds = Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds");
-	for (name, target) in targets {
+	for target in TARGETS {
+		let (name, _) = target;
 		let entries = fs::read_dir(seeds.join(name)).expect("every target has seeds");
 		let mut replayed = 0;
 		for entry in entries {
 			let path = entry.expect("an entry").path();
-			target(&fs::read(&path).expect("reads the seed"));
+			let seed = fs::read(&path).expect("reads the seed");
+			let input = path.display().to_string();
+			run(target, &input, &seed);
+			for (number, grown) in large::grown(&seed).iter().enumerate() {
+				run(
+					target,
+					&format!("{input}, its part {number} made long"),
+					grown,
+				);
+			}
 			replayed += 1;
 		}
 		assert!(replayed > 0, "the {name} target has seeds");
+		for (input, made) in large::inputs(name) {
+			run(target, input, &made());
+		}
+	}
+	// A clock that stands still would let every input pass.
+	assert_ne!(worked(), Some(Duration::ZERO), "the time is told");
+}
+
+/// Writes the large inputs that are no longer than the fuzzer makes one to `corpus/`, which is
+/// not kept, for a run to start from: `cargo test write_large_inputs -- --ignored`.
+#[test]
+#[ignore = "writes inputs for a run"]
+fn write_large_inputs() {
+	for (name, _) in TARGETS {
+		let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+			.join("corpus")
+			.join(name);
+		fs::create_dir_all(&directory).expect("makes the directory");
+		for (input, made) in large::inputs(name) {
+			let made = made();
+			if made.len() <= large::FUZZED {
+				fs::write(directory.join(input), made).expect("writes the input");
+			}
+		}
 	}
 }
 
@@ -126,7 +233,7 @@ fn write_seeds() {
 	];
 	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/model");
 	fs::create_dir_all(&directory).expect("makes the directory");
-	for (choice, name, bytes) in seeds {
+	for (choice, name, bytes) in seeds.into_iter().chain(map_seeds(statement)) {
 		let mut seed = vec![choice];
 		seed.extend(bytes);
 		fs::write(directory.join(name), seed).expect("writes the seed");
@@ -134,6 +241,27 @@ fn write_seeds() {
 	write_crypto_seeds();
 	write_account_seeds();
 	write_drafts_seeds();
+}
+
+/// The seeds of the model target whose maps have entries, which are made long: a name, and
+/// qualifiers, alone and of `statement`.
+fn map_seeds(statement: nibkeep_model::Statement) -> [(u8, &'static str, Vec<u8>); 3] {
+	use nibkeep_base::cbor;
+	use nibkeep_model::{Name, Qualifiers, Value, fields};
+
+	let name = Value::Name(Name::new("Ada Lovelace"));
+	let date = Value::Date("2011-06".parse().expect("a date"));
+	let qualifiers = Qualifiers::new()
+		.with(fields::VALID_TIME, date)
+		.with(fields::LANGUAGE, Value::Text("en".to_owned()))
+		.with(fields::CONFIDENCE, Value::Integer(90));
+	let some = cbor::to_vec(&qualifiers);
+	let qualified = statement.with_qualifiers(qualifiers);
+	[
+		(0, "name", cbor::to_vec(&name)),
+		(3, "qualifiers-some", some),
+		(1, "statement-qualified", cbor::to_vec(&qualified)),
+	]
 }
 
 /// Records of drafts, one of a file and a link, and an empty one, sealed with the space key that
@@ -242,10 +370,13 @@ fn write_account_seeds() {
 }
 
 /// Envelopes and sealed messages sealed with other keys than the crypto target opens them
-/// with, and a sealed blob of two chunks and more, sealed with the key it reads them with.
+/// with, and a sealed blob of two chunks and more, sealed with the key it reads them with, as
+/// it is and compressed.
 fn write_crypto_seeds() {
 	use nibkeep_base::cbor;
-	use nibkeep_crypto::{DecryptionKey, Envelope, Key, SealedMessage, seal_blob};
+	use nibkeep_crypto::{
+		BlobBlocks, DecryptionKey, Envelope, Key, SealedMessage, seal_blob, seal_compressed_blob,
+	};
 	use nibkeep_testkit::TestRng;
 
 	let mut rng = TestRng::new("fuzz seeds");
@@ -261,13 +392,17 @@ fn write_crypto_seeds() {
 	);
 	let mut blob = Vec::new();
 	let key = Key::from_slice(&[7; 32]).expect("32 bytes");
-	seal_blob(&key, nibkeep_fuzz::blob_content(), &mut blob, &mut rng).expect("seals");
+	let content = nibkeep_fuzz::blob_content();
+	seal_blob(&key, content, &mut blob, &mut rng).expect("seals");
+	let (mut compressed, blocks) = (Vec::new(), BlobBlocks::Contents);
+	seal_compressed_blob(&key, blocks, content, &mut compressed, &mut rng).expect("seals");
 	let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("seeds/crypto");
 	fs::create_dir_all(&directory).expect("makes the directory");
 	for (choice, name, bytes) in [
 		(0_u8, "envelope", cbor::to_vec(&envelope)),
 		(1, "sealed-message", cbor::to_vec(&message)),
 		(2, "blob", blob),
+		(2, "compressed-blob", compressed),
 	] {
 		let mut seed = vec![choice];
 		seed.extend(bytes);
@@ -401,7 +536,8 @@ fn log_seed_parcels() -> (
 	let mut edited = fresh();
 	parcels.push(edited.commit(&author, &keys, vec![title, tag], wall, &mut rng));
 	// A purge that states the title again.
-	parcels.push(edited.purge(&author, &keys, [tagged], wall + 1_000, &mut rng));
+	let purge = edited.purge(&author, &keys, [tagged], wall + 1_000, &mut rng);
+	parcels.extend(purge.expect("purges").into_iter().map(Ok));
 	let signing = statement(&mut rng, "org.nibkeep.signing-key", "a key");
 	parcels.push(fresh().commit(&author, &keys, vec![signing], wall, &mut rng));
 	let mut secrets = fresh();
@@ -421,7 +557,8 @@ fn log_seed_parcels() -> (
 		.keys()
 		.next()
 		.expect("a sealed statement");
-	parcels.push(secrets.purge(&author, &keys, [purged], wall + 1_000, &mut rng));
+	let purge = secrets.purge(&author, &keys, [purged], wall + 1_000, &mut rng);
+	parcels.extend(purge.expect("purges").into_iter().map(Ok));
 	let mut blobs = fresh();
 	let content = Hash::of(b"a photo");
 	blobs
@@ -702,18 +839,19 @@ fn write_restore_seeds() {
 	fs::write(directory.join("restore-parcel"), parcel).expect("writes the seed");
 }
 
-/// Writes the seeds of a change that names a recipe: alone and with its parts for the log
-/// target, and as an item of the sync target with the recipe, without it, and with word that
+/// Writes the seeds of a recipe, and of a change that names one: alone and with its parts for
+/// the log target, and as an item of the sync target with the recipe, without it, and with word that
 /// the sender does without it: `cargo test write_recipe_seeds -- --ignored`.
 #[test]
 #[ignore = "writes seeds once"]
 fn write_recipe_seeds() {
 	use nibkeep_base::cbor::{self, ToCbor, Value as Cbor};
-	use nibkeep_base::{EntityId, StatementId};
+	use nibkeep_base::{EntityId, Hash, StatementId};
 	use nibkeep_log::Log;
 	use nibkeep_model::{Operation, Statement, Value};
 	use nibkeep_testkit::TestRng;
 	use nibkeep_time::Clock;
+	use nibkeep_versions::{Piece, Recipe};
 
 	let mut rng = TestRng::new("recipe seeds");
 	let keys = nibkeep_fuzz::space_keys();
@@ -743,6 +881,17 @@ fn write_recipe_seeds() {
 	};
 	write("log/recipe", 0, cbor::to_vec(&parcel.change));
 	write("log/recipe-parcel", 4, nibkeep_fuzz::write_parcel(&parcel));
+	let first = Hash::of(b"the first version");
+	let pieces = [
+		Piece::New(b"The second".to_vec()),
+		Piece::Taken {
+			content: 0,
+			start: 9,
+			length: 8,
+		},
+	];
+	let read = Recipe::new(&[first], pieces).expect("a recipe");
+	write("log/recipe-read", 8, cbor::to_vec(&read));
 	let payload = parcel.payload.as_ref().expect("a payload").to_cbor();
 	let wrapped = Cbor::Array(parcel.keys.iter().map(ToCbor::to_cbor).collect());
 	for (name, recipe) in [

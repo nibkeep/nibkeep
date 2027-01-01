@@ -4,6 +4,7 @@
 //!
 //! [technical design: the state file]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#75-the-state-file
 
+use nibkeep_testkit::Only as _;
 use std::borrow::Cow;
 use std::cell::Cell;
 use std::fs;
@@ -267,7 +268,8 @@ impl Space {
 				self.wall,
 				&mut self.rng,
 			)
-			.expect("purges, also when it finds the state file damaged");
+			.expect("purges, also when it finds the state file damaged")
+			.only();
 		assert_eq!(
 			stored.log().state().statement(statement).expect("reads"),
 			None
@@ -337,7 +339,7 @@ impl Space {
 		{
 			self.wall += 1_000;
 			let statement = shown[which % shown.len()].id;
-			parcels.push(
+			parcels.extend(
 				log.purge(author, &self.keys, [statement], self.wall, &mut self.rng)
 					.expect("purges"),
 			);
@@ -1052,7 +1054,8 @@ fn after_a_purge_neither_file_holds_what_was_purged() {
 			space.wall,
 			&mut space.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert!(purge.change.purges().changes.contains(&first.id()));
 	assert!(stored.is_shredded());
 	assert!(!on_disk(&space.path, &sealed), "the payload is gone");
@@ -1107,7 +1110,8 @@ fn a_purge_from_another_device_rewrites_both_files() {
 	space.wall += 1_000;
 	let purge = other
 		.purge(author, &space.keys, [statement], space.wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	let sealed = first.payload.as_ref().expect("a payload").to_bytes();
 	assert!(on_disk(&space.path, &sealed));
 	let made = header(&space);
@@ -1143,7 +1147,8 @@ fn a_purge_received_in_a_batch_rewrites_both_files_once_the_batch_ends() {
 	space.wall += 1_000;
 	let purge = other
 		.purge(author, &space.keys, [statement], space.wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	space.wall += 1_000;
 	let after = other
 		.commit(
@@ -1237,7 +1242,8 @@ fn a_state_file_that_holds_what_was_purged_is_built_again() {
 			space.wall,
 			&mut space.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	drop(stored);
 	fs::copy(&kept, &state).expect("copies");
 	let reopened = check(&space, space.open().expect("opens")).expect("answers as the log");

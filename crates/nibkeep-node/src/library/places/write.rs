@@ -60,7 +60,7 @@ pub struct Written {
 	/// `NAME.orig`, or the first free of `NAME.orig-2` and on.
 	pub aside: Vec<(String, String)>,
 	/// The copies with edits not committed that a restore wrote over, each path with the save
-	/// that holds its edits ([`Library::saves_in_folder`]).
+	/// that holds its edits ([`KeptSaves::in_folder`](crate::KeptSaves::in_folder)).
 	pub kept: Vec<(String, SaveId)>,
 	/// The folders that the person moved or renamed here and a restore moved back, each with
 	/// where it was and where it is now, with a `/` after each.
@@ -96,7 +96,7 @@ pub struct CopiesRemoved {
 	/// reached, that was never written here, or a new file that no save could be kept of.
 	pub skipped: Vec<(String, String)>,
 	/// The saves that the edits and the new files it deleted are kept as, by path
-	/// ([`Library::restore_save`] brings one back).
+	/// ([`KeptSaves::restore`](crate::KeptSaves::restore) brings one back).
 	pub kept: Vec<(String, SaveId)>,
 }
 
@@ -2353,8 +2353,8 @@ fn same_content(a: &Version, b: &Version) -> bool {
 	super::compare::same_content(a, b)
 }
 
-/// Writes bytes into the new file `temporary`, which only its owner may read on Unix if
-/// `private` says so, and saves it to the disk.
+/// Writes bytes into the new file `temporary`, which only its owner may read if `private`
+/// says so, and saves it to the disk.
 pub(super) fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Result<(), String> {
 	let mut file = new_file(temporary, private).map_err(|error| error.to_string())?;
 	file.write_all(bytes)
@@ -2362,18 +2362,13 @@ pub(super) fn bytes_into(bytes: &[u8], temporary: &Path, private: bool) -> Resul
 		.map_err(|error| error.to_string())
 }
 
-/// Makes the new file `temporary`, which only its owner may read on Unix if `private` says
-/// so.
+/// Makes the new file `temporary`, which only its owner may read if `private` says so.
 fn new_file(temporary: &Path, private: bool) -> io::Result<File> {
-	let mut options = File::options();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
 	if private {
-		std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+		nibkeep_drives::make_private_file(temporary)
+	} else {
+		File::create_new(temporary)
 	}
-	#[cfg(not(unix))]
-	let _ = private;
-	options.open(temporary)
 }
 
 /// Makes a file executable, or not, where the system keeps the bit.

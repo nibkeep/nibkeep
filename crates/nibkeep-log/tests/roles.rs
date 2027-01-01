@@ -9,6 +9,7 @@
 //! [technical design: sharing]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#13-sharing
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
 use crate::common::{Device, add, counts_in, pair, send, text, texts};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
@@ -18,10 +19,11 @@ use nibkeep_governance::{
 	RecoveryEntry, RecoveryStatement, device_record, recovery_record, replica_record,
 	revoke_recovery_code, state_recovery_code, state_recovery_entry,
 };
-use nibkeep_log::{ChangeId, LogError, Parcel, SpaceKeys};
-use nibkeep_model::storage::Infallibly;
+use nibkeep_log::{Change, ChangeId, Draft, LogError, Parcel, Payload, SpaceKeys};
+use nibkeep_model::storage::{Infallibly, Statements as _};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
+use nibkeep_time::Timestamp;
 
 const CAPTION: &str = "org.example.caption";
 
@@ -383,7 +385,8 @@ fn an_editor_purges_what_their_member_signed_and_only_an_admin_purges_content() 
 	let own = device
 		.log
 		.purge(&device.key, &keys, [partners_caption], wall, rng)
-		.expect("purges its own");
+		.expect("purges its own")
+		.only();
 	let wall = family.tick();
 	let device = &mut family.devices[1];
 	let others = device
@@ -395,7 +398,8 @@ fn an_editor_purges_what_their_member_signed_and_only_an_admin_purges_content() 
 			wall,
 			&mut family.rng,
 		)
-		.expect("makes the purge");
+		.expect("makes the purge")
+		.only();
 	// Content: the partner holds a blob's key, and purges it.
 	let content = Hash::of(b"a scanned print");
 	let sealed = Hash::of(b"its sealed copy");
@@ -440,7 +444,8 @@ fn who_may_purge_something_may_restore_it_and_nobody_else() {
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges both");
+		.expect("purges both")
+		.only();
 	family.sync_all();
 	assert!(family.counts(&purge));
 	nibkeep_testkit::assert_empty!(family.captions());
@@ -502,7 +507,8 @@ fn a_restore_set_aside_leaves_what_it_restored_purged_again() {
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	family.sync_all();
 	// The partner restores their own caption, while the founder, who has not seen it,
 	// makes them a viewer.
@@ -559,7 +565,8 @@ fn a_purge_that_comes_to_count_late_leaves_what_a_restore_after_it_brought_back(
 			wall,
 			&mut family.rng,
 		)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	family.sync_all();
 	assert!(!family.counts(&purge));
 	assert_eq!(family.captions(), ["the partner's"]);
@@ -618,6 +625,21 @@ fn nobody_acts_on_a_role_they_did_not_know_they_had() {
 }
 
 #[test]
+fn nobody_governs_by_a_role_they_did_not_know_they_had() {
+	let mut family = family("unknown promotion");
+	// The founder makes the partner an admin; the partner gives a role before they hear of it.
+	let promoting = family.give_role(0, PARTNER, ADMIN);
+	let before = family.give_role(1, SISTER, EDITOR);
+	family.sync_all();
+	assert!(family.counts(&promoting));
+	assert!(!family.counts(&before));
+	let after = family.give_role(1, SISTER, EDITOR);
+	family.sync_all();
+	assert!(family.counts(&after));
+	assert!(!family.counts(&before));
+}
+
+#[test]
 fn what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_admin_accepts_it() {
 	let mut family = family("lower roles");
 	let (known, _) = family.caption(1, "before");
@@ -651,6 +673,59 @@ fn what_a_member_wrote_without_knowing_of_a_lower_role_is_set_aside_until_an_adm
 	assert!(family.counts(&accepted));
 	assert!(!family.counts(&sisters));
 	assert_eq!(family.captions(), ["before", "meanwhile"]);
+}
+
+#[test]
+fn only_an_admins_own_device_accepts_what_was_set_aside() {
+	// The partner has two devices, and the fifth is the founder's AI agent.
+	let mut family = Family::new(
+		"forged acceptance",
+		&[FOUNDER, PARTNER, SISTER, PARTNER, FOUNDER],
+	);
+	family.invite(0, 1, ADMIN);
+	family.invite(0, 2, EDITOR);
+	family.allow_ai_agents(0, true);
+	let operations = family.ai_listing(4);
+	let ai_agent = family.commit(0, operations);
+	family.sync_all();
+	let second = family.list(1, 3);
+	family.sync_all();
+	assert!(family.counts(&ai_agent) && family.counts(&second));
+	// The founder makes the partner a viewer, while the partner captions, not knowing.
+	let demoting = family.give_role(0, PARTNER, VIEWER);
+	let (unknowing, _) = family.caption(1, "meanwhile");
+	family.sync_all();
+	assert!(family.counts(&demoting));
+	assert!(!family.counts(&unknowing));
+	// The sister, an editor, the founder's AI agent and the partner's other device sign that
+	// they accept it: as if they knew of nothing since, so that the partner's is still an
+	// admin's by what it builds on, and knowing everything. None of it counts.
+	let accepting = |family: &mut Family, by: usize| {
+		let record = family.record(by);
+		let accepted = Value::Text(unknowing.id().to_string());
+		vec![family.assert(record, fields::ACCEPTED, accepted)]
+	};
+	for by in [2, 4, 3] {
+		let operations = accepting(&mut family, by);
+		let unknowingly = forged(&mut family, by, unknowing.id(), operations);
+		let operations = accepting(&mut family, by);
+		let (wall, keys) = (family.tick(), family.keys.clone());
+		let governing = nibkeep_log::Kind::Governing;
+		let knowingly =
+			family.devices[by].forge_on_heads(&keys, governing, operations, wall, &mut family.rng);
+		family.sync_all();
+		for forgery in [&unknowingly, &knowingly] {
+			assert!(!family.counts(forgery), "device {by} accepts nothing");
+		}
+		assert!(!family.counts(&unknowing), "accepted by device {by}");
+	}
+	nibkeep_testkit::assert_empty!(family.captions());
+	// The founder's own device accepts it.
+	let operations = accepting(&mut family, 0);
+	let by_founder = family.commit(0, operations);
+	family.sync_all();
+	assert!(family.counts(&by_founder) && family.counts(&unknowing));
+	assert_eq!(family.captions(), ["meanwhile"]);
 }
 
 #[test]
@@ -697,6 +772,23 @@ fn no_change_leaves_the_space_without_a_direct_admin() {
 	family.sync_all();
 	assert!(family.counts(&founders));
 	assert!(family.counts(&promoting));
+}
+
+/// Two admins step down at once, and a viewer who knows of both leaves. Only the two leave the
+/// space without an admin, so one of them does not count, and the viewer is out.
+#[test]
+fn who_leaves_after_two_admins_stepped_down_at_once_is_out() {
+	let mut family = family("leaving after the admins stepped down");
+	family.give_role(0, PARTNER, ADMIN);
+	family.sync_all();
+	let partner_steps_down = family.give_role(1, PARTNER, EDITOR);
+	let founder_steps_down = family.give_role(0, FOUNDER, EDITOR);
+	family.sync_all();
+	let leaving = family.give_role(2, SISTER, "none");
+	family.sync_all();
+	assert!(family.counts(&partner_steps_down));
+	assert!(!family.counts(&founder_steps_down));
+	assert!(family.counts(&leaving));
 }
 
 #[test]
@@ -1364,6 +1456,41 @@ fn only_an_admin_takes_the_secrets_from_itself_which_sets_them_up() {
 	assert!(family.counts(&admins_setup));
 }
 
+/// A purge that was set aside for what its payload says is decided by its header once another
+/// purge destroyed that, so replicas that read it decide as those that never did.
+#[test]
+fn a_purge_that_a_later_one_purges_is_decided_alike_whether_it_was_read_or_not() {
+	let mut family = family("a purge purged");
+	let (captioned, _) = family.caption(1, "the partner's");
+	let founder = family.members[FOUNDER];
+	let naming = add(&mut family.rng, founder, "org.nibkeep.name", text("Nobody"));
+	let mut purging = |of: &Parcel, operations: Vec<Operation>| {
+		let at = Timestamp::new(family.tick(), 0);
+		let mut draft = Draft::new([of.id()], at, Payload::from(operations));
+		draft.purges.changes = [of.id()].into();
+		let key = &family.devices[1].key;
+		Change::create(family.id, &family.keys, key, &draft, &mut family.rng)
+	};
+	let own = purging(&captioned, vec![naming]);
+	let later = purging(&own, Vec::new());
+	let mut unread = own.clone();
+	unread.payload = None;
+	let wall = family.tick();
+	for (device, purge) in [(0, own), (2, unread)] {
+		let log = &mut family.devices[device].log;
+		for change in [captioned.clone(), purge, later.clone()] {
+			log.receive(change, &family.keys, wall).expect("accepts");
+		}
+		assert!(
+			log.is_change_purged(captioned.id()).infallible(),
+			"{device}"
+		);
+		let captions = texts(&family.devices[device].log, family.photo, CAPTION);
+		assert_eq!(captions, Vec::<String>::new(), "{device}");
+	}
+	assert_ne!(family.names(founder), ["Nobody"]);
+}
+
 /// A change that device `by` makes as if it knew of no more than `parent`.
 fn forged(family: &mut Family, by: usize, parent: ChangeId, operations: Vec<Operation>) -> Parcel {
 	let (wall, keys) = (family.tick(), family.keys.clone());
@@ -1549,10 +1676,178 @@ fn a_viewer_who_names_a_secret_hides_it_from_nobody_and_keeps_nobody_from_purgin
 	let purge = (partner
 		.log
 		.purge(&partner.key, &keys, [id], wall, &mut family.rng))
-	.expect("purges");
+	.expect("purges")
+	.only();
 	family.sync_all();
 	assert!(family.counts(&purge));
 	for device in &family.devices {
 		assert_eq!(texts(&device.log, login, PASSWORD), Vec::<String>::new());
 	}
+}
+
+/// A viewer may write on their own record, and chooses the IDs of what they write there: also
+/// those of a caption and of a password. Both stay as they are, for whoever got the viewer's
+/// statements before them or after, and can be replaced and purged alone.
+#[test]
+fn a_viewer_hides_nothing_by_writing_under_the_ids_of_others_values() {
+	const PASSWORD: &str = "org.example.password";
+	const NAME: &str = "org.nibkeep.name";
+	let mut family = Family::new("a viewer's IDs", &[FOUNDER, PARTNER, SISTER, FOUNDER]);
+	let secrets = family.rng.key();
+	family.keys.insert_secrets(0, secrets);
+	for device in &mut family.devices {
+		device.log.set_secret_fields([common::field(PASSWORD)]);
+	}
+	family.invite(0, 1, EDITOR);
+	family.invite(0, 2, VIEWER);
+	family.list(0, 3);
+	family.sync_all();
+	let (login, sister) = (family.rng.entity_id(), family.members[SISTER]);
+	let password = Statement::new(
+		family.rng.statement_id(),
+		login,
+		common::field(PASSWORD),
+		text("hunter2"),
+	);
+	let secret = password.id;
+	let (_, caption) = family.caption(1, "Grandma at the lake");
+	family.commit(1, vec![Operation::assert(password)]);
+	family.sync(1, 2);
+	let viewers = [caption, secret].map(|id| {
+		let name = Statement::new(id, sister, fields::NAME, text("the sister"));
+		family.commit(2, vec![Operation::assert(name)])
+	});
+	// The founder's second device gets the viewer's before the partner's, by itself.
+	let wall = family.tick();
+	let keys = family.keys.clone();
+	for parcel in &viewers {
+		let _ = family.devices[3].log.receive(parcel.clone(), &keys, wall);
+	}
+	family.sync_all();
+	assert!(viewers.iter().all(|change| family.counts(change)));
+	for device in &family.devices {
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the lake"]
+		);
+		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
+		assert_eq!(texts(&device.log, sister, NAME), ["the sister"; 2]);
+	}
+
+	// The partner corrects the caption, and the founder purges the sister's two names, which
+	// takes neither the first caption from the history nor the password.
+	let corrected = Statement::new(
+		family.rng.statement_id(),
+		family.photo,
+		common::field(CAPTION),
+		text("Grandma at the sea"),
+	);
+	family.commit(1, vec![Operation::replace(corrected, [caption])]);
+	family.sync_all();
+	let state = family.devices[0].log.state();
+	let hers = state.current(sister, &fields::NAME).infallible();
+	let hers: Vec<StatementId> = hers.iter().map(|name| name.id).collect();
+	assert_eq!(hers.len(), 2);
+	let wall = family.tick();
+	let founder = &mut family.devices[0];
+	(founder.log)
+		.purge(&founder.key, &keys, hers, wall, &mut family.rng)
+		.expect("purges");
+	family.sync_all();
+	for device in &family.devices {
+		assert_eq!(texts(&device.log, sister, NAME), Vec::<String>::new());
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the sea"]
+		);
+		assert_eq!(texts(&device.log, login, PASSWORD), ["hunter2"]);
+		let state = device.log.state();
+		let first = state.storage().goes_by(caption, family.photo).infallible();
+		let first = state.statement(first).infallible().expect("in the history");
+		assert_eq!(first.value, text("Grandma at the lake"));
+	}
+
+	// Purging the password leaves everything else.
+	let wall = family.tick();
+	let partner = &mut family.devices[1];
+	let its = partner.log.state().storage().goes_by(secret, login);
+	(partner.log)
+		.purge(
+			&partner.key,
+			&keys,
+			[its.infallible()],
+			wall,
+			&mut family.rng,
+		)
+		.expect("purges");
+	family.sync_all();
+	for device in &family.devices {
+		assert_eq!(texts(&device.log, login, PASSWORD), Vec::<String>::new());
+		assert_eq!(
+			texts(&device.log, family.photo, CAPTION),
+			["Grandma at the sea"]
+		);
+	}
+}
+
+/// Device `by` makes a governing change after a caption, and both reach device `to`, though
+/// nothing else that `by` made does.
+fn telling(family: &mut Family, (by, to): (usize, usize), operations: Vec<Operation>) -> Parcel {
+	let (caption, _) = family.caption(by, "all is well");
+	let sent = forged(family, by, caption.id(), operations);
+	let (wall, keys) = (family.tick(), family.keys.clone());
+	for change in [&caption, &sent] {
+		let taken = (family.devices[to].log).receive(change.clone(), &keys, wall);
+		taken.expect("takes it in");
+	}
+	sent
+}
+
+#[test]
+fn what_a_removed_admin_kept_back_makes_nobody_an_admin() {
+	let mut family = Family::new("kept back", &[FOUNDER, PARTNER, SISTER]);
+	family.invite(0, 1, ADMIN);
+	let invitation = family.invite(0, 2, VIEWER);
+	family.sync_all();
+	// The partner leaves and makes the sister an admin, tells nobody, and gives the founder
+	// their role once more, as if they did not know what they had done.
+	let leaving = giving(&mut family, &[(PARTNER, "none"), (SISTER, ADMIN)]);
+	let again = giving(&mut family, &[(FOUNDER, ADMIN)]);
+	let sent = telling(&mut family, (1, 0), again);
+	let kept_back = forged(&mut family, 1, invitation.id(), leaving);
+	let removal = family.give_role(0, PARTNER, "none");
+	family.sync_all();
+	assert!(family.counts(&sent) && family.counts(&removal));
+	assert!(!family.counts(&kept_back));
+	let by_sister = family.give_role(2, FOUNDER, "none");
+	family.sync_all();
+	assert!(!family.counts(&by_sister), "a viewer still");
+}
+
+#[test]
+fn what_a_revoked_device_kept_back_makes_nobody_an_admin() {
+	// Device 3 is the partner's second, which is stolen.
+	let members = [FOUNDER, PARTNER, SISTER, PARTNER];
+	let mut family = Family::new("kept back by a device", &members);
+	family.invite(0, 1, ADMIN);
+	family.invite(0, 2, VIEWER);
+	family.sync_all();
+	let listed = family.list(1, 3);
+	family.sync_all();
+	// It revokes itself and makes the sister an admin, tells nobody, and lists the partner's
+	// first device once more, by the listing that this one signed.
+	let revoking = |family: &mut Family| {
+		let key = family.devices[3].key.verifying_key().to_text();
+		family.assert(family.record(3), fields::REVOKED, Value::Text(key))
+	};
+	let mut leaving = giving(&mut family, &[(SISTER, ADMIN)]);
+	leaving.push(revoking(&mut family));
+	let again = family.listing(1);
+	let sent = telling(&mut family, (3, 1), again);
+	let kept_back = forged(&mut family, 3, listed.id(), leaving);
+	let operation = revoking(&mut family);
+	let revocation = family.commit(1, vec![operation]);
+	family.sync_all();
+	assert!(family.counts(&sent) && family.counts(&revocation));
+	assert!(!family.counts(&kept_back));
 }

@@ -4,7 +4,6 @@
 //!
 //! [technical design: secret files]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#95-secret-files
 
-use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
@@ -279,14 +278,10 @@ impl<R: Read> Read for Sniffed<R> {
 	}
 }
 
-/// Writes what `reader` reads to `temporary`, a new file that on Unix only its owner may
-/// read, and syncs it: whether what was written has the hash `content`.
+/// Writes what `reader` reads to `temporary`, a new file that only its owner may read, and
+/// syncs it: whether what was written has the hash `content`.
 fn write_private(temporary: &Path, reader: &mut impl Read, content: &Hash) -> io::Result<bool> {
-	let mut options = OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-	let mut copy: File = options.open(temporary)?;
+	let mut copy = nibkeep_drives::make_private_file(temporary)?;
 	if !copy_checked(reader, &mut copy, content)? {
 		return Ok(false);
 	}

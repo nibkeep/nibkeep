@@ -2704,13 +2704,19 @@ pub enum CliError {
 		error: io::Error,
 	},
 	/// The file that gives the passphrase, or the key file, can be read by others.
-	#[error("others can read the {what} {}; make it yours alone, such as with chmod 600", path.display())]
+	#[error("others can read the {what} {}; {}", path.display(), nibkeep_drives::how_to_make_private(path))]
 	UnlockingFileOpen {
 		/// What the file is: a passphrase file or a key file.
 		what: &'static str,
 		/// The file.
 		path: PathBuf,
 	},
+	/// A key file to make, on a drive that keeps no rights.
+	#[error(
+		"others could read a key file at {}, as its drive keeps no rights of files; choose a folder on another drive",
+		.0.display()
+	)]
+	KeyFileOnOpenDrive(PathBuf),
 	/// A key file to make, where a file is.
 	#[error(
 		"the key file {} is there already; nib makes a new one, and never replaces a file, which may unlock another library",
@@ -3268,6 +3274,13 @@ pub fn printable(line: &str) -> std::borrow::Cow<'_, str> {
 		})
 		.collect::<String>()
 		.into()
+}
+
+/// Writes a line to standard error, as [`printable`] shows it: whatever `nib` says beside a
+/// command's output, such as an error, is written here.
+#[expect(clippy::disallowed_macros, reason = "the line is printable")]
+pub fn say(line: &str) {
+	eprintln!("{}", printable(line));
 }
 
 /// A writer that writes until nothing reads what it writes, as when `head` has read
@@ -10559,15 +10572,11 @@ fn read_unlocking(path: &Path, what: &'static str) -> Result<zeroize::Zeroizing<
 	};
 	let mut file = std::fs::File::open(path).map_err(unreadable)?;
 	let metadata = file.metadata().map_err(unreadable)?;
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		if metadata.permissions().mode() & 0o077 != 0 {
-			return Err(CliError::UnlockingFileOpen {
-				what,
-				path: path.to_owned(),
-			});
-		}
+	if nibkeep_drives::others_may_open(&file).map_err(unreadable)? {
+		return Err(CliError::UnlockingFileOpen {
+			what,
+			path: path.to_owned(),
+		});
 	}
 	// Room for all of it at once, so that growing leaves no copies behind.
 	let room = usize::try_from(metadata.len()).unwrap_or(0);
@@ -10599,10 +10608,6 @@ fn make_key_file<E: Environment>(path: &Path, environment: &mut E) -> Result<(),
 		let _ = write!(text, "{byte:02x}");
 	}
 	text.push('\n');
-	let mut options = std::fs::OpenOptions::new();
-	options.write(true).create_new(true);
-	#[cfg(unix)]
-	std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
 	let not_made = |error: io::Error| match error.kind() {
 		io::ErrorKind::AlreadyExists => CliError::KeyFileThere(path.to_owned()),
 		_ => CliError::KeyFileNotMade {
@@ -10610,21 +10615,53 @@ fn make_key_file<E: Environment>(path: &Path, environment: &mut E) -> Result<(),
 			error,
 		},
 	};
-	let mut file = options.open(path).map_err(not_made)?;
-	let written = file
-		.write_all(text.as_bytes())
-		.and_then(|()| file.sync_all())
-		.and_then(|()| synchronize_folder(path));
-	if let Err(error) = written {
-		drop(file);
+	let file = nibkeep_drives::make_private_file(path).map_err(not_made)?;
+	// A drive that keeps no rights, such as one with exFAT, lets everybody read a file, so
+	// none of the key is written to one.
+	let written = match nibkeep_drives::others_may_open(&file) {
+		Ok(false) => write_key_file(file, path, &text).map_err(|error| match error {
+			CliError::UnlockingFile { error, .. } => not_made(error),
+			other => other,
+		}),
+		Ok(true) => Err(CliError::KeyFileOnOpenDrive(path.to_owned())),
+		Err(error) => Err(not_made(error)),
+	};
+	if written.is_err() {
 		let _ = std::fs::remove_file(path);
-		return Err(not_made(error));
 	}
-	Ok(())
+	written
+}
+
+/// Writes a key file's text into the file just made for it, and reads it as the next command
+/// will, so that no library is made whose key file does not open it.
+fn write_key_file(mut file: std::fs::File, path: &Path, text: &str) -> Result<(), CliError> {
+	let what = Given::Key(path).what();
+	file.write_all(text.as_bytes())
+		.and_then(|()| file.sync_all())
+		.and_then(|()| synchronize_folder(path))
+		.map_err(|error| CliError::UnlockingFile {
+			what,
+			path: path.to_owned(),
+			error,
+		})?;
+	drop(file);
+	let read = read_unlocking(path, what)?;
+	if *read == text.trim_end() {
+		return Ok(());
+	}
+	Err(CliError::UnlockingFile {
+		what,
+		path: path.to_owned(),
+		error: io::Error::other("it does not hold what was written"),
+	})
 }
 
 /// Synchronizes the folder that holds `path`, so that a new file in it stays after a power
 /// cut: on Unix; elsewhere, synchronizing the file is enough.
+#[cfg_attr(
+	not(unix),
+	expect(clippy::unnecessary_wraps, reason = "it can fail only on Unix")
+)]
 fn synchronize_folder(path: &Path) -> io::Result<()> {
 	#[cfg(unix)]
 	{

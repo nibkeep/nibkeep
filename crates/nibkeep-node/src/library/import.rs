@@ -11,7 +11,7 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_governance::{LINKED_PERSON, PERSON, USER};
 use nibkeep_log::History as _;
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::Statements as _;
+use nibkeep_model::storage::{Statements as _, is_told_apart};
 use nibkeep_model::{FieldName, Operation, State, Statement, TypeName, Types, Value, fields};
 use nibkeep_std::{CHECKED_OUT_ON, FOUND_ON, ON_DEVICE, PLUGIN_APPROVAL};
 use nibkeep_time::Timestamp;
@@ -616,12 +616,13 @@ impl Library {
 			// A space that holds any of a merge's edits merges them itself.
 			let mut holds_an_edit = false;
 			for &edit in &held.edits {
+				let edit = storage.goes_by(edit, line.entity)?;
 				holds_an_edit |= storage.contains(edit)?;
 			}
 			if holds_an_edit {
 				continue;
 			}
-			let known = storage.contains(held.statement.id)?;
+			let known = storage.contains(storage.goes_by(held.statement.id, line.entity)?)?;
 			if !known {
 				lacking.operations.push(Operation::replace(
 					held.statement.clone(),
@@ -645,14 +646,15 @@ impl Library {
 		let mut apart = Vec::new();
 		for (held, known) in taken {
 			let id = held.statement.id;
+			let here = storage.goes_by(id, line.entity)?;
 			// One that the space holds as replaced stays replaced.
-			let replaced_here = known && storage.is_superseded(id)?;
+			let replaced_here = known && storage.is_superseded(here)?;
 			if held.replaced && !replaced_here {
 				imported.replaced += 1;
 			}
 			// A removal that an edit was made apart from comes after the edit, even where the
 			// edit replaced the statement already, as in an import that stopped between them.
-			if held.removed_apart && storage.removals(id)?.is_empty() {
+			if held.removed_apart && storage.removals(here)?.is_empty() {
 				apart.push(id);
 			} else if held.replaced && !replaced_here && !replaced_now.contains(&id) {
 				retract.push(id);
@@ -717,6 +719,7 @@ fn read_line(line: &str) -> Result<Line, String> {
 			let id: StatementId = value["statement"]
 				.as_str()
 				.and_then(|id| id.parse().ok())
+				.filter(|id| !is_told_apart(*id))
 				.ok_or("a value without its statement's ID")?;
 			// Qualifiers are left out where there are none; an export may write them empty.
 			let qualifiers = match value.get("qualifiers") {

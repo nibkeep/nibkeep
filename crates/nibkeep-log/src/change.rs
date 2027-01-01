@@ -683,8 +683,9 @@ impl Change {
 			)
 			.map_err(|_| LogError::Decryption)?;
 		let opened: Payload = cbor::from_slice(&plaintext).map_err(LogError::Operations)?;
-		let mut sealed: Vec<StatementId> = opened.all_sealed().map(|(&id, _)| id).collect();
-		sealed.sort_unstable();
+		// A purge may state one again from several changes: the one that opens with the record key
+		// that the header names counts.
+		let sealed: BTreeSet<StatementId> = opened.all_sealed().map(|(&id, _)| id).collect();
 		if !sealed.iter().eq(self.header.sealed.keys()) {
 			return Err(LogError::Operations(cbor::Error::Expected(
 				"the statements that the change's header says are sealed",

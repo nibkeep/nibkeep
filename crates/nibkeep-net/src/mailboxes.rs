@@ -120,6 +120,20 @@ impl MailboxServer {
 		M: Mailboxes + Clone + Send + 'static,
 		A: Fn([u8; 32], &Result<Served, SyncError>) + Send + Sync + 'static,
 	{
+		Self::start_with(network, mailboxes, answered, LONGEST_CONNECTION)
+	}
+
+	/// As [`MailboxServer::start`] says, with connections that last for `longest` at most.
+	pub(crate) fn start_with<M, A>(
+		network: Network,
+		mailboxes: M,
+		answered: A,
+		longest: Duration,
+	) -> Result<Self, NetError>
+	where
+		M: Mailboxes + Clone + Send + 'static,
+		A: Fn([u8; 32], &Result<Served, SyncError>) + Send + Sync + 'static,
+	{
 		let network = Arc::new(network);
 		let stop = Arc::new(AtomicBool::new(false));
 		let answering = Arc::new(Answering::default());
@@ -129,7 +143,13 @@ impl MailboxServer {
 			std::thread::Builder::new()
 				.name("mailboxes".to_owned())
 				.spawn(move || {
-					take(&network, &stop, &answering, &mailboxes, &answered);
+					take(
+						&network,
+						&stop,
+						&answering,
+						(&mailboxes, longest),
+						&answered,
+					);
 				})
 				.map_err(start_error)?
 		};
@@ -200,12 +220,12 @@ impl Drop for MailboxServer {
 }
 
 /// Takes the connections that come to `network`, until `stop`, and answers each on a thread
-/// of its own while there is a place for it.
+/// of its own while there is a place for it, for `longest` at most.
 fn take<M, A>(
 	network: &Network,
 	stop: &AtomicBool,
 	answering: &Arc<Answering>,
-	mailboxes: &M,
+	(mailboxes, longest): (&M, Duration),
 	answered: &Arc<A>,
 ) where
 	M: Mailboxes + Clone + Send + 'static,
@@ -238,7 +258,7 @@ fn take<M, A>(
 			.name("mailbox".to_owned())
 			.spawn(move || {
 				let mut connection = connection;
-				connection.end_by(Instant::now() + LONGEST_CONNECTION);
+				connection.end_by(Instant::now() + longest);
 				let served = respond_mailbox(&mut connection, &mut mailboxes);
 				connection.close();
 				answered(peer, &served);

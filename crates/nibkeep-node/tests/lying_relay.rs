@@ -26,7 +26,7 @@ use crate::common::mailboxes::{InProcess, Lie, Lying, Relay, settings};
 use crate::common::{now, own_key, pair_device, this_day, unique_folder, user_library};
 
 /// Every way in which the relay lies.
-const LIES: [Lie; 15] = [
+const LIES: [Lie; 16] = [
 	Lie::DropChanges,
 	Lie::DropKeys,
 	Lie::DropBlobs,
@@ -35,6 +35,7 @@ const LIES: [Lie; 15] = [
 	Lie::ForgedChange,
 	Lie::TamperedPayload,
 	Lie::TamperedRecipe,
+	Lie::SwappedKeys,
 	Lie::WrongBlob,
 	Lie::OldState,
 	Lie::OldWelcome,

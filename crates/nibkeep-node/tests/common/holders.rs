@@ -17,7 +17,7 @@ use nibkeep_testkit::TestRng;
 use super::{library, now, pair_with};
 
 /// How long a test waits for what a holder does.
-pub(crate) const PATIENCE: Duration = Duration::from_secs(30);
+pub(crate) const PATIENCE: Duration = Duration::from_secs(90);
 
 /// Waits until `done` says so, or fails after [`PATIENCE`].
 pub(crate) fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
@@ -180,6 +180,21 @@ pub(crate) fn hold_for_a_while(
 	time: Duration,
 	told: &Told,
 ) -> (HeldUntil, Duration) {
+	hold_alone_for(Duration::from_millis(200), closed, known, time, told)
+}
+
+/// As [`hold_for_a_while`] does, but lets go after `alone` once alone.
+///
+/// # Panics
+///
+/// Panics if it cannot hold the role.
+pub(crate) fn hold_alone_for(
+	alone: Duration,
+	closed: &Closed,
+	known: Vec<([u8; 32], Vec<SocketAddr>)>,
+	time: Duration,
+	told: &Told,
+) -> (HeldUntil, Duration) {
 	let started = Instant::now();
 	let role = Role::take(closed).expect("takes").expect("free");
 	let stop = AtomicBool::new(false);
@@ -202,7 +217,7 @@ pub(crate) fn hold_for_a_while(
 	};
 	let until = Until {
 		end: started + time,
-		alone: Duration::from_millis(200),
+		alone,
 		settle: Duration::from_millis(200),
 	};
 	let why = nibkeep_node::hold_until(

@@ -423,6 +423,18 @@ impl<S: Statements> Statements for Kept<'_, S> {
 		self.base.field_names()
 	}
 
+	fn tell_apart(&mut self, id: StatementId, _: EntityId) -> Result<StatementId, S::Error> {
+		Ok(id)
+	}
+
+	fn named_by(&self, id: StatementId) -> Result<StatementId, S::Error> {
+		self.base.named_by(id)
+	}
+
+	fn going_by(&self, id: StatementId) -> Result<Vec<StatementId>, S::Error> {
+		self.base.going_by(id)
+	}
+
 	fn put(&mut self, _: &Statement, _: Origin) -> Result<(), S::Error> {
 		Ok(())
 	}

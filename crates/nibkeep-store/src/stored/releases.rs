@@ -14,6 +14,7 @@ use super::StoredLog;
 use super::packs::Packs;
 use super::versions::stated_length;
 use crate::StoreError;
+use crate::gone::said_by;
 
 /// A pack that this replica read back ([`StoredLog::packs_read_back`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -136,7 +137,7 @@ impl StoredLog {
 			else {
 				continue;
 			};
-			let payload = self.log.payload(id, keys)?;
+			let payload = said_by(&self.log, id, keys)?;
 			let stated: Vec<Hash> = (payload.into_iter())
 				.flat_map(|payload| payload.operations)
 				.filter_map(|operation| match operation {

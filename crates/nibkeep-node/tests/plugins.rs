@@ -470,6 +470,43 @@ fn plugins_a_revoked_approval_runs_nowhere_even_brought_back() {
 	));
 }
 
+/// A purge states again, by its own device's key, what stood beside the value it took. So the
+/// approval of another device, an infected one too, would read as this one's after it.
+#[test]
+fn plugins_an_approval_that_a_purge_stated_again_runs_nowhere() {
+	let name = "plugins purged";
+	let mut rng = TestRng::new(name);
+	let (_, mut laptop) = library(name, &mut rng);
+	let mut desk = pair_device(&mut laptop, name, "desk", &mut rng);
+	let personal = laptop.default_space();
+	let package = package_of(&manifest(), 1);
+	let approval = desk
+		.approve_plugin(&package, &[personal], now() + 50_000, &mut rng)
+		.expect("approved");
+	let at = sync_rounds(&mut laptop, &mut desk, now() + 100_000, 2);
+	assert!(laptop.plugins_to_run(APP, false).expect("lists").is_empty());
+	assert_eq!(laptop.plugins_to_run(APP, true).expect("lists").len(), 1);
+	// Without the space it was granted, all that an approval needs is still there.
+	let granted = nibkeep_std::GRANTED_SPACE;
+	laptop
+		.purge(personal, approval.entity, &granted, None, at, &mut rng)
+		.expect("purges");
+	let at = sync_rounds(&mut laptop, &mut desk, at + 1_000, 2);
+	for library in [&laptop, &desk] {
+		assert_eq!(library.plugin_approvals(None).expect("lists"), NONE);
+		for receives in [false, true] {
+			let runs = library.plugins_to_run(APP, receives).expect("lists");
+			assert!(runs.is_empty());
+		}
+	}
+	// Approved again, it is a new approval.
+	let again = desk
+		.approve_plugin(&package, &[personal], at, &mut rng)
+		.expect("approved");
+	assert_ne!(again.entity, approval.entity);
+	assert_eq!(desk.plugins_to_run(APP, false).expect("lists").len(), 1);
+}
+
 #[test]
 fn plugins_an_approval_from_another_device_runs_only_where_the_app_receives_plugins() {
 	let name = "plugins receive";

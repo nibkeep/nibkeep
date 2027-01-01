@@ -443,7 +443,11 @@ fn a_viewer_s_place_is_written_and_what_is_saved_there_stays_there() {
 		.keep_in_step(space, folder, Keeping::new(), at + 1_000, &mut rng)
 		.expect("keeps in step");
 	assert_empty!(kept.saved);
-	let saves = vera.saves_in_folder(space, folder).expect("lists");
+	let saves = vera
+		.saves()
+		.expect("the person's")
+		.in_folder(space, folder)
+		.expect("lists");
 	assert_eq!((saves.len(), saves[0].is_past), (1, false));
 }
 

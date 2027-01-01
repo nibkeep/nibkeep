@@ -5,25 +5,31 @@
 //!
 //! [technical design: versions]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#152-versions
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::PathBuf;
 
 use nibkeep_base::{EntityId, Hash};
+use nibkeep_log::{Change, Draft, Payload};
 use nibkeep_model::Value;
 use nibkeep_net::testing::TestMailbox;
 use nibkeep_node::{
 	Behind, DeviceRole, ExportKind, FolderPoint, MoveHistory, MoveSecrets, NewBackup, NodeError,
-	Purge,
+	Purge, Syncing, Unlocker,
 };
 use nibkeep_relay::mailbox::{MailboxStore, Settings};
 use nibkeep_relay::testing::{TestClock, mailboxes};
 use nibkeep_std::CONTENT;
+use nibkeep_sync::{Holder as _, Peer};
 use nibkeep_testkit::{TestRng, noise};
+use nibkeep_time::Timestamp;
 
 use crate::common::copies::{self, DESK, LAPTOP};
 use crate::common::devices::{Devices, bytes};
-use crate::common::now;
+use crate::common::infected::heads;
+use crate::common::{now, replica_keys};
 use crate::mailboxes::{mailbox_link, open, sealed_blobs, through_mailboxes};
+use crate::packs::edit;
 
 /// A day, in milliseconds.
 const DAY: u64 = 24 * 60 * 60 * 1000;
@@ -232,6 +238,135 @@ fn an_everyday_device_keeps_what_the_current_version_is_read_from() {
 	assert_eq!(removed.copies, 2, "{removed:?}");
 	assert_eq!(file.held_on(&devices, laptop), [3]);
 	assert_eq!(file.held_on(&devices, 0), [0, 1, 2, 3]);
+}
+
+/// A file whose second version a phone made, and whose third the laptop made on that one. The
+/// NAS then revoked the phone without knowing what it wrote, which so is set aside. Another
+/// file has what the phone wrote as its second version.
+struct OnRevoked {
+	devices: Devices,
+	laptop: usize,
+	file: File,
+	other: File,
+	/// The blob that the phone sealed.
+	sealed: BTreeSet<Hash>,
+}
+
+impl OnRevoked {
+	fn new(name: &str) -> Self {
+		let mut devices = Devices::new(name, true);
+		let laptop = devices.pair("laptop", None);
+		let phone = devices.pair("phone", None);
+		let file = File::new(
+			&mut devices,
+			laptop,
+			&format!("{name}.bin"),
+			bytes(1, 100_000),
+		);
+		devices.sync(0, laptop);
+		devices.sync(laptop, phone);
+		let mut on_phone = file.elsewhere(&mut devices, phone);
+		on_phone.edit(&mut devices, bytes(2, 4_500));
+		let before = devices.sealed(laptop);
+		devices.sync(laptop, phone);
+		let sealed = &devices.sealed(laptop) - &before;
+		assert_eq!(sealed.len(), 1);
+		let mut file = on_phone.elsewhere(&mut devices, laptop);
+		file.insert(&mut devices, b"a line\n");
+		assert_eq!(file.blobs(&devices, laptop), [1, 1, 0]);
+		let mut other = File::new(
+			&mut devices,
+			laptop,
+			&format!("{name}, another.bin"),
+			bytes(3, 1_000),
+		);
+		other.edit(&mut devices, bytes(2, 4_500));
+
+		let replica = (devices.libraries[0].replicas().expect("lists").into_iter())
+			.find(|replica| replica.device_name.as_deref() == Some("phone"))
+			.expect("the phone")
+			.id;
+		let at = devices.tick();
+		devices.libraries[0]
+			.revoke(&[replica], at, &mut devices.rng)
+			.expect("revokes");
+		devices.sync(0, laptop);
+		devices.sync(0, laptop);
+		Self {
+			devices,
+			laptop,
+			file,
+			other,
+			sealed,
+		}
+	}
+
+	/// Fails unless both devices hold these versions of the file.
+	fn holds(&self, versions: &[usize]) {
+		for device in [0, self.laptop] {
+			assert_eq!(
+				self.file.held_on(&self.devices, device),
+				versions,
+				"{device}"
+			);
+		}
+	}
+}
+
+#[test]
+fn a_version_made_on_one_of_a_device_that_was_revoked_stays_readable() {
+	let mut it = OnRevoked::new("versions on a revoked one's");
+	it.holds(&[0, 1, 2]);
+	// A purge of that content from the other file takes no version of this one.
+	(it.other.purge(&mut it.devices, it.laptop, 1)).expect("purges");
+	it.devices.sync(0, it.laptop);
+	it.holds(&[0, 2]);
+}
+
+/// Nor does a purge of the revoked device's changes alone, which leaves the content to the
+/// other file.
+#[test]
+fn a_version_made_on_one_that_was_set_aside_and_purged_stays_readable() {
+	let mut it = OnRevoked::new("versions on a purged one's");
+	let (space, at) = (it.devices.personal(), it.devices.tick());
+	let laptop = &mut it.devices.libraries[it.laptop];
+	let set_aside = laptop.set_aside_in(space).expect("lists");
+	assert!(!set_aside.is_empty(), "what the phone wrote");
+	let on = heads(laptop, space, at);
+	let folder = &it.devices.folders[it.laptop];
+	let (replica, keys) = replica_keys(folder, &Unlocker::Passphrase("battery staple"), space);
+	let mut draft = Draft::new(on, Timestamp::new(at, 0), Payload::default());
+	(draft.purges.changes).extend(set_aside.iter().map(|aside| aside.change));
+	let rng = &mut it.devices.rng;
+	let purge = Change::create(space, &keys, &replica.signing, &draft, rng);
+	let from = Peer::Replica(replica.signing.verifying_key().short());
+	for device in [0, it.laptop] {
+		let now = || at;
+		let mut syncing = Syncing::new(&mut it.devices.libraries[device], &now);
+		let took = syncing.receive_change(space, &from, purge.clone());
+		assert!(took.expect("takes it"), "it is new");
+		syncing.finish_space(space, false).expect("finishes");
+	}
+	it.devices.sync(0, it.laptop);
+	it.holds(&[0, 1, 2]);
+	(it.other.purge(&mut it.devices, it.laptop, 1)).expect("purges");
+	it.devices.sync(0, it.laptop);
+	it.holds(&[0, 2]);
+}
+
+/// What such a version is read from stays, though a pack gives it to the other file.
+#[test]
+fn a_pack_of_another_file_takes_no_source_of_a_version_made_on_a_revoked_one() {
+	let mut it = OnRevoked::new("versions on a packed one's");
+	edit(&mut it.devices, &mut it.other, 100);
+	it.devices.sync(0, it.laptop);
+	let packed = it.devices.pack(0).expect("keeps every version");
+	assert_eq!(packed.made.len(), 1, "{packed:?}");
+	let removed = it.devices.remove(0);
+	assert!(removed.packed > 10, "{removed:?}");
+	let held = it.devices.sealed(0);
+	assert!(held.is_superset(&it.sealed), "{removed:?}");
+	it.holds(&[0, 1, 2]);
 }
 
 #[test]

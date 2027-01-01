@@ -32,7 +32,7 @@ fn nib() -> ExitCode {
 	let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|error| error.exit());
 	// A relay that tests run, which only a build with debug assertions trusts.
 	if let Err(error) = nibkeep_node::trust_test_relay_from_environment() {
-		eprintln!("nib: {}", nibkeep_cli::printable(&error.to_string()));
+		nibkeep_cli::say(&format!("nib: {error}"));
 		return ExitCode::FAILURE;
 	}
 	let mut system = System::new();
@@ -43,9 +43,9 @@ fn nib() -> ExitCode {
 		nibkeep_cli::run_timed(&cli, &mut system, output).map(|timings| {
 			// With --json, the line is JSON alone, for scripts to read.
 			if cli.json {
-				eprintln!("{}", timings.describe(true));
+				nibkeep_cli::say(&timings.describe(true));
 			} else {
-				eprintln!("nib: {}", timings.describe(false));
+				nibkeep_cli::say(&format!("nib: {}", timings.describe(false)));
 			}
 		})
 	} else {
@@ -54,7 +54,7 @@ fn nib() -> ExitCode {
 	match ran {
 		Ok(()) => ExitCode::SUCCESS,
 		Err(error) => {
-			eprintln!("nib: {}", nibkeep_cli::printable(&error.to_string()));
+			nibkeep_cli::say(&format!("nib: {error}"));
 			ExitCode::FAILURE
 		}
 	}

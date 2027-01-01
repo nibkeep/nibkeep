@@ -32,16 +32,16 @@ pub struct Report {
 	pub saves: SavesReport,
 }
 
-/// What checking the kept saves found ([`Library::saves_in_folder`]).
+/// What checking the kept saves found ([`KeptSaves::in_folder`](crate::KeptSaves::in_folder)).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SavesReport {
 	/// How many were read in full, those of secret files as they are sealed.
 	pub checked: usize,
 	/// Those that do not come back as they were. No other device has them. They stay until they
-	/// are deleted ([`Library::delete_saves`]).
+	/// are deleted ([`KeptSaves::delete`](crate::KeptSaves::delete)).
 	pub damaged: Vec<Save>,
 	/// How many contents were read of what the user's devices told each other that they have not
-	/// committed ([`Library::saves_on_other_devices`]).
+	/// committed ([`KeptSaves::on_other_devices`](crate::KeptSaves::on_other_devices)).
 	pub of_drafts: usize,
 	/// How many of those were damaged. They went, and come again as this device syncs.
 	pub drafts_damaged: usize,
@@ -159,8 +159,9 @@ impl Library {
 	/// brings it again, as the regular check does ([technical design: checking and repair]).
 	/// Files that this device keeps where they were found are read there and checked against
 	/// their hashes too, and those whose size and modification time are unchanged recorded as
-	/// checked. The saves that this device keeps of its places are read last. What one check cannot finish is a problem in the report, and the other checks
-	/// go on.
+	/// checked. The saves that this device keeps of its places are read last, but for an AI
+	/// client, which is told nothing of them. What one check cannot finish is a problem in the
+	/// report, and the other checks go on.
 	///
 	/// [technical design: checking and repair]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#97-checking-and-repair
 	///

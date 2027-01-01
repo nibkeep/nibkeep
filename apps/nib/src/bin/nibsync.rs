@@ -172,6 +172,7 @@ fn say_failed(why: &str) {
 
 /// Writes lines to standard error at once, with what another device wrote, such as its
 /// name, and what a path or an error holds, unable to change what a terminal shows.
+#[expect(clippy::disallowed_macros, reason = "the text is printable")]
 fn log(text: &str) {
 	if !text.is_empty() {
 		eprint!("{}", nibkeep_cli::printable(text));
@@ -245,11 +246,12 @@ mod linux {
 
 	use std::collections::HashMap;
 	use std::ffi::OsString;
-	use std::process::{Command, Stdio};
+	use std::process::Stdio;
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicBool, Ordering};
 	use std::time::Duration;
 
+	use nibkeep_node::programs;
 	use secret_service::EncryptionType;
 	use secret_service::blocking::SecretService;
 
@@ -304,7 +306,7 @@ mod linux {
 	/// The state of a session, as logind tells it: `None` if it knows none such; an error if
 	/// there is no `loginctl` to ask.
 	fn state(session: &OsString) -> Result<Option<String>, ()> {
-		let shown = Command::new("loginctl")
+		let shown = programs::installed("loginctl")
 			.arg("show-session")
 			.arg(session)
 			.args(["--property=State", "--value"])

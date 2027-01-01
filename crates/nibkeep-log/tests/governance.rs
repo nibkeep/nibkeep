@@ -5,15 +5,17 @@
 //! [technical design: revocation]: https://github.com/nibkeep/nibkeep/blob/main/docs/Technical-design.md#11-revocation-and-new-keys
 
 use crate::common;
+use nibkeep_testkit::Only as _;
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use crate::common::{DRIFT, Device, add, pair, send, text, texts};
 use nibkeep_base::EntityId;
 use nibkeep_log::{
-	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, Received, SpaceKeys, Status,
+	Change, ChangeId, Draft, Kind, Log, LogError, Parcel, Payload, Received, Restated, SpaceKeys,
+	Status,
 };
-use nibkeep_model::storage::Infallibly;
+use nibkeep_model::storage::{Infallibly, told_apart};
 use nibkeep_model::{Operation, Statement, Value, fields};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::{Clock, Timestamp};
@@ -385,7 +387,8 @@ fn a_purge_by_a_revoked_replica_is_undone_and_its_value_comes_back() {
 	let purge = phone
 		.log
 		.purge(&phone.key, &keys, [statement], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	space.sync(1, 2);
 	assert_eq!(space.notes(2), Vec::<String>::new());
 	assert!(
@@ -412,6 +415,95 @@ fn a_purge_by_a_revoked_replica_is_undone_and_its_value_comes_back() {
 	space.sync(1, 0);
 	assert!(space.set_aside(0, purge.id()));
 	assert_eq!(space.notes(0), ["keep me"]);
+}
+
+const PIN: &str = "org.example.pin";
+const ADDRESS: &str = "org.example.address";
+const PHONE_NUMBER: &str = "org.example.phone";
+
+/// The laptop, device 1, writes a note and an address in one change, and a note, a phone number
+/// and a PIN in plain in another, and purges both notes at once. It does not know that another
+/// device, `marking`, made the PIN's field secret for good. Returns the purge.
+fn purged_beside_a_value_in_plain(space: &mut Space, marking: usize) -> Parcel {
+	let mut notes = Vec::new();
+	for beside in [
+		vec![(ADDRESS, "1 Old Road")],
+		vec![(PHONE_NUMBER, "555 0100"), (PIN, "0451")],
+	] {
+		let mut values = space.note("met at the library");
+		let [Operation::Assert { statement, .. }] = values.as_slice() else {
+			panic!("a note");
+		};
+		notes.push(statement.id);
+		for (name, value) in beside {
+			values.push(add(&mut space.rng, space.thing, name, text(value)));
+		}
+		space.commit(1, values);
+	}
+	let marks = space.making_secret(marking, PIN);
+	space.commit(marking, marks);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let laptop = &mut space.devices[1];
+	let purges = (laptop.log)
+		.purge(&laptop.key, &keys, notes, wall, &mut space.rng)
+		.expect("purges both notes");
+	assert_eq!(texts(&laptop.log, space.thing, PIN), ["0451"]);
+	purges.only()
+}
+
+#[test]
+fn a_purge_of_two_changes_keeps_what_stood_apart_apart() {
+	let mut space = Space::new("purged beside a value in plain", 2);
+	let listing = space.listing(1);
+	space.commit(0, listing);
+	space.sync(0, 1);
+	purged_beside_a_value_in_plain(&mut space, 0);
+	space.sync(0, 1);
+	space.sync(1, 0);
+	for device in &space.devices {
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, NOTE));
+		// What came from the change with the value in plain adds nothing, purged or not.
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, PIN));
+		nibkeep_testkit::assert_empty!(texts(&device.log, space.thing, PHONE_NUMBER));
+		assert_eq!(texts(&device.log, space.thing, ADDRESS), ["1 Old Road"]);
+	}
+	assert_eq!(space.devices[0].log.state(), space.devices[1].log.state());
+}
+
+#[test]
+fn a_part_of_a_purge_adds_what_it_holds_once_its_field_is_secret_no_more() {
+	let mut space = Space::new("no longer beside a value in plain", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for device in [1, 2, 3] {
+		space.sync(0, device);
+	}
+	let purge = purged_beside_a_value_in_plain(&mut space, 2);
+	space.sync(2, 1);
+	let shown = |space: &Space, device: usize| {
+		let log = &space.devices[device].log;
+		[NOTE, ADDRESS, PHONE_NUMBER, PIN].map(|name| texts(log, space.thing, name).concat())
+	};
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "", ""]);
+	// The first device, which has not heard of the field, revokes the one that made it secret.
+	let revoking = space.revoking(2);
+	space.commit(0, revoking);
+	space.sync(0, 1);
+	assert!(!space.set_aside(1, purge.id()));
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "555 0100", "0451"]);
+	// A device that gets everything at once shows the same.
+	space.sync(1, 3);
+	assert_eq!(space.devices[1].log.state(), space.devices[3].log.state());
+	// The first device makes the field secret again, knowing the purge: what was written before
+	// stays. Without knowing it, the PIN would go again.
+	space.sync(1, 0);
+	let marks = space.making_secret(0, PIN);
+	space.commit(0, marks);
+	space.sync(0, 1);
+	assert_eq!(shown(&space, 1), ["", "1 Old Road", "555 0100", "0451"]);
 }
 
 #[test]
@@ -850,7 +942,8 @@ fn a_purge_of_a_secret_that_a_set_aside_change_holds_is_taken_alike() {
 	let purge = desk
 		.log
 		.purge(&desk.key, &keys, [secret_id], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	let revoking = space.revoking(1);
 	space.commit(0, revoking);
 	// The laptop gets the sealing change, which it sets aside, then the purge, which it
@@ -1053,7 +1146,8 @@ fn an_ai_agents_purge_is_set_aside_and_never_accepted() {
 	let purge = agent
 		.log
 		.purge(&agent.key, &keys, [statement], wall, &mut space.rng)
-		.expect("purges");
+		.expect("purges")
+		.only();
 	assert!(
 		space.set_aside(1, purge.id()),
 		"its own replica sets it aside too"
@@ -1116,6 +1210,28 @@ fn an_ai_agents_secret_is_set_aside() {
 			.is_current(human_id)
 			.infallible()
 	);
+}
+
+#[test]
+fn an_ai_agents_change_of_no_form_is_set_aside_whenever_it_is_decided() {
+	let mut space = Space::with_ai_agent("ai agent malformed", 2);
+	// The agent puts a statement that governs the space into an ordinary change.
+	let role = add(
+		&mut space.rng,
+		space.thing,
+		"org.nibkeep.role",
+		text("admin"),
+	);
+	let (wall, keys) = (space.tick(), space.keys.clone());
+	let heads = space.devices[1].log.heads().infallible();
+	let on = (Kind::Ordinary, heads.into_iter().collect());
+	let forged = space.devices[1].forge(&keys, on, vec![role], wall, &mut space.rng);
+	space.sync(1, 0);
+	assert_eq!(space.status(0, forged.id()), Status::SetAside);
+	// A field that becomes secret has the changes that do not build on its mark decided again.
+	let marking = space.making_secret(0, PASSWORD);
+	space.commit(0, marking);
+	assert_eq!(space.status(0, forged.id()), Status::SetAside);
 }
 
 #[test]
@@ -1274,6 +1390,72 @@ fn a_value_written_plainly_counts_only_where_its_fields_mark_builds_on_it() {
 }
 
 #[test]
+fn a_value_written_plainly_counts_whichever_of_two_marks_comes_first() {
+	let mut space = Space::new("two marks", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for to in [1, 2] {
+		space.sync(0, to);
+	}
+	// The phone writes a value, and then makes its field secret; the desk, which does not
+	// know, makes it secret too.
+	let before = vec![add(&mut space.rng, space.thing, PASSWORD, text("before"))];
+	let before = space.commit(1, before);
+	let marking = space.making_secret(1, PASSWORD);
+	space.commit(1, marking);
+	let marking = space.making_secret(2, PASSWORD);
+	space.commit(2, marking);
+	// The laptop learns of the desk's first, and the phone of its own.
+	space.sync(2, 0);
+	space.sync(1, 0);
+	space.sync(2, 1);
+	space.sync(1, 2);
+	for device in [0, 1, 2] {
+		assert_eq!(space.status(device, before.id()), Status::Applied);
+		assert_eq!(
+			texts(&space.devices[device].log, space.thing, PASSWORD),
+			["before"]
+		);
+	}
+}
+
+#[test]
+fn a_value_written_plainly_adds_nothing_once_the_mark_that_builds_on_it_no_longer_counts() {
+	let mut space = Space::new("one mark of two set aside", 4);
+	for listed in [1, 2, 3] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	for to in [1, 2, 3] {
+		space.sync(0, to);
+	}
+	// The laptop writes a value, and the phone, which has it, makes its field secret; the desk
+	// makes it secret without knowing of the value.
+	let written = vec![add(&mut space.rng, space.thing, PASSWORD, text("written"))];
+	let written = space.commit(0, written);
+	space.sync(0, 1);
+	let marking = space.making_secret(1, PASSWORD);
+	space.commit(1, marking);
+	let marking = space.making_secret(2, PASSWORD);
+	space.commit(2, marking);
+	space.sync(1, 3);
+	space.sync(2, 3);
+	assert_eq!(space.status(3, written.id()), Status::Applied);
+	// The laptop revokes the phone, not knowing what it did: of the two, only the desk's counts.
+	let revoking = space.revoking(1);
+	space.commit(0, revoking);
+	space.sync(0, 3);
+	space.sync(3, 0);
+	space.sync(3, 2);
+	for device in [0, 2, 3] {
+		assert_eq!(space.status(device, written.id()), Status::Ignored);
+		nibkeep_testkit::assert_empty!(texts(&space.devices[device].log, space.thing, PASSWORD));
+	}
+}
+
+#[test]
 fn a_replica_cannot_replace_a_secret_by_leaving_the_mark_out_of_its_parents() {
 	let mut space = Space::new("mark left out", 2);
 	let listing = space.listing(1);
@@ -1333,13 +1515,196 @@ fn a_value_written_before_its_field_was_secret_counts_when_a_purge_states_it_aga
 	let purge = device
 		.log
 		.purge(&device.key, &keys, [note_id], wall, &mut space.rng)
-		.expect("purges the note");
+		.expect("purges the note")
+		.only();
 	assert!(!space.set_aside(0, purge.id()));
 	assert_eq!(
 		texts(&space.devices[0].log, space.thing, PASSWORD),
 		["before"]
 	);
 	assert_eq!(space.notes(0), Vec::<String>::new());
+}
+
+/// What a purge says besides its header: a part for each change, with what it states again.
+type Parts<'a> = &'a [(&'a Change, Vec<Operation>)];
+
+impl Space {
+	/// A change of the first device that states `parts` again, and purges these changes.
+	fn states_again(&mut self, parts: Parts<'_>, purges: &[&Change]) -> Parcel {
+		let mut payload = Payload::default();
+		for (from, operations) in parts {
+			let again = Restated {
+				operations: operations.clone(),
+				sealed: BTreeMap::new(),
+			};
+			payload.restated.insert(from.id(), again);
+		}
+		let at = Timestamp::new(self.tick(), 0);
+		let known = parts.iter().map(|(from, _)| from.id());
+		let purges: BTreeSet<ChangeId> = purges.iter().map(|change| change.id()).collect();
+		let parents: BTreeSet<ChangeId> = known.chain(purges.iter().copied()).collect();
+		let mut draft = Draft::new(parents, at, payload);
+		draft.purges.changes = purges;
+		let device = &self.devices[0];
+		Change::create(self.id, &self.keys, &device.key, &draft, &mut self.rng)
+	}
+
+	/// A new device that gets the space's first change, and then these in this order.
+	fn device_with(&mut self, changes: &[&Parcel]) -> Device {
+		let mut other = Device::new(&mut self.rng, self.id);
+		other.log.expect_governed();
+		let wall = self.tick();
+		let first = self.devices[0].log.root().infallible();
+		let first = first.expect("a first change");
+		let first = self.devices[0].log.parcel(first).infallible();
+		for change in first.iter().chain(changes.iter().copied()) {
+			let received = other.log.receive(change.clone(), &self.keys, wall);
+			received.expect("accepts");
+		}
+		other
+	}
+
+	/// A change of the first device's key, made on a device that has these changes alone.
+	fn apart(&mut self, known: &[&Parcel], operations: Vec<Operation>) -> Parcel {
+		let mut other = self.device_with(known);
+		let wall = self.tick();
+		let key = &self.devices[0].key;
+		(other.log)
+			.commit(key, &self.keys, operations, wall, &mut self.rng)
+			.expect("commits")
+	}
+
+	/// What the field of the thing says on a device that gets these changes in this order.
+	fn shown_after(&mut self, changes: &[&Parcel], name: &str) -> Vec<String> {
+		texts(&self.device_with(changes).log, self.thing, name)
+	}
+}
+
+/// Only a purge states anything again: a change that purges nothing and does adds nothing,
+/// whichever comes first, it or the change that makes the field secret.
+#[test]
+fn a_change_that_states_again_what_it_does_not_purge_adds_nothing() {
+	let mut space = Space::new("restated without a purge", 1);
+	let password = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let first = space.commit(0, vec![password]);
+	let planted = ["planted", "planted too"]
+		.map(|value| add(&mut space.rng, space.thing, PASSWORD, text(value)))
+		.to_vec();
+	let again = space.states_again(&[(&first.change, planted)], &[]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first], marking);
+	for order in [[&first, &again, &mark], [&first, &mark, &again]] {
+		assert_eq!(space.shown_after(&order[..2], PASSWORD), ["before"]);
+		assert_eq!(space.shown_after(&order, PASSWORD), ["before"]);
+	}
+}
+
+/// A part that comes to write a secret in plain takes back all that it said, its retractions
+/// too, also where another part says the same values.
+#[test]
+fn a_part_that_is_left_out_takes_back_what_it_retracted() {
+	let mut space = Space::new("a part's retraction", 1);
+	let note = add(&mut space.rng, space.thing, NOTE, text("kept"));
+	let first = space.commit(0, vec![note.clone()]);
+	let same = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let removal = Operation::retract(space.thing, [asserted(&note)]);
+	// Two changes made apart, of which only the second is known to who makes the field secret.
+	let unknown = space.apart(&[&first], vec![same.clone(), removal.clone()]);
+	let known = space.apart(&[&first], vec![same.clone()]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first, &known], marking);
+	let parts = [
+		(&unknown.change, vec![same.clone(), removal]),
+		(&known.change, vec![same]),
+	];
+	let purge = space.states_again(&parts, &[&unknown.change, &known.change]);
+	for order in [
+		[&first, &unknown, &known, &purge, &mark],
+		[&first, &known, &mark, &unknown, &purge],
+	] {
+		assert_eq!(space.shown_after(&order, PASSWORD), ["before"]);
+		assert_eq!(space.shown_after(&order, NOTE), ["kept"]);
+	}
+}
+
+/// The state tells what a purge states again apart by its times. So of two parts of one time
+/// that say one statement, one that writes a secret in plain does not lend its value to the
+/// other's: neither adds anything, nor does a third that says something else of what the
+/// other said too.
+#[test]
+fn a_plain_value_never_takes_the_place_of_one_of_the_same_time() {
+	let mut space = Space::new("two parts of one time", 1);
+	let note = space.note("first");
+	let first = space.commit(0, note);
+	let before = add(&mut space.rng, space.thing, PASSWORD, text("before"));
+	let mut planted = before.clone();
+	let Operation::Assert { statement, .. } = &mut planted else {
+		panic!("an assertion");
+	};
+	statement.value = text("a planted value");
+	// What was known says one more thing, of which a third change says something else.
+	let beside = add(&mut space.rng, space.thing, ADDRESS, text("1 Old Road"));
+	let mut other = beside.clone();
+	let Operation::Assert { statement, .. } = &mut other else {
+		panic!("an assertion");
+	};
+	statement.value = text("2 New Road");
+	let known = space.apart(&[&first], vec![before.clone(), beside.clone()]);
+	let marking = space.making_secret(0, PASSWORD);
+	let mark = space.apart(&[&first, &known], marking);
+	let mut at_once = |operation: &Operation| {
+		let payload = Payload::from(vec![operation.clone()]);
+		let draft = Draft::new([first.id()], known.change.timestamp(), payload);
+		let key = &space.devices[0].key;
+		Change::create(space.id, &space.keys, key, &draft, &mut space.rng)
+	};
+	let (plainly, third) = (at_once(&planted), at_once(&other));
+	let parts = [
+		(&known.change, vec![before, beside]),
+		(&plainly.change, vec![planted]),
+		(&third.change, vec![other]),
+	];
+	let purge = space.states_again(&parts, &[&known.change, &plainly.change, &third.change]);
+	for order in [
+		[&first, &known, &plainly, &third, &purge, &mark],
+		[&first, &known, &mark, &third, &plainly, &purge],
+	] {
+		assert_eq!(space.shown_after(&order[..5], NOTE), ["first"]);
+		assert_eq!(space.shown_after(&order, PASSWORD), Vec::<String>::new());
+		assert_eq!(space.shown_after(&order, ADDRESS), Vec::<String>::new());
+	}
+}
+
+/// A purge whose payload adds nothing, as it states again what governs the space, costs no
+/// other value of the change that it states again: the purge of a value states nothing of it
+/// again.
+#[test]
+fn a_purge_states_again_nothing_of_a_change_that_adds_nothing() {
+	let mut space = Space::new("a purge that adds nothing", 1);
+	let secret = add(&mut space.rng, space.thing, NOTE, text("to be purged"));
+	let beside = add(&mut space.rng, space.thing, ADDRESS, text("1 Old Road"));
+	let first = space.commit(0, vec![secret.clone(), beside]);
+	let own = space.commit(0, Vec::new());
+	let mut said = space.listing(0);
+	said.push(secret.clone());
+	let faulty = space.states_again(&[(&first.change, said)], &[&own.change]);
+	let wall = space.tick();
+	let device = &mut space.devices[0];
+	(device.log.receive(faulty.clone(), &space.keys, wall)).expect("accepts");
+	let purge = (device.log)
+		.purge(
+			&device.key,
+			&space.keys,
+			[asserted(&secret)],
+			wall + 1,
+			&mut space.rng,
+		)
+		.expect("purges")
+		.only();
+	assert_eq!(texts(&device.log, space.thing, ADDRESS), ["1 Old Road"]);
+	let after = [&first, &own, &faulty, &purge];
+	assert_eq!(space.shown_after(&after, ADDRESS), ["1 Old Road"]);
+	assert_eq!(space.shown_after(&after, NOTE), Vec::<String>::new());
 }
 
 /// A field that a later version of NibKeep may govern with, which this one does not know.
@@ -1403,6 +1768,28 @@ fn a_governing_change_that_holds_other_statements_still_adds_nothing() {
 		let state = space.devices[0].log.state();
 		assert_eq!(state.statement(data_id).infallible(), None, "{field}");
 	}
+}
+
+/// The state shows no statement under an ID that no program gives, so none governs: nobody
+/// lists a device that no list of devices shows.
+#[test]
+fn a_governing_statement_under_an_id_that_no_program_gives_governs_nothing() {
+	let mut space = Space::new("a listing that no state shows", 2);
+	let mut operations = space.listing(1);
+	for operation in &mut operations {
+		if let Operation::Assert { statement, .. } = operation {
+			statement.id = told_apart(statement.id, statement.entity);
+		}
+	}
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let first = &mut space.devices[0];
+	first.forge_on_heads(&keys, Kind::Governing, operations, wall, &mut space.rng);
+	space.sync(0, 1);
+	let note = space.note("from a device that is not listed");
+	space.commit(1, note);
+	space.sync(1, 0);
+	assert_eq!(space.notes(0), Vec::<String>::new());
 }
 
 #[test]
@@ -1594,6 +1981,112 @@ fn a_revocation_builds_on_no_governing_change_whose_payload_is_missing() {
 	let revoking = space.revoking(2);
 	let revocation = space.commit(1, revoking);
 	assert_eq!(parents(&revocation), BTreeSet::from([ordinary.id()]));
+}
+
+/// A space with members, whose one member has the desktop, which founded it, and the phone; and
+/// in which the phone sent the desktop a governing change without its payload, and listed the
+/// tablet in a change that builds on it. With the first of the two, whole.
+fn with_an_unread_change(seed: &str) -> (Space, Parcel) {
+	let mut space = Space::founded(seed, 4, Some("admin"));
+	let listing = space.listing(1);
+	space.commit(0, listing);
+	space.sync(0, 1);
+	let marking = space.making_secret(1, PASSWORD);
+	let unread = space.commit(1, marking);
+	let listing = space.listing(2);
+	let listing = space.commit(1, listing);
+	let wall = space.tick();
+	let keys = space.keys.clone();
+	let mut without = unread.clone();
+	without.payload = None;
+	for parcel in [without, listing] {
+		let desktop = &mut space.devices[0].log;
+		desktop.receive(parcel, &keys, wall).expect("takes it");
+	}
+	(space, unread)
+}
+
+/// Whether device `on` counts device `of`'s replica as revoked.
+fn revoked_on(space: &Space, on: usize, of: usize) -> bool {
+	let key = space.devices[of].key.verifying_key();
+	(space.devices[on].log.is_revoked(&key, &space.keys)).expect("reads")
+}
+
+/// Whether device `on` counts device `of`'s replica as listed.
+fn listed_on(space: &Space, on: usize, of: usize) -> bool {
+	let key = space.devices[of].key.verifying_key();
+	(space.devices[on].log.is_listed(&key, &space.keys)).expect("reads")
+}
+
+#[test]
+fn a_revocation_counts_on_what_is_read_where_that_lists_what_it_revokes() {
+	let (mut space, unread) = with_an_unread_change("counts on what is read");
+	assert!(listed_on(&space, 0, 2));
+	let counts = |space: &mut Space, by: usize, revoked: &[usize]| {
+		let operations: Vec<Operation> = (revoked.iter())
+			.flat_map(|&revoked| space.revoking(revoked))
+			.collect();
+		let author = space.devices[by].key.verifying_key();
+		let wall = space.now + 1_000;
+		(space.devices[by].log)
+			.counts_on_what_is_read(&author, &operations, wall, &space.keys)
+			.expect("reads")
+	};
+	// What the desktop read lists the phone, and not the tablet.
+	assert!(counts(&mut space, 0, &[1]));
+	assert!(!counts(&mut space, 0, &[2]));
+	assert!(!counts(&mut space, 0, &[1, 2]));
+	// Once the phone is revoked, nothing lists the tablet any more.
+	let revoking = space.revoking(1);
+	space.commit(0, revoking);
+	assert!(revoked_on(&space, 0, 1));
+	assert!(!listed_on(&space, 0, 2));
+	// And so it stays once the desktop reads the phone's change.
+	let (keys, wall) = (space.keys.clone(), space.tick());
+	let desktop = &mut space.devices[0].log;
+	desktop.receive(unread, &keys, wall).expect("takes it");
+	assert!(revoked_on(&space, 0, 1));
+	assert!(!listed_on(&space, 0, 2));
+}
+
+#[test]
+fn a_device_listed_after_an_unread_change_may_revoke() {
+	let (mut space, unread) = with_an_unread_change("listed after an unread change");
+	let listing = space.listing(3);
+	let listing = space.commit(0, listing);
+	assert!(!listing.change.parents().contains(&unread.id()));
+	space.sync(0, 3);
+	let revoking = space.revoking(1);
+	let revocation = space.commit(3, revoking);
+	assert!(!space.set_aside(3, revocation.id()));
+	assert!(revoked_on(&space, 3, 1));
+	space.sync(3, 0);
+	assert!(revoked_on(&space, 0, 1));
+}
+
+#[test]
+fn a_revocation_that_counts_only_on_every_change_builds_on_them_all() {
+	let (mut space, _) = with_an_unread_change("counts only on every change");
+	// The desktop lists the laptop on every change that it holds, as an earlier version did.
+	let operations = space.listing(3);
+	let (keys, wall) = (space.keys.clone(), space.tick());
+	let listing =
+		space.devices[0].forge_on_heads(&keys, Kind::Governing, operations, wall, &mut space.rng);
+	space.sync(0, 3);
+	let revoking = space.revoking(1);
+	let revocation = space.commit(3, revoking);
+	assert_eq!(
+		revocation
+			.change
+			.parents()
+			.iter()
+			.copied()
+			.collect::<Vec<_>>(),
+		[listing.id()]
+	);
+	assert!(revoked_on(&space, 3, 1));
+	space.sync(3, 0);
+	assert!(revoked_on(&space, 0, 1));
 }
 
 #[test]
@@ -2506,4 +2999,65 @@ fn a_stolen_device_does_not_undo_its_revocation_through_a_device_that_it_lists()
 		assert!(space.set_aside(device, helper.id()), "on {device}");
 		assert!(space.set_aside(device, undoing.id()), "on {device}");
 	}
+}
+
+#[test]
+fn nothing_is_sealed_with_a_key_that_was_chosen_before_an_end_was_learned() {
+	let mut space = Space::new("an outdated key", 3);
+	for listed in [1, 2] {
+		let listing = space.listing(listed);
+		space.commit(0, listing);
+	}
+	space.sync(0, 1);
+	space.sync(0, 2);
+	let mut keys = space.keys.clone();
+	let ends = |space: &Space| space.devices[0].log.ends(&space.keys).expect("reads");
+	assert!(ends(&space).is_empty());
+	keys.choose(ends(&space));
+	let written = |space: &mut Space, keys: &SpaceKeys, operations| {
+		let wall = space.tick();
+		let Space { devices, rng, .. } = space;
+		let Device { key, log } = &mut devices[0];
+		(log.commit(key, keys, operations, wall, rng)).map(|parcel| parcel.id())
+	};
+	let before = space.rng.statement_id();
+	let note = Statement::new(
+		before,
+		space.thing,
+		NOTE.parse().expect("valid"),
+		text("before"),
+	);
+	written(&mut space, &keys, vec![Operation::assert(note)]).expect("commits");
+
+	// Another device revokes the phone, and this one hears of it.
+	let revoking = space.revoking(1);
+	let revocation = space.commit(2, revoking).id();
+	space.sync(2, 0);
+	assert_eq!(ends(&space), [revocation].into());
+	let note = space.note("after");
+	let refused = written(&mut space, &keys, note);
+	assert_eq!(refused, Err(LogError::OutdatedKey));
+	assert_eq!(
+		space.devices[0].log.check_writing_key(&keys),
+		Err(LogError::OutdatedKey)
+	);
+	let wall = space.tick();
+	let Device { key, log } = &mut space.devices[0];
+	let purged = log.purge(key, &keys, [before], wall, &mut space.rng);
+	assert_eq!(purged.map(drop), Err(LogError::OutdatedKey));
+	assert_eq!(space.notes(0), ["before"]);
+	// What governs the space is sealed with the first key, whichever was chosen, so the change
+	// that gives a new key can be made; but only to those who remain after every end.
+	let governs = space.making_secret(0, "org.example.pin");
+	let refused = written(&mut space, &keys.to_govern(Some(&BTreeSet::new())), governs);
+	assert_eq!(refused, Err(LogError::OutdatedKey));
+	for remained in [Some(ends(&space)), None] {
+		let governs = space.making_secret(0, "org.example.pin");
+		written(&mut space, &keys.to_govern(remained.as_ref()), governs).expect("commits");
+	}
+
+	keys.choose(ends(&space));
+	let note = space.note("chosen again");
+	written(&mut space, &keys, note).expect("commits");
+	assert_eq!(space.notes(0), ["before", "chosen again"]);
 }

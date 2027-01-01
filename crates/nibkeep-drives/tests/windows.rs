@@ -1,6 +1,7 @@
 //! The partition tables that this crate reads, against those that Windows' storage tools
 //! report through PowerShell, as `nib` asked them before, so that a drive keeps its name.
 #![cfg(windows)]
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
 
 use std::path::PathBuf;
 use std::process::Command;

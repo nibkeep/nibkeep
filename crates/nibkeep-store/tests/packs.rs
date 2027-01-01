@@ -15,8 +15,8 @@ use crate::blobs::{Device, forged_key, forged_text_key, start};
 use crate::versions::{CONTENT, File, page};
 
 /// Whether a device keeps a pack, whatever its length.
-const KEEPS: &dyn Fn(Option<u64>) -> bool = &|_| true;
-const ON: &dyn Fn() -> bool = &|| false;
+pub(crate) const KEEPS: &dyn Fn(Option<u64>) -> bool = &|_| true;
+pub(crate) const ON: &dyn Fn() -> bool = &|| false;
 
 impl Device {
 	pub(crate) fn pack(&mut self, stored: &mut StoredLog, file: &File) -> Option<Made> {
@@ -37,6 +37,7 @@ impl Device {
 				(u64::MAX, ON),
 			)
 			.expect("reads"))
+		.0
 		.len()
 	}
 
@@ -556,7 +557,7 @@ fn a_replica_that_comes_later_needs_no_recipes_once_it_has_the_pack() {
 		&short,
 		(u64::MAX, ON),
 	);
-	assert_eq!(read.expect("reads").len(), 0);
+	assert_eq!(read.expect("reads").0.len(), 0);
 	assert_eq!(incomplete(&received), 0, "it asks nobody for the recipes");
 	assert_eq!(tablet.spare(&mut received), (0, 0));
 	// Until it is to keep it.
@@ -593,7 +594,7 @@ fn a_long_pack_is_fetched_while_it_could_make_a_blob_spare() {
 		KEEPS,
 		(made.length / 100, ON),
 	);
-	assert_eq!(whole.expect("reads").len(), 0, "it is left for later");
+	assert_eq!(whole.expect("reads").0.len(), 0, "it is left for later");
 	assert_eq!(longer(&received, 0), [(pack, true)].into());
 	assert_eq!(laptop.take_in(&mut received), 1);
 	assert_eq!(longer(&received, 0), [(pack, true)].into());
@@ -1128,7 +1129,7 @@ fn a_pack_that_is_stopped_leaves_nothing() {
 		KEEPS,
 		(u64::MAX, &stop),
 	);
-	assert_eq!(read.expect("stops").len(), 0);
+	assert_eq!(read.expect("stops").0.len(), 0);
 	assert_eq!(phone.take_in(&mut stored), 1);
 	phone.spare(&mut stored);
 	for version in &versions {

@@ -540,12 +540,23 @@ mod tests {
 		let by = issued(&mut rng);
 		let record = by.record(&[file(4, "a plan", &mut rng)], &mut rng);
 		let refused = |record: &DraftsRecord| DraftsRecord::from_bytes(&record.to_bytes()).is_err();
-		let mut later = record.clone();
-		later.issued += 1;
-		assert!(refused(&later));
-		let mut of_another = record.clone();
-		of_another.of.replica = SigningKey::generate(&mut rng).id();
-		assert!(refused(&of_another));
+		let other = SigningKey::generate(&mut rng);
+		let body = by.record(&[], &mut rng).body;
+		let changes: [&dyn Fn(&mut DraftsRecord); 8] = [
+			&|record| record.personal = SpaceId::from_bytes([1; 16]),
+			&|record| record.epoch += 1,
+			&|record| record.of.space = SpaceId::from_bytes([1; 16]),
+			&|record| record.of.replica = other.id(),
+			&|record| record.author = other.short_key(),
+			&|record| record.issued += 1,
+			&|record| record.parts.clear(),
+			&|record| record.body = body.clone(),
+		];
+		for (which, change) in changes.iter().enumerate() {
+			let mut forged = record.clone();
+			change(&mut forged);
+			assert!(refused(&forged), "{which}");
+		}
 
 		// Its own author can sign what does not hold together, and then it does not open.
 		let mut more = record;

@@ -201,3 +201,41 @@ fn secret_values_need_the_secrets_unlocked_to_be_purged() {
 		.expect("shows what it would purge");
 	assert_eq!((purge.statements.len(), purge.secret), (1, 1));
 }
+
+/// A purge that a version before left out whole, as something that it states again was written
+/// in plain into a field made secret, adds the rest once the rules of this version decide.
+#[test]
+fn after_an_update_a_purge_that_added_nothing_is_decided_again() {
+	let mut rng = TestRng::new("a purge and an update");
+	let (directory, mut library) = library("a purge and an update", &mut rng);
+	let personal = library.personal_space();
+	let book = TypeDef::new(BOOK, 1)
+		.with_field(name("local.title"), FieldDef::new(ValueKind::Text))
+		.with_field(name("local.note"), FieldDef::new(ValueKind::Text));
+	(library.define_type(personal, &book, now(), &mut rng)).expect("defines");
+	let values = vec![
+		(name("local.title"), text("Leviathan Wakes")),
+		(name("local.note"), text("lent to Grace")),
+	];
+	let entity = (library.create_entity(personal, &[BOOK], values, now() + 1_000, &mut rng))
+		.expect("creates");
+	let note = name("local.note");
+	(library.purge(personal, entity, &note, None, now() + 2_000, &mut rng)).expect("purges");
+	drop(library);
+	let log = nibkeep_store::log_path(&common::replica_folder(&directory), personal);
+	let reopened = |sql: &str| {
+		let connection = rusqlite::Connection::open(&log).expect("opens");
+		assert_eq!(connection.execute(sql, []).expect("changes the log"), 1);
+		drop(connection);
+		std::fs::remove_file(log.with_file_name("state.sqlite")).expect("removes the state");
+		Library::open(&directory, &Unlocker::Passphrase("correct horse")).expect("opens")
+	};
+	let left_out = "UPDATE changes SET status = 2 WHERE depth = (SELECT max(depth) FROM changes)";
+	let of_nothing = reopened(left_out).entity(personal, entity, this_day());
+	assert_eq!(of_nothing.expect("a space"), None);
+	let decided = reopened("DELETE FROM rules");
+	assert_eq!(
+		shown(&decided, entity, "local.title"),
+		[text("Leviathan Wakes")]
+	);
+}

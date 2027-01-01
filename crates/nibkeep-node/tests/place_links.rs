@@ -16,7 +16,7 @@ use nibkeep_node::{
 };
 use nibkeep_testkit::{TestRng, assert_empty};
 
-use crate::common::copies::{new_folder, scratch, write_at};
+use crate::common::copies::{edit_unseen, new_folder, scratch, write_at};
 use crate::common::{self, library, link_in_place_of, make_folder, now, placing, today};
 
 /// A library with the folder `Work` in its space, and `Work/Site` in that, each with a file.
@@ -336,6 +336,26 @@ fn a_copy_with_edits_stays_until_they_are_committed() {
 	assert_eq!(
 		fs::read(own.join("index.html")).expect("reads"),
 		b"<h1>Edited\n"
+	);
+}
+
+#[test]
+fn a_copy_with_an_edit_that_only_its_hash_tells_stays_until_it_is_committed() {
+	let mut nested = Nested::new("copied, edited unseen");
+	let (work, site) = (nested.work, nested.site);
+	let outer = nested.keep(work, "work");
+	// Written long before it was read, so that its size and time are taken for the copy's.
+	write_at(&outer, "Site/index.html", b"<h1>\n");
+	assert_empty!(nested.status(work).changes);
+	edit_unseen(&outer.join("Site/index.html"), b"<h2>\n");
+	assert_empty!(nested.status(work).changes);
+	nested.keep(site, "site");
+	let updated = nested.pull(work);
+	assert_empty!(updated.linked);
+	assert_eq!(updated.kept.len(), 1, "{updated:?}");
+	assert_eq!(
+		fs::read(outer.join("Site/index.html")).expect("reads"),
+		b"<h2>\n"
 	);
 }
 

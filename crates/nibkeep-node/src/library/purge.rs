@@ -56,6 +56,10 @@ pub struct Purge {
 	/// past, which lose it too, but the origins and checkouts of files, and thumbnails: files
 	/// with the same content, and any other value that refers to it.
 	pub also: Vec<EntityId>,
+	/// The other entities that lose a secret value, as it has the ID of one that is purged,
+	/// which only a faulty or malicious device gives it: a purge names a secret value by its
+	/// ID alone.
+	pub same_id: Vec<EntityId>,
 	/// The thumbnails made of that content, ordered by ID, which are purged whole, their own
 	/// content too ([technical design: thumbnails]).
 	///
@@ -220,6 +224,7 @@ impl Library {
 		let purged = state.canonical(entity)?;
 		let (also, originals) = also_and_originals(state, (purged, &holders), &thumbnails)?;
 		let elsewhere = self.spaces_holding(space, &contents, of_secrets)?;
+		let same_id = others_of_one_id(state, purged, &statements)?;
 		Ok(Purge {
 			statements,
 			changes,
@@ -229,6 +234,7 @@ impl Library {
 			blobs,
 			elsewhere,
 			also,
+			same_id,
 			thumbnails: thumbnails.into_iter().collect(),
 			checkouts,
 			place_copies,
@@ -447,30 +453,27 @@ impl Library {
 		let known = self.checkout_contents_in(space)?;
 		let purging = (contents, of_secrets);
 		self.keep_readable(space, statements, purging, wall_millis, rng)?;
-		let signing = &self.replica.signing;
-		let code_types = &self.code_types;
-		let open = self
-			.spaces
-			.get_mut(&space)
-			.ok_or(NodeError::NoSpace(space))?;
-		let purged = open.stored.purge_with_blobs(
-			signing,
-			&open.keys,
-			statements,
-			(contents, of_secrets),
-			wall_millis,
-			rng,
-		)?;
+		let purged = self.sealing(space, (wall_millis, rng), |library, rng| {
+			let signing = &library.replica.signing;
+			let open = (library.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+			Ok(open.stored.purge_with_blobs(
+				signing,
+				&open.keys,
+				statements,
+				(contents, of_secrets),
+				wall_millis,
+				rng,
+			)?)
+		})?;
 		// What was purged may have defined types, or held a list of languages.
-		open.read_types(code_types)?;
-		if space == self.info.personal {
-			self.refresh_languages()?;
-		}
+		self.read_again(space)?;
 		// The purge is done; a later settling ends what this one could not. Folders learn the
 		// content first, so that no copy of it anywhere in them is committed again.
 		let contents: BTreeSet<Hash> = contents.iter().copied().collect();
 		let _ = self.note_purged(space, (&contents, of_secrets));
 		if !of_secrets {
+			// The records of the drafts that stay are sealed anew, for the personal space.
+			let _ = self.settle_writing_key(self.info.personal, wall_millis, rng);
 			let _ = self.purge_drafts(space, &contents, rng);
 		}
 		// The state was made anew, with every commit to look at.
@@ -478,7 +481,8 @@ impl Library {
 		let deleted = self
 			.settle_checkouts_in(space, &known, wall_millis, rng)
 			.unwrap_or_default();
-		Ok((deleted, purged.change.purges().blobs.len()))
+		let blobs = purged.iter().map(|purge| purge.change.purges().blobs.len());
+		Ok((deleted, blobs.sum()))
 	}
 }
 
@@ -528,7 +532,11 @@ where
 		let replaced = storage.replaced(id)?;
 		let mut changes = storage.asserted_again(id)?;
 		changes.extend(storage.get(id)?.and_then(|recorded| recorded.change));
+		let mut going = Vec::with_capacity(from.len());
 		for from in from {
+			going.extend(storage.going_by(from)?);
+		}
+		for from in going {
 			if statements.contains(&from) || state.statement(from)?.is_none() {
 				continue;
 			}
@@ -576,6 +584,34 @@ where
 	Ok((also, originals))
 }
 
+/// The entities other than `purged` that have a secret value under the ID of one of these, as
+/// they show: only a faulty or malicious device gives one such an ID.
+fn others_of_one_id<S: Statements>(
+	state: &nibkeep_model::State<S>,
+	purged: EntityId,
+	statements: &[StatementId],
+) -> Result<Vec<EntityId>, NodeError>
+where
+	NodeError: From<S::Error>,
+{
+	let storage = state.storage();
+	let mut others = BTreeSet::new();
+	for &id in statements {
+		if !storage.is_secret(id)? {
+			continue;
+		}
+		for own in storage.going_by(storage.named_by(id)?)? {
+			if let Some(other) = state.statement(own)?
+				&& storage.is_secret(own)?
+			{
+				others.insert(state.canonical(other.entity)?);
+			}
+		}
+	}
+	others.remove(&purged);
+	Ok(others.into_iter().collect())
+}
+
 /// Where an origin of a state says a file was found: each device and path it names.
 fn place_of<S: Statements>(
 	state: &nibkeep_model::State<S>,
@@ -596,4 +632,39 @@ where
 		}
 	}
 	Ok(places)
+}
+
+#[cfg(test)]
+mod tests {
+	use nibkeep_model::storage::{Layers, Memory, Origin};
+	use nibkeep_model::{State, Statement};
+	use nibkeep_testkit::TestRng;
+	use nibkeep_time::Timestamp;
+
+	use super::*;
+
+	/// A purge of a secret value says whose other secret value goes with it, as a faulty device
+	/// gave that the same ID, and says nothing of those that stay.
+	#[test]
+	fn a_purge_says_whose_secret_has_the_same_id() {
+		let mut rng = TestRng::new("whose secret goes too");
+		let (ada, bob, carol) = (rng.entity_id(), rng.entity_id(), rng.entity_id());
+		let (shared, other) = (rng.statement_id(), rng.statement_id());
+		let mut state = State::in_storage(Layers::new(Memory::default()));
+		let origin = Origin::new(Timestamp::new(1, 0), None);
+		for (id, entity) in [(shared, ada), (shared, bob), (other, carol)] {
+			let value = Value::Text("hunter2".to_owned());
+			let secret = Statement::new(id, entity, name(), value);
+			let Ok(()) = state.storage_mut().open(&secret, origin, []);
+		}
+		for (entity, others) in [(ada, vec![bob]), (bob, vec![ada]), (carol, vec![])] {
+			let Ok(purged) = state.storage().of_field(entity, &name());
+			let found = others_of_one_id(&state, entity, &purged).expect("reads");
+			assert_eq!(found, others);
+		}
+	}
+
+	fn name() -> FieldName {
+		FieldName::from_static("local.password")
+	}
 }

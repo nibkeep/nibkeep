@@ -10,16 +10,16 @@ use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_files::{Changes as _, PackOf, Start, packs_of, start_of};
 use nibkeep_log::{History as _, KeyOf, Parcel, Payload, SaidOfBlob, SpaceKeys};
 use nibkeep_model::storage::Statements as _;
-use nibkeep_model::{FieldName, Operation, Statement};
+use nibkeep_model::{FieldName, Operation};
 use nibkeep_std::{CONTENT, PACK};
-use nibkeep_versions::Pack;
+use nibkeep_versions::{Pack, Recipe};
 
 use super::StoredLog;
 use super::packs::{By, Which, proves};
 use super::versions::MOST_PROVEN;
 use crate::StoreError;
 use crate::file::Writes;
-use crate::gone::LogChanges;
+use crate::gone::{LogChanges, said_by};
 use crate::state_file::Listed;
 
 /// What goes with purges, of what versions of files are read from ([`StoredLog::going`],
@@ -50,6 +50,16 @@ impl Going {
 	/// Whether it takes a sealed blob.
 	pub(super) fn takes(&self, sealed: &Hash) -> bool {
 		self.sealed.contains(sealed)
+	}
+
+	/// Whether it takes the payload of a change.
+	pub(super) fn takes_change(&self, change: ChangeId) -> bool {
+		self.changes.contains(&change)
+	}
+
+	/// Whether it takes a statement.
+	pub(super) fn takes_statement(&self, statement: StatementId) -> bool {
+		self.statements.contains(&statement)
 	}
 }
 
@@ -207,7 +217,7 @@ impl StoredLog {
 		let mut candidates = BTreeSet::new();
 		for change in &going.changes {
 			if self.recipe_with(*change.hash(), keys)?.is_some() {
-				let payload = self.log.payload(*change, keys)?;
+				let payload = said_by(&self.log, *change, keys)?;
 				let operations = payload.iter().flat_map(Payload::all_operations);
 				candidates.extend(operations.filter_map(|operation| match operation {
 					Operation::Assert { statement, .. } => statement.value.as_content(),
@@ -269,6 +279,25 @@ impl StoredLog {
 		Ok(left)
 	}
 
+	/// Whether the recipe of a change that states a content names only versions of the same file
+	/// once a purge took what it takes ([`StoredLog::names_only_versions`]).
+	fn names_only_versions_after(
+		&self,
+		(change, content): (Hash, &Hash),
+		recipe: &Recipe,
+		going: &Going,
+	) -> Result<bool, StoreError> {
+		for stated in self.postings().holding(content)? {
+			let file = (stated.statement.entity, &stated.statement.field);
+			if stated.change == Some(change)
+				&& self.names_only_versions(recipe, file, Some(going))?
+			{
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	}
+
 	/// The files, each with the field that holds its content, some of whose versions, new
 	/// texts or packs a purge takes.
 	fn files_touched_by(
@@ -281,30 +310,42 @@ impl StoredLog {
 			contents.extend(key.and_then(|key| key.version()));
 		}
 		let mut files = BTreeSet::new();
-		let mut touch = |statement: &Statement| -> Result<(), StoreError> {
-			if !nibkeep_std::names_content_only(&statement.field)
-				&& !self.is_of_a_copy(statement.entity)?
-			{
+		let mut touch = |entity: EntityId, field: &FieldName| -> Result<(), StoreError> {
+			if !nibkeep_std::names_content_only(field) && !self.is_of_a_copy(entity)? {
 				// A pack holds what the file states in another field.
-				let field = if statement.field == PACK {
+				let field = if *field == PACK {
 					CONTENT
 				} else {
-					statement.field.clone()
+					field.clone()
 				};
-				files.insert((statement.entity, field));
+				files.insert((entity, field));
 			}
 			Ok(())
 		};
-		for content in &contents {
-			for stated in self.postings().holding(content)? {
-				touch(&stated.statement)?;
+		if !contents.is_empty() {
+			let aside = self.stated_aside()?;
+			for content in &contents {
+				for stated in self.postings().holding(content)? {
+					touch(stated.statement.entity, &stated.statement.field)?;
+				}
+				for (_, entity, field) in aside.get(content).into_iter().flatten() {
+					touch(*entity, field)?;
+				}
 			}
 		}
+		// Those too that lose a version whose content stays, as something else states it.
 		for statement in &going.statements {
 			if let Some(stated) = self.postings().get(*statement)?
-				&& stated.statement.field == PACK
+				&& stated.statement.value.as_content().is_some()
 			{
-				touch(&stated.statement)?;
+				touch(stated.statement.entity, &stated.statement.field)?;
+			}
+		}
+		for change in &going.changes {
+			if self.log.is_set_aside(*change)? {
+				for (_, entity, field) in self.contents_said_by(*change, &*self.known_keys()?)? {
+					touch(entity, &field)?;
+				}
 			}
 		}
 		Ok(files)
@@ -367,7 +408,9 @@ impl StoredLog {
 		for (change, recipe) in recipes {
 			// What it names must stay, and be here for this replica to read it.
 			let mut source = Source::Here;
-			if going.changes.contains(&ChangeId::from_hash(change)) {
+			if going.changes.contains(&ChangeId::from_hash(change))
+				|| !self.names_only_versions_after((change, content), &recipe, going)?
+			{
 				source = Source::None;
 			}
 			for named in recipe.contents() {
@@ -448,7 +491,7 @@ impl StoredLog {
 		for pack in waiting {
 			let is_here = |sealed: &Hash| !going.sealed.contains(sealed) && self.blobs.has(sealed);
 			if self.ordinary_copies(pack)?.iter().any(is_here)
-				&& let Some(mut reader) = self.open_packed((pack, None), (content, None))?
+				&& let Some(mut reader) = self.open_packed((pack, None), (content, None), reads)?
 			{
 				let length = reader.len();
 				if proves(&mut reader, length, reads) == Some(true) {
@@ -759,11 +802,11 @@ impl StoredLog {
 	/// Whether a pack that the replica holds holds a content that is neither one of a version
 	/// that it covers nor new text made for one.
 	fn holds_more(&self, pack: &PackOf) -> Result<bool, StoreError> {
-		let copies = self.copies_of_pack(&pack.content, None)?;
-		let Some((mut reader, _)) = self.open_copy(&pack.content, copies)? else {
+		let (copies, mut left) = (self.copies_of_pack(&pack.content, None)?, MOST_PROVEN);
+		let Some(mut copy) = self.open_copy(&pack.content, copies, (false, &mut left))? else {
 			return Ok(false);
 		};
-		let Ok(Some(held)) = Pack::read(&mut reader) else {
+		let Ok(Some(held)) = Pack::read(&mut copy.reader) else {
 			return Ok(false);
 		};
 		let (covered, _) = self.covered(pack)?;

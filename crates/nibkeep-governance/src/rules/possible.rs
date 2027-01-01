@@ -15,7 +15,7 @@ use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::KeyId;
 
 use super::claims::{WAIT_MILLIS, after};
-use super::roles::{Role, Touch};
+use super::roles::{Role, Touch, is_new};
 use super::{Fact, KeyBytes};
 
 /// The members of groups that a group's changes, counting or not, list each key on, with the
@@ -86,8 +86,8 @@ struct Possible<'a> {
 	given: BTreeMap<EntityId, Vec<(usize, Role)>>,
 	/// The claims to the admin role on each record.
 	claimed: BTreeMap<EntityId, Vec<usize>>,
-	/// The records made for members through groups.
-	made_for: BTreeMap<EntityId, Vec<usize>>,
+	/// The records made for members through groups, with the key of theirs that each names.
+	made_for: BTreeMap<EntityId, Vec<(usize, KeyBytes)>>,
 	/// The records of recovery codes that are named.
 	codes: BTreeMap<EntityId, Vec<usize>>,
 }
@@ -108,8 +108,8 @@ impl Possible<'_> {
 		for (record, _) in &fact.claims {
 			self.claimed.entry(*record).or_default().push(at);
 		}
-		for (record, _) in &fact.made_for {
-			self.made_for.entry(*record).or_default().push(at);
+		for (record, key) in &fact.made_for {
+			self.made_for.entry(*record).or_default().push((at, *key));
 		}
 		for code in &fact.codes {
 			self.codes.entry(*code).or_default().push(at);
@@ -192,13 +192,22 @@ impl Possible<'_> {
 		if author.records.is_empty() && author.members.is_empty() {
 			return false;
 		}
+		// Every member may leave and list their own replicas; only an admin gives any other
+		// role, or invites.
+		let mut need = Role::Viewer;
 		// Nobody lists or revokes the replicas of others, but for an invitation, which makes the
-		// member, and one for whom an admin made the record.
+		// member, and on the record that an admin made for one of the author's keys.
+		let ancestors = &self.ancestors[at];
 		let lists_own = fact.owners.iter().all(|owner| {
 			owner.is_some_and(|owner| {
-				author.records.contains(&owner)
-					|| fact.users.contains(&owner)
-					|| self.knows(at, self.made_for.get(&owner))
+				if author.records.contains(&owner) {
+					true
+				} else if fact.users.contains(&owner) && is_new(owner, self.facts, ancestors) {
+					need = Role::Admin;
+					true
+				} else {
+					(self.known(at, &self.made_for, &owner)).any(|key| author.keys.contains(&key))
+				}
 			})
 		});
 		let revokes_own = fact.revokes.iter().all(|key| {
@@ -209,8 +218,6 @@ impl Possible<'_> {
 		if !lists_own || !revokes_own {
 			return false;
 		}
-		// Every member may leave; only an admin gives any other role.
-		let mut need = Role::Viewer;
 		if (fact.roles.iter())
 			.any(|(given, role)| *role != Role::None || !author.records.contains(given))
 		{

@@ -795,6 +795,28 @@ fn a_nibsecret_that_cannot_be_read_makes_every_new_file_beside_and_below_it_secr
 	}
 }
 
+/// Windows and macOS open `.nibsecret` where a folder holds `.NibSecret`. So it is one on every
+/// system, as the devices of a space differ in that.
+#[test]
+fn a_nibsecret_names_what_is_secret_in_whatever_case_its_name_is() {
+	let files: &[(&str, &[u8])] = &[("sub/.NibSecret", RULES.as_bytes()), ("a.txt", b"a")];
+	let mut devices = Devices::with_secrets("rules, another case", 2, files);
+	devices.write(LAPTOP, "sub/deeper/prod.tfvars", b"password = 1");
+	devices.write(LAPTOP, "prod.tfvars", b"not below it");
+	devices.commit(LAPTOP);
+	let personal = devices.libraries[LAPTOP].personal_space();
+	let secrets = devices.libraries[LAPTOP]
+		.folder_secrets(personal, devices.folder)
+		.expect("lists");
+	assert_eq!(secrets.secret, ["sub/deeper/prod.tfvars"]);
+	// What could make a file ordinary waits for a yes, as for one in lower case.
+	devices.edit(DESK, "sub/.NibSecret", b"*.pass\n");
+	devices.sync_all();
+	let held = devices.update(LAPTOP).held;
+	assert!(held.contains(&"sub/.NibSecret".to_owned()), "{held:?}");
+	assert_eq!(devices.read(LAPTOP, "sub/.NibSecret"), RULES);
+}
+
 #[test]
 fn a_diff_shows_that_a_secret_file_changed_and_its_lines_only_when_asked() {
 	let mut rng = TestRng::new("place secret diff");
@@ -913,15 +935,7 @@ fn a_secret_copy_stays_while_the_secrets_are_locked_and_goes_with_a_purge_of_its
 		.expect("writes");
 	assert_eq!(written.written, [".env", "notes.md"]);
 	assert_eq!(read(&copy, ".env"), SENTINEL);
-	#[cfg(unix)]
-	{
-		use std::os::unix::fs::PermissionsExt;
-		let mode = fs::metadata(copy.join(".env"))
-			.expect("there")
-			.permissions()
-			.mode();
-		assert_eq!(mode & 0o077, 0, "only its owner reads it");
-	}
+	assert!(nibkeep_testkit::is_private(&copy.join(".env")));
 	desk.lock_secrets();
 	let status = desk.place_status(personal, folder).expect("status");
 	nibkeep_testkit::assert_empty!(status.changes);

@@ -5,6 +5,7 @@
 //! through `sync.sqlite`, an encrypted database beside it, where it records what it does.
 //! A program that pairs borrows the network, by locking `sync.lent`.
 
+mod answers;
 mod releases;
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,7 +14,7 @@ use std::net::SocketAddr;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId};
@@ -25,11 +26,12 @@ use nibkeep_store::{Counts, EncryptedDatabase, LockFile, RepairedBlobs};
 use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
+use answers::{Answers, FilesTaken};
 pub(crate) use releases::{Judged, PackThere};
 
 use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
-use crate::library::callers::Callers;
+use crate::library::callers::{Caller, Callers};
 use crate::library::checking::{CheckRun, Pace, Part, Round};
 use crate::library::packs::PacksTended;
 use crate::library::repair::Repair;
@@ -78,62 +80,6 @@ const RELAY_PATIENCE: Duration = Duration::from_secs(30);
 /// How long a program that borrows the network waits for the holder to stop its endpoint,
 /// once the syncs under way end.
 const LEND_WAIT: Duration = Duration::from_mins(1);
-
-/// How many syncs that other replicas start the holder answers at once, at most: each opens
-/// a library of its own, which holds files open and takes memory.
-const MOST_ANSWERS: usize = 16;
-
-/// How many of those one endpoint starts at once, at most: a sync, and the next, which it
-/// may start before this side sees the first end.
-const MOST_ANSWERS_EACH: usize = 2;
-
-/// How many files the syncs that the holders in the process answer hold open, by estimate.
-static ANSWER_FILES: Mutex<usize> = Mutex::new(0);
-
-/// How many files a library opened to answer a sync holds open, about, with `spaces` spaces:
-/// each space's log and state databases, their journals, its lock and its gate; and the
-/// library's own.
-const fn answer_files(spaces: usize) -> usize {
-	6 * spaces + 8
-}
-
-/// How many files the syncs answered in the process may hold open at once: half of what
-/// the process may open, as the system says, which leaves the rest to the holder's own
-/// work and the program's; no limit where the system says none.
-fn files_for_answers() -> Option<usize> {
-	#[cfg(unix)]
-	return rustix::process::getrlimit(rustix::process::Resource::Nofile)
-		.current
-		.and_then(|most| usize::try_from(most).ok())
-		.map(|most| most / 2);
-	#[cfg(not(unix))]
-	return None;
-}
-
-/// The files that a sync answered holds open, by estimate, counted until it ends.
-struct FilesTaken(usize);
-
-impl FilesTaken {
-	/// Takes `files` for a sync to answer, if the process has as many to spare, or if no
-	/// other sync answered holds any: so one sync is always answered.
-	fn take(files: usize) -> Option<Self> {
-		let Some(most) = files_for_answers() else {
-			return Some(Self(0));
-		};
-		let mut taken = ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner);
-		if *taken > 0 && *taken + files > most {
-			return None;
-		}
-		*taken += files;
-		Some(Self(files))
-	}
-}
-
-impl Drop for FilesTaken {
-	fn drop(&mut self) {
-		*ANSWER_FILES.lock().unwrap_or_else(PoisonError::into_inner) -= self.0;
-	}
-}
 
 /// The sync role of a replica, held: the lock on its `sync.lock`, which the system lets go
 /// of when the program ends, even by a crash.
@@ -1888,8 +1834,9 @@ pub struct Until {
 	/// their next message, as its endpoint closes their connections. Stopped before, it
 	/// lets go so too.
 	pub end: Instant,
-	/// How long it waits for another replica, if it finds none and reaches no mailbox: it
-	/// lets go then, once it tried each mailbox, and each replica that states addresses.
+	/// How long it waits for another replica from when its endpoint started, if it finds none
+	/// and reaches no mailbox: it lets go then, once it tried each mailbox, and each replica
+	/// that states addresses.
 	pub alone: Duration,
 	/// How long it waits, once it synced with each replica it found, and tried those that
 	/// state addresses and its mailboxes, for another to appear or a change to come: it
@@ -2058,9 +2005,9 @@ type PassSynced = (Vec<SyncedWith>, Result<Vec<MailboxSyncedWith>, NodeError>);
 
 enum Finished {
 	/// What was answered, or `None` if answering panicked; how many changes the replica kept
-	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and the
-	/// endpoint that called.
-	Answered(Option<Box<Answered>>, Option<usize>, [u8; 32]),
+	/// as the sync began, or `None` for an exchange of blobs, which counts as no sync; and who
+	/// called.
+	Answered(Option<Box<Answered>>, Option<usize>, Caller),
 	/// The syncs with the replicas it connected to, then with the mailboxes, or why none
 	/// could start, and the asks they answer.
 	Synced(Result<PassSynced, NodeError>, usize, Vec<i64>),
@@ -2334,7 +2281,7 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 	};
 	let endpoint = connection.peer();
 	match state.admit(&connection) {
-		Ok(files) => {
+		Ok((caller, files)) => {
 			state.running += 1;
 			let finished = finished.clone();
 			// The blobs that a sync left apart move after it, while changes may come here: the
@@ -2347,7 +2294,7 @@ fn answer_next<'scope, 'env, R: CryptoRng + Send + 'static>(
 				.ok()
 				.map(Box::new);
 				drop(files);
-				let _ = finished.send(Finished::Answered(answered, kept, endpoint));
+				let _ = finished.send(Finished::Answered(answered, kept, caller));
 			});
 		}
 		Err((reason, error)) => {
@@ -2652,13 +2599,10 @@ struct State {
 	repair_waits: BTreeSet<Option<SpaceId>>,
 	/// Who may call the endpoint to sync, as the library last said.
 	callers: Callers,
-	/// How many syncs that other replicas started it answers, in all and by endpoint.
-	answers: usize,
-	answers_by: BTreeMap<[u8; 32], usize>,
+	/// The syncs that other replicas started which it answers.
+	answers: Answers,
 	/// How its endpoint stands with the relay that the replica states.
 	relay: RelayWatch,
-	/// When it took the role.
-	began: Instant,
 	/// The replicas, by endpoint, that a sync with ended since it took the role, whatever
 	/// it did, but for those not reached at the addresses that they state.
 	tried: BTreeSet<[u8; 32]>,
@@ -2932,10 +2876,8 @@ impl Holding<'_> {
 			backups_present: BTreeSet::new(),
 			repair_at: Instant::now(),
 			repair_waits: BTreeSet::new(),
-			answers: 0,
-			answers_by: BTreeMap::new(),
+			answers: Answers::default(),
 			relay: RelayWatch::default(),
-			began: Instant::now(),
 			tried: BTreeSet::new(),
 			reached: None,
 			last: Instant::now(),
@@ -3033,11 +2975,13 @@ impl State {
 		if now >= until.end {
 			return Some(HeldUntil::Ended);
 		}
+		// It looked for nobody before its endpoint started, which may take long on a phone.
+		let taken = self.holder.taken?;
 		if !self.idle() || self.connecting || !self.asks.is_empty() || self.holder.awaits() {
 			return None;
 		}
 		if self.holder.present.is_empty() && self.reached.is_none() {
-			return (now >= self.began + until.alone).then_some(HeldUntil::Alone);
+			return (now >= taken + until.alone).then_some(HeldUntil::Alone);
 		}
 		// One that appeared is connected to after its wait, and a change that came is
 		// passed on once the changes are quiet.
@@ -3249,56 +3193,48 @@ impl State {
 	fn refresh_callers(&mut self) {
 		self.callers = self.watch.callers();
 		if let Some(network) = &self.network {
-			network.know(self.callers.endpoints().clone());
+			network.know(self.callers.endpoints());
 		}
 	}
 
 	/// Whether to answer a connection that another endpoint opened, before the library is
 	/// opened for it: one to sync from a replica that a space held here lists, as its
 	/// endpoint or the key that its hello proves says, or from a new device that a recovery
-	/// code introduces; while fewer than [`MOST_ANSWERS`] syncs that others started run,
-	/// fewer than [`MOST_ANSWERS_EACH`] from its endpoint, and the process has files to
-	/// spare. If it does, the files that the sync takes, until it ends; if not, what to tell
-	/// the other side, and why.
-	fn admit(&mut self, connection: &Connection) -> Result<FilesTaken, (Reason, NodeError)> {
+	/// code introduces; while there is a place for it among the [`Answers`], and the process
+	/// has files to spare. If it does, whom it counts the sync for and the files that the sync
+	/// takes, until it ends; if not, what to tell the other side, and why.
+	fn admit(
+		&mut self,
+		connection: &Connection,
+	) -> Result<(Caller, FilesTaken), (Reason, NodeError)> {
 		// A sync, or the blobs that a sync left apart, which counts as one.
 		if !matches!(connection.protocol(), Protocol::Sync | Protocol::Blob) {
 			return Err((Reason::Busy, NodeError::Sync(SyncError::NotAReplica)));
 		}
-		let endpoint = connection.peer();
-		if !self.callers.knows_endpoint(&endpoint) {
-			let hello = connection
-				.first_message()
-				.map(|first| nibkeep_sync::hello_of(first, connection));
-			match hello {
-				Some(Ok((key, listings))) if self.callers.admits(&key, &listings) => {}
-				Some(Err(error)) => return Err((Reason::Refused, NodeError::Sync(error))),
-				_ => return Err((Reason::Refused, NodeError::Sync(SyncError::NotAReplica))),
-			}
+		let mut callers = self.callers.at_endpoint(&connection.peer()).to_vec();
+		if callers.is_empty() {
+			let refused = |error| (Reason::Refused, NodeError::Sync(error));
+			let first = connection.first_message();
+			let first = first.ok_or_else(|| refused(SyncError::NotAReplica))?;
+			let (key, listings) = nibkeep_sync::hello_of(first, connection).map_err(refused)?;
+			let caller = self.callers.admits(&key, &listings);
+			callers.push(caller.ok_or_else(|| refused(SyncError::NotAReplica))?);
 		}
-		let each = self.answers_by.get(&endpoint).copied().unwrap_or(0);
-		let files = (self.answers < MOST_ANSWERS && each < MOST_ANSWERS_EACH)
-			.then(|| FilesTaken::take(answer_files(self.callers.spaces())))
-			.flatten()
-			.ok_or((Reason::Busy, NodeError::TooManySyncs))?;
-		self.answers += 1;
-		*self.answers_by.entry(endpoint).or_default() += 1;
-		Ok(files)
+		let busy = (Reason::Busy, NodeError::TooManySyncs);
+		let has_place = |caller: &Caller| self.answers.has_place(caller);
+		let Some(caller) = callers.into_iter().find(has_place) else {
+			return Err(busy);
+		};
+		let files = FilesTaken::take(self.callers.spaces(), caller.is_own).ok_or(busy)?;
+		self.answers.begin(caller);
+		Ok((caller, files))
 	}
 
 	/// Notes what a sync that ended no longer holds, before what may fail: an answer's
 	/// place, or the connecting and the asks it answers.
 	fn no_longer_waits(&mut self, ended: &Finished) {
 		match ended {
-			Finished::Answered(_, _, endpoint) => {
-				self.answers -= 1;
-				if let Some(each) = self.answers_by.get_mut(endpoint) {
-					*each -= 1;
-					if *each == 0 {
-						self.answers_by.remove(endpoint);
-					}
-				}
-			}
+			Finished::Answered(_, _, caller) => self.answers.end(caller),
 			Finished::Synced(_, _, asked) => {
 				self.connecting = false;
 				for ask in asked {
@@ -3851,6 +3787,69 @@ mod tests {
 
 	use super::*;
 	use crate::{NewLibrary, NewProtection};
+
+	/// Every history of five looks at what is asked of a file, a moment or about 30 days apart,
+	/// where any of them may find another number of copies, fewer in one way and more in another
+	/// too.
+	#[test]
+	fn no_copy_goes_by_fewer_needs_before_they_stood_for_30_days() {
+		const WINDOW: u64 = 30;
+		const LOOKS: u32 = 5;
+		let usual = Needs::FALLBACK;
+		let asked = [
+			None,
+			Some(Needs::CRITICAL),
+			Some(Needs {
+				copies: 2,
+				away: 2,
+				..usual
+			}),
+			Some(Needs {
+				copies: 1,
+				away: 0,
+				..usual
+			}),
+		];
+		let gaps = [1, WINDOW - 1, WINDOW, WINDOW + 1];
+		let ways = asked.len() * gaps.len();
+		for history in 0..ways.pow(LOOKS) {
+			let mut row = NeedsRow::default();
+			let mut at = 1_000;
+			// What each look found, and until when it is known to have been asked: what was
+			// usual before the first.
+			let mut found = vec![(usual, u64::MAX)];
+			let mut of_look = history;
+			for _ in 0..LOOKS {
+				let way = of_look % ways;
+				of_look /= ways;
+				at += gaps[way % gaps.len()];
+				let now = asked[way / gaps.len()];
+				row = row.after(now, Some(usual), (at, WINDOW));
+				let now = now.unwrap_or(usual);
+				let holds = (row.before).map_or(now, |(before, _)| now.strictest(before));
+				if let Some((_, until)) = found.last_mut() {
+					*until = at;
+				}
+				let of_late = (found.iter())
+					.filter(|(needs, until)| *needs != now && until + WINDOW > at)
+					.fold(now, |all, (needs, _)| all.strictest(*needs));
+				assert_eq!(
+					holds.strictest(of_late),
+					holds,
+					"{history}: too few at {at}"
+				);
+				// Nor does it ask for more than was ever asked, or once all has long been so.
+				let ever = (found.iter()).fold(now, |all, (needs, _)| all.strictest(*needs));
+				assert_eq!(holds.strictest(ever), ever, "{history}: too many at {at}");
+				let stood = (found.iter().rev()).take_while(|(needs, _)| *needs == now);
+				let changed = found.iter().rev().nth(stood.count());
+				if changed.is_none_or(|(_, until)| until + WINDOW <= at) {
+					assert_eq!(holds, now, "{history}: more than is asked at {at}");
+				}
+				found.push((now, u64::MAX));
+			}
+		}
+	}
 
 	/// A directory that goes when the test ends, also when it fails.
 	struct Removed(PathBuf);

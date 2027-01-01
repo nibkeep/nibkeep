@@ -1,2 +1,15 @@
 # Names that documentation may write without backticks; ".." keeps the defaults.
 doc-valid-idents = ["LazyFS", "MusicBrainz", "NibKeep", "OneDrive", "SigV4", "ETag", "ETags", ".."]
+
+# Calls that only one checked function makes, as each other place that made one forgot a check.
+# A place that may make one says why, with `#[expect(clippy::disallowed_methods, reason = "…")]`.
+# Tests may make them all: their programs and the crates for tests allow it as a whole.
+disallowed-methods = [
+	{ path = "std::process::Command::new", reason = "a bare name may start a program from the current folder: name it by its full path, or find it with a function that checks" },
+	{ path = "std::fs::write", reason = "it follows a link, and a crash leaves half a file: write a new file beside it and rename it" },
+	{ path = "std::fs::File::create", reason = "it follows a link, and a crash leaves half a file: make a new file with `File::create_new` and rename it" },
+]
+disallowed-macros = [
+	{ path = "std::eprintln", reason = "control characters in a name or an error reach the terminal: print through a function that escapes them" },
+	{ path = "std::eprint", reason = "control characters in a name or an error reach the terminal: print through a function that escapes them" },
+]

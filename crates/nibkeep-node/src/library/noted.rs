@@ -12,7 +12,7 @@
 //! [specification: storage]: https://github.com/nibkeep/nibkeep/blob/main/docs/spec/storage.md#15-places
 
 use std::collections::BTreeSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::storage::Statements as _;
@@ -36,6 +36,30 @@ pub(super) struct PlainFile<'a> {
 	pub(super) content: Option<Hash>,
 	pub(super) size: Option<u64>,
 	pub(super) modified: Option<&'a Value>,
+}
+
+/// The path of a plain file on some device, as a record says it. Whoever may write in the space
+/// may have written the record, whatever device it names, so such a path opens nothing: it is
+/// compared and shown. A path to open is a [`PathBuf`], which [`Library::has_found`],
+/// [`Library::has_found_at`], [`Library::found_here`] and [`Library::has_written`] give for a
+/// file that this replica noted itself.
+#[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct SaidPath(String);
+
+impl SaidPath {
+	pub(crate) fn new(path: &str) -> Self {
+		Self(path.to_owned())
+	}
+
+	/// The path as it is written, to compare or show.
+	pub(crate) fn as_text(&self) -> &str {
+		&self.0
+	}
+
+	/// Whether it is in `folder`, by the names in both.
+	pub(crate) fn is_in(&self, folder: &str) -> bool {
+		Path::new(&self.0).starts_with(folder)
+	}
 }
 
 /// What this replica did with a plain file: apart, as it may delete a copy that it wrote, and
@@ -237,7 +261,7 @@ impl Library {
 			let Some(path) = path.value.as_text() else {
 				return Ok(false);
 			};
-			if !self.has_found_at(space, record, path)? {
+			if self.has_found_at(space, record, path)?.is_none() {
 				return Ok(false);
 			}
 		}
@@ -254,19 +278,25 @@ impl Library {
 		self.note(&file.as_written())
 	}
 
-	/// Whether this device found a file as an origin of a space says.
-	pub(super) fn has_found(&self, space: SpaceId, file: PlainFile<'_>) -> Result<bool, NodeError> {
+	/// The path of a file that an origin of a space says was found on this device, if this
+	/// replica found it there as the origin says.
+	pub(super) fn has_found(
+		&self,
+		space: SpaceId,
+		file: PlainFile<'_>,
+	) -> Result<Option<PathBuf>, NodeError> {
 		self.list_plain_files(space, Did::Found)?;
-		self.is_noted(file.noted(Did::Found))
+		let is_noted = self.is_noted(file.noted(Did::Found))?;
+		Ok(is_noted.then(|| PathBuf::from(file.path)))
 	}
 
-	/// Whether this device wrote a copy as a checkout of a space says, and how much of what that
-	/// says it noted; `None` if it wrote none such.
+	/// The path of a copy that a checkout of a space says this device wrote, and how much of what
+	/// the checkout says this replica noted; `None` if it wrote none such.
 	pub(super) fn has_written(
 		&self,
 		space: SpaceId,
 		file: PlainFile<'_>,
-	) -> Result<Option<Written>, NodeError> {
+	) -> Result<Option<(PathBuf, Written)>, NodeError> {
 		self.list_plain_files(space, Did::Wrote)?;
 		let untimed = PlainFile {
 			size: None,
@@ -277,20 +307,22 @@ impl Library {
 			return Ok(None);
 		}
 		let is_whole = self.is_noted(file.noted(Did::Wrote))?;
-		Ok(Some(if is_whole {
+		let written = if is_whole {
 			Written::Whole
 		} else {
 			Written::Untimed
-		}))
+		};
+		Ok(Some((PathBuf::from(file.path), written)))
 	}
 
-	/// Whether this device found a file where the origin `origin` of a space says, at `path`.
+	/// The path `path`, if this device found a file there, as the origin `origin` of a space
+	/// says.
 	pub(super) fn has_found_at(
 		&self,
 		space: SpaceId,
 		origin: EntityId,
 		path: &str,
-	) -> Result<bool, NodeError> {
+	) -> Result<Option<PathBuf>, NodeError> {
 		let said = self.said_of(space, origin)?;
 		self.has_found(
 			space,
@@ -313,8 +345,8 @@ impl Library {
 		let state = self.space(space)?.stored.log().state();
 		let mut places = Vec::new();
 		for (origin, device, path) in policies::origins_of(state, file)? {
-			if device == self.info.device && self.has_found_at(space, origin, &path)? {
-				places.push(PathBuf::from(path));
+			if device == self.info.device {
+				places.extend(self.has_found_at(space, origin, path.as_text())?);
 			}
 		}
 		Ok(places)

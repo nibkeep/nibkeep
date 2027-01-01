@@ -9,15 +9,17 @@ use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use ignore::WalkBuilder;
+use ignore::gitignore::{Gitignore, GitignoreBuilder};
 use nibkeep_base::{Hash, Hasher};
 
 use super::on_demand::{content_away, is_away};
 use super::pace::Turn;
 use super::paths::{is_reserved, is_temporary, relative_aside, relative_path};
+use super::patterns;
 
 /// The name of the files that say what commits leave out.
 pub(crate) const NIBIGNORE: &str = ".nibignore";
@@ -163,10 +165,56 @@ impl Apart {
 	}
 }
 
-/// A walk of the place `root` that never follows a link, and reads no ignore files but
-/// `.nibignore`, if `nibignore`: none of Git's, nor the crate's own `.ignore`, nor the ignore
-/// files of folders above the place.
-fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
+/// What the `.nibignore` files say of the folders that a walk is in, from the place itself
+/// down.
+struct Ignoring(Vec<Gitignore>);
+
+impl Ignoring {
+	/// What a walk of the place `root` begins with.
+	fn new(root: &Path) -> Self {
+		Self(vec![nibignore_of(root)])
+	}
+
+	/// Whether they leave out what is at `entry`, to which the walk comes next: whether the
+	/// last line that names it, of the nearest file with one, does.
+	fn leaves_out(&mut self, entry: &ignore::DirEntry) -> bool {
+		// The place is no folder deep, and holds what is one deep.
+		self.0.truncate(entry.depth());
+		let is_folder = entry.file_type().is_some_and(|kind| kind.is_dir());
+		(self.0.iter().rev())
+			.map(|names| names.matched(entry.path(), is_folder))
+			.find(|said| !said.is_none())
+			.is_some_and(|said| said.is_ignore())
+	}
+
+	/// Takes in what the file in the folder at `entry` says, which the walk goes into.
+	fn enter(&mut self, entry: &ignore::DirEntry) {
+		if entry.file_type().is_some_and(|kind| kind.is_dir()) {
+			self.0.push(nibignore_of(entry.path()));
+		}
+	}
+}
+
+/// What the `.nibignore` file in a folder names: nothing where it has none that reads.
+fn nibignore_of(folder: &Path) -> Gitignore {
+	let path = folder.join(NIBIGNORE);
+	// Not what waits for another program to write it, such as a pipe.
+	if !fs::metadata(&path).is_ok_and(|metadata| metadata.is_file()) {
+		return Gitignore::empty();
+	}
+	let bytes = fs::read(&path).unwrap_or_default();
+	let mut names = GitignoreBuilder::new(folder);
+	// As Git compares names where it makes a repository on these systems.
+	let _ = names.case_insensitive(cfg!(any(windows, target_os = "macos")));
+	for line in patterns::lines(&String::from_utf8_lossy(&bytes)) {
+		patterns::add(&mut names, line);
+	}
+	names.build().unwrap_or_else(|_| Gitignore::empty())
+}
+
+/// A walk of the place `root` that never follows a link, and reads no ignore files: none of
+/// Git's, nor the crate's own `.ignore`, nor those of folders above the place.
+fn walker(root: &Path) -> WalkBuilder {
 	let mut walker = WalkBuilder::new(root);
 	walker
 		.standard_filters(false)
@@ -178,9 +226,6 @@ fn walker(root: &Path, nibignore: bool) -> WalkBuilder {
 		.git_exclude(false)
 		.require_git(false)
 		.follow_links(false);
-	if nibignore {
-		walker.add_custom_ignore_filename(NIBIGNORE);
-	}
 	walker
 }
 
@@ -213,9 +258,18 @@ fn walk_looking(
 	let filter = Apart::new(root, left_out, apart);
 	let met = Arc::new(std::sync::Mutex::new(Met::default()));
 	let filter_met = Arc::clone(&met);
-	let entries = walker(root, true)
+	let ignoring = std::sync::Mutex::new(Ignoring::new(root));
+	let entries = walker(root)
 		.filter_entry(move |entry| {
-			entry.depth() == 0 || !filter.leaves_out(entry, Some(&filter_met))
+			if entry.depth() == 0 {
+				return true;
+			}
+			let mut ignoring = ignoring.lock().unwrap_or_else(PoisonError::into_inner);
+			let stays = !ignoring.leaves_out(entry) && !filter.leaves_out(entry, Some(&filter_met));
+			if stays {
+				ignoring.enter(entry);
+			}
+			stays
 		})
 		.build();
 	let mut walked = Walked::default();
@@ -289,7 +343,7 @@ pub(crate) fn ignored(
 	let entered = Arc::new(folders.clone());
 	let ignored = Arc::new(std::sync::Mutex::new(Vec::new()));
 	let filter_ignored = Arc::clone(&ignored);
-	let entries = walker(root, false)
+	let entries = walker(root)
 		.filter_entry(move |entry| {
 			if entry.depth() == 0 {
 				return true;

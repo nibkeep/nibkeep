@@ -14,7 +14,7 @@ use nibkeep_governance::{OWNER, SECRET_FIELD, SIGNING_KEY, SPACE};
 use nibkeep_keys::{CompartmentKey, KeyFile, NewProtection, Protection, ReplicaKeys, Unlocker};
 use nibkeep_log::{ChangeId, SpaceKeys};
 use nibkeep_model::schema::{FIELD_DEFINITION, TYPE_DEFINITION};
-use nibkeep_model::storage::{Kept, Overlay};
+use nibkeep_model::storage::{Kept, Overlay, Statements as _};
 use nibkeep_model::{
 	FieldName, Languages, Operation, State, Statement, TypeDef, Types, Value, fields,
 };
@@ -25,7 +25,7 @@ use nibkeep_store::{
 use nibkeep_time::Timestamp;
 
 use crate::engines;
-use crate::info::Info;
+use crate::info::{Info, write_file};
 use crate::library::entities::{referred, user_name};
 use crate::place::{self, PLACE, PlaceFile, Verdict};
 use crate::{MemberRole, NodeError};
@@ -108,6 +108,10 @@ const REPLICAS: &str = "replicas";
 /// How far ahead of this device's clock a change from another replica may be: ten minutes.
 const MAX_DRIFT_MILLIS: u64 = 600_000;
 
+/// How often something is sealed at most, while other programs of the replica end one replica
+/// after another between the choice of a key and its use.
+const SEALING_TRIES: u32 = 4;
+
 /// A library, opened: its replica's keys unlocked, and its spaces open.
 pub struct Library {
 	/// The folder of the library's replica that is here.
@@ -142,13 +146,17 @@ pub struct Library {
 	/// and the list of plain files are closed (technical design: drives without a journal).
 	#[expect(dead_code, reason = "held for what it does as it goes")]
 	pub(crate) in_use: Option<in_use::InUse>,
-	/// The latest wall clock time, in milliseconds, that the library was given: the
-	/// computer's when it opened, and each one that a change or a sync was given since. What a
-	/// claim to the admin role gives now depends on it.
+	/// The last wall clock time, in milliseconds, that the library was given: the
+	/// computer's when it opened, or the one that the last change or sync was given since, so
+	/// that a clock put right counts from then on. What a claim to the admin role gives now
+	/// depends on it. It never dates a change, which has the time that its caller gives.
 	pub(crate) wall: std::cell::Cell<u64>,
 	/// For each space, the state mark and the wall clock at which this replica last brought
 	/// its account of the space up to date ([`accounts`]).
 	pub(crate) accounts_refreshed: std::cell::RefCell<BTreeMap<SpaceId, (StateMark, u64)>>,
+	/// When the key file was written last, and its length, as this library last read it for
+	/// the keys that another program saved there ([`Library::take_saved_keys`]).
+	pub(crate) keys_read: Option<(std::time::SystemTime, u64)>,
 	/// What reads pictures to make thumbnails, if the program brought it
 	/// ([`Library::make_thumbnails_with`]).
 	pub(crate) thumbnailer: Option<std::sync::Arc<dyn thumbnails::Thumbnailer>>,
@@ -160,6 +168,8 @@ pub struct Library {
 	pub(crate) migrations: Vec<nibkeep_model::migration::Migration>,
 	/// Whether it is migrating now, so that the changes it commits do not migrate again.
 	pub(crate) migrating: bool,
+	/// The space that it is giving a new key, so that what it commits for that gives none.
+	pub(crate) giving_key: Option<SpaceId>,
 }
 
 /// The computer's wall clock, in milliseconds since the Unix epoch.
@@ -242,6 +252,13 @@ pub(crate) struct Space {
 	types: Types,
 	/// Whether opening it repaired its log file, which may have lost changes.
 	repaired: bool,
+	/// Whether nobody who was ended holds the key that it writes with; `None` until one was
+	/// chosen, or, where none such is held, until making one was tried
+	/// ([`Library::settle_writing_key`]).
+	safe: Option<bool>,
+	/// How many times its log had been read anew when what the library keeps of the space was
+	/// read from it.
+	read_at: u64,
 }
 
 /// What [`Library::open_spaces`] opens a replica's spaces for.
@@ -427,10 +444,12 @@ impl Library {
 				in_use,
 				wall: std::cell::Cell::new(wall_clock()),
 				accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+				keys_read: None,
 				noting: std::cell::RefCell::default(),
 				acting: None,
 				migrations: nibkeep_std::migrations(),
 				migrating: false,
+				giving_key: None,
 				thumbnailer: None,
 			})
 			.map(|mut library| {
@@ -533,8 +552,7 @@ impl Library {
 	pub fn allow_fat(directory: &Path) -> Result<(), NodeError> {
 		check_local(directory)?;
 		fs::create_dir_all(directory).map_err(NodeError::file(directory))?;
-		let path = directory.join(FAT_ALLOWED);
-		fs::write(&path, b"").map_err(NodeError::file(&path))
+		write_file(&directory.join(FAT_ALLOWED), b"")
 	}
 
 	/// Says that the drive of the library in `directory` was checked, as by `fsck` or
@@ -713,10 +731,12 @@ impl Library {
 			in_use,
 			wall: std::cell::Cell::new(wall_clock()),
 			accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+			keys_read: None,
 			noting: std::cell::RefCell::default(),
 			acting: None,
 			migrations: nibkeep_std::migrations(),
 			migrating: false,
+			giving_key: None,
 			thumbnailer: None,
 		};
 		if repaired {
@@ -738,25 +758,32 @@ impl Library {
 		// Each space follows its groups before it takes or makes a change; one that cannot keeps
 		// the library from opening no more than any unreadable space does, and the next sync
 		// tries again. Then the groups say which first change each space that lacks one takes.
-		let outdated = self.outdated_spaces();
+		let mut outdated = self.outdated_spaces();
+		// One that cannot forget its packs now stays outdated, and the next opening tries again.
+		outdated.retain(|space| {
+			(self.spaces.get_mut(space)).is_some_and(|open| open.stored.forget_packs().is_ok())
+		});
 		for &space in &outdated {
-			self.ready_for_set_aside_purges(
-				space,
-				now,
-				&mut nibkeep_crypto::rand_core::UnwrapErr(getrandom::SysRng),
-			);
+			// It gives no key before it follows the groups, which say who is to have one.
+			if matches!(self.writes_with_a_safe_key(space), Ok(true)) {
+				self.ready_for_set_aside_purges(
+					space,
+					now,
+					&mut nibkeep_crypto::rand_core::UnwrapErr(getrandom::SysRng),
+				);
+			}
 		}
-		let _ = self.follow_all_groups();
+		let _ = self.follow_all_groups(now);
 		// An update may have changed the rules of which changes count: each space that follows
 		// its groups decides by them, whatever keeps another from it.
 		if !outdated.is_empty() {
 			for space in outdated {
-				if self.follow_groups(space).is_ok() {
+				if self.follow_groups(space, now).is_ok() {
 					let _ = self.decide_again(space);
 				}
 			}
 			// What the groups agreed to was decided again too.
-			let _ = self.follow_all_groups();
+			let _ = self.follow_all_groups(now);
 		}
 		let _ = self.expect_roots_from_groups();
 		self.choose_writing_keys()?;
@@ -1206,11 +1233,16 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<Hash, NodeError> {
-		self.importing(space, secret, |target, elsewhere| {
-			let content = (content, secret);
-			let stored = &mut target.stored;
-			stored.import_blob_sharing(&target.keys, content, elsewhere, wall_millis, rng)
-		})
+		self.importing(
+			space,
+			secret,
+			(wall_millis, rng),
+			|target, elsewhere, rng| {
+				let content = (content, secret);
+				let stored = &mut target.stored;
+				stored.import_blob_sharing(&target.keys, content, elsewhere, wall_millis, rng)
+			},
+		)
 	}
 
 	/// Keeps the content of a new version of a file of a space, which comes after `before`, as
@@ -1224,20 +1256,34 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(Hash, u64), NodeError> {
-		self.importing(space, false, |target, elsewhere| {
-			let stored = &mut target.stored;
-			stored.import_version(&target.keys, version, elsewhere, wall_millis, rng)
-		})
+		self.importing(
+			space,
+			false,
+			(wall_millis, rng),
+			|target, elsewhere, rng| {
+				let stored = &mut target.stored;
+				stored.import_version(&target.keys, version, elsewhere, wall_millis, rng)
+			},
+		)
 	}
 
 	/// Runs `import`, which seals content for a space with a secret key if `secret` says so,
-	/// with what finds the copies with keys of that kind that the replica's other spaces hold.
-	fn importing<T>(
+	/// with what finds the copies with keys of that kind that the replica's other spaces hold,
+	/// once the space writes with a key that fits what other programs wrote too
+	/// ([`Library::settle_writing_key`]).
+	fn importing<T, R: CryptoRng>(
 		&mut self,
 		space: SpaceId,
 		secret: bool,
-		import: impl FnOnce(&mut Space, &dyn Fn(&Hash) -> Vec<(Hash, Key)>) -> Result<T, StoreError>,
+		(wall_millis, rng): (u64, &mut R),
+		import: impl FnOnce(
+			&mut Space,
+			&dyn Fn(&Hash) -> Vec<(Hash, Key)>,
+			&mut R,
+		) -> Result<T, StoreError>,
 	) -> Result<T, NodeError> {
+		self.catch_up_space(space)?;
+		self.settle_writing_key(space, wall_millis, rng)?;
 		// Only with another space is there a copy to take up.
 		let shares = self.spaces.len() > 1 && !self.is_ai_agent()?;
 		let mut target = self
@@ -1252,7 +1298,7 @@ impl Library {
 				Vec::new()
 			}
 		};
-		let imported = import(&mut target, &elsewhere);
+		let imported = import(&mut target, &elsewhere, rng);
 		self.spaces.insert(space, target);
 		Ok(imported?)
 	}
@@ -1357,13 +1403,10 @@ impl Library {
 			.spaces
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
-		let reloads = open.stored.reloads();
 		open.stored.begin_batch(&open.keys)?;
 		// The batch began on what others wrote, as it caught up: the changes in it are made
 		// with the space's types as they are now.
-		if open.stored.reloads() != reloads
-			&& let Err(error) = self.read_again(space)
-		{
+		if let Err(error) = self.read_if_behind(space) {
 			if let Some(open) = self.spaces.get_mut(&space) {
 				open.stored.abandon_batch();
 			}
@@ -1461,7 +1504,7 @@ impl Library {
 	/// The role that this replica's user has in a space now, which says what they may do
 	/// there, as an app shows it: admin in the personal space; in a shared space, the role
 	/// that its counting governing changes give this replica, through its member directly or
-	/// through groups, or admin by a claim of theirs that took effect by the latest wall clock
+	/// through groups, or admin by a claim of theirs that took effect by the last wall clock
 	/// time the library was given; none while this replica is not listed there or holds
 	/// nothing of the space yet, and once it is revoked, or its member left or was removed.
 	///
@@ -1504,10 +1547,22 @@ impl Library {
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		open.read_types(&self.code_types)?;
+		open.read_at = open.stored.reloads();
 		if space == self.info.personal {
 			self.refresh_languages()?;
 		}
 		Ok(())
+	}
+
+	/// Reads again what the library keeps of a space in memory if the space's log was read anew
+	/// since, as with what another program wrote. Returns whether it was.
+	fn read_if_behind(&mut self, space: SpaceId) -> Result<bool, NodeError> {
+		let open = self.space(space)?;
+		let behind = open.stored.reloads() != open.read_at;
+		if behind {
+			self.read_again(space)?;
+		}
+		Ok(behind)
 	}
 
 	/// The folder of the library's replica.
@@ -1570,13 +1625,25 @@ impl Library {
 
 	/// Catches up with what others wrote to a space, as [`Library::catch_up`] does.
 	fn catch_up_space(&mut self, space: SpaceId) -> Result<bool, NodeError> {
+		let mut given = self.take_saved_keys();
 		let open = self
 			.spaces
 			.get_mut(&space)
 			.ok_or(NodeError::NoSpace(space))?;
 		let caught_up = open.stored.catch_up(&open.keys)?;
-		if caught_up {
-			self.read_again(space)?;
+		// The other saves a key before the change that gives it out, so that what this one reads
+		// may be under a key that was saved since it looked.
+		if caught_up && self.take_saved_keys() {
+			given = true;
+			let open = self
+				.spaces
+				.get_mut(&space)
+				.ok_or(NodeError::NoSpace(space))?;
+			open.stored.open_changes(&open.keys)?;
+		}
+		self.read_if_behind(space)?;
+		if given {
+			self.choose_writing_keys()?;
 		}
 		Ok(caught_up)
 	}
@@ -1593,6 +1660,43 @@ impl Library {
 		&mut self,
 		space: SpaceId,
 		operations: Vec<Operation>,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		self.commit_after(space, (operations, None), wall_millis, rng)
+	}
+
+	/// Gives a new key of a space, or of its secrets, to those who remain there, as
+	/// [`Library::commit`] commits any change. `operations` lists who gets the key, among those
+	/// whom the space has not ended as this replica knows it then, and is asked again where
+	/// another program of it ended one meanwhile: the log refuses the change that would give the
+	/// key to that one too ([`SpaceKeys::to_govern`]), and nothing of it is saved.
+	pub(crate) fn commit_new_key<R: CryptoRng>(
+		&mut self,
+		space: SpaceId,
+		(wall_millis, rng): (u64, &mut R),
+		mut operations: impl FnMut(&Self, &mut R) -> Result<Vec<Operation>, NodeError>,
+	) -> Result<(), NodeError> {
+		let mut tries = 0;
+		loop {
+			tries += 1;
+			self.catch_up_space(space)?;
+			let open = self.space(space)?;
+			let ends = open.stored.log().ends(&open.keys)?;
+			let giving = operations(self, rng)?;
+			match self.commit_after(space, (giving, Some(&ends)), wall_millis, rng) {
+				Err(error) if error.is_outdated_key() && tries < SEALING_TRIES => {}
+				given => return given,
+			}
+		}
+	}
+
+	/// Commits a change as [`Library::commit`] does, whose governing operations, where `ends`
+	/// are given, are refused once the space knows of other ends.
+	fn commit_after(
+		&mut self,
+		space: SpaceId,
+		(operations, ends): (Vec<Operation>, Option<&BTreeSet<ChangeId>>),
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
@@ -1615,33 +1719,21 @@ impl Library {
 		if self.is_ai_agent()? {
 			self.check_ai_agents_operations(space, &operations)?;
 		}
-		let log = self.space(space)?.stored.log();
-		let mut governs = false;
-		for operation in &operations {
-			governs = governs || log.governs(operation)?;
-		}
-		if governs {
+		let (governing, ordinary) = self.space(space)?.parted(operations)?;
+		if !governing.is_empty() {
 			self.ready_for_set_aside_purges(space, wall_millis, rng);
+			let (open, signing, _) = self.open_to_sign(space)?;
+			open.commit_governing(signing, (governing, ends), (wall_millis, rng))?;
 		}
-		let open = self
-			.spaces
-			.get_mut(&space)
-			.ok_or(NodeError::NoSpace(space))?;
-		let reloads = open.stored.reloads();
-		open.commit(
-			self.acting
-				.as_ref()
-				.map_or(&self.replica.signing, |acting| &acting.signing),
-			&self.code_types,
-			operations,
-			wall_millis,
-			rng,
-		)?;
+		if !ordinary.is_empty() {
+			self.sealing(space, (wall_millis, rng), |library, rng| {
+				let (open, signing, code_types) = library.open_to_sign(space)?;
+				open.commit_changes(signing, code_types, ordinary.clone(), (wall_millis, rng))
+			})?;
+		}
 		// The change is saved by now. Reading the lists again fails only when the storage
 		// does, which is reported all the same.
-		if open.stored.reloads() != reloads {
-			self.read_again(space)?;
-		} else if touched {
+		if !self.read_if_behind(space)? && touched {
 			self.refresh_languages()?;
 		}
 		// A change to a group takes effect in the spaces it is in at their anchors; the next
@@ -1652,6 +1744,41 @@ impl Library {
 		// What the write left in a type's old shape moves to its newer one.
 		self.migrate_quietly(space, wall_millis, rng);
 		Ok(())
+	}
+
+	/// A space, to write to, with the key that signs what is written there now, and the types
+	/// in code.
+	fn open_to_sign(
+		&mut self,
+		space: SpaceId,
+	) -> Result<(&mut Space, &SigningKey, &Types), NodeError> {
+		let signing =
+			(self.acting.as_ref()).map_or(&self.replica.signing, |acting| &acting.signing);
+		let open = (self.spaces.get_mut(&space)).ok_or(NodeError::NoSpace(space))?;
+		Ok((open, signing, &self.code_types))
+	}
+
+	/// Runs `seal`, which seals something with the space's key, once the space writes with one
+	/// that fits what it knows ([`Library::settle_writing_key`]); and again where another
+	/// program ended a replica in between, as the log then refuses the key before anything is
+	/// saved.
+	pub(crate) fn sealing<T, R: CryptoRng>(
+		&mut self,
+		space: SpaceId,
+		(wall_millis, rng): (u64, &mut R),
+		mut seal: impl FnMut(&mut Self, &mut R) -> Result<T, NodeError>,
+	) -> Result<T, NodeError> {
+		let mut tries = 0;
+		loop {
+			tries += 1;
+			self.settle_writing_key(space, wall_millis, rng)?;
+			match seal(self, rng) {
+				Err(error) if error.is_outdated_key() && tries < SEALING_TRIES => {
+					self.catch_up_space(space)?;
+				}
+				sealed => return sealed,
+			}
+		}
 	}
 
 	/// Refuses, on an AI agent's replica, operations that every replica would set aside, as
@@ -1717,11 +1844,13 @@ impl Library {
 					));
 				}
 			};
-			for id in taken {
-				if let Some(statement) = state.statement(*id)?
-					&& (!fields::ai_agent_may_take_away(&statement) || kept(statement.entity)?)
-				{
-					return Err(NodeError::AiAgentMayNot(RECORDS));
+			for &id in taken {
+				for id in state.storage().going_by(id)? {
+					if let Some(statement) = state.statement(id)?
+						&& (!fields::ai_agent_may_take_away(&statement) || kept(statement.entity)?)
+					{
+						return Err(NodeError::AiAgentMayNot(RECORDS));
+					}
 				}
 			}
 		}
@@ -1730,9 +1859,9 @@ impl Library {
 }
 
 impl Library {
-	/// Notes a wall clock time that the library was given, if it is the latest.
+	/// Notes a wall clock time that the library was given.
 	pub(crate) fn observe_wall(&self, wall_millis: u64) {
-		self.wall.set(self.wall.get().max(wall_millis));
+		self.wall.set(wall_millis);
 	}
 }
 
@@ -2012,12 +2141,16 @@ impl Space {
 		};
 		// Every space of a library is founded by a change that says who may write to it.
 		stored.expect_governed();
+		let mut keys = keys;
+		keys.choose(BTreeSet::new());
 		let mut space = Self {
+			read_at: stored.reloads(),
 			stored,
 			keys,
 			group: std::cell::Cell::new(None),
 			types: Types::new(),
 			repaired,
+			safe: None,
 		};
 		space.read_types(code_types)?;
 		Ok(space)
@@ -2040,29 +2173,60 @@ impl Space {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		// Each operation changes only the entity it names.
+		let (governing, ordinary) = self.parted(operations)?;
+		if !governing.is_empty() {
+			self.commit_governing(signing, (governing, None), (wall_millis, rng))?;
+		}
+		if !ordinary.is_empty() {
+			self.commit_changes(signing, code_types, ordinary, (wall_millis, rng))?;
+		}
+		Ok(())
+	}
+
+	/// What a writer asked for, as [`Space::commit`] takes it: what governs the space, which
+	/// makes a change of its own, before the rest, and the rest. Each operation changes only the
+	/// entity it names. Content that is to be sealed for the secrets and is not is refused here,
+	/// before anything is committed, as far as the fields secret now tell.
+	fn parted(
+		&self,
+		operations: Vec<Operation>,
+	) -> Result<(Vec<Operation>, Vec<Operation>), NodeError> {
 		let operations = self.scoped(operations)?;
-		// Before anything is committed, as far as the fields secret now tell.
 		self.check_sealed_for_secrets(&operations)?;
-		// What governs the space makes a change of its own, before the rest.
-		let mut governing = Vec::new();
-		let mut operations_left = Vec::new();
+		let log = self.stored.log();
+		let (mut governing, mut ordinary) = (Vec::new(), Vec::new());
 		for operation in operations {
-			if self.stored.log().governs(&operation)? {
+			if log.governs(&operation)? {
 				governing.push(operation);
 			} else {
-				operations_left.push(operation);
+				ordinary.push(operation);
 			}
 		}
-		if !governing.is_empty() {
-			// The log wraps a governing change with the space's first key, which every
-			// replica holds, so that every replica reads it.
-			self.stored
-				.commit(signing, &self.keys, governing, wall_millis, rng)?;
-			if operations_left.is_empty() {
-				return Ok(());
-			}
-		}
+		Ok((governing, ordinary))
+	}
+
+	/// Commits what governs the space, as [`Space::commit`] does: the log wraps it with the
+	/// space's first key, which every replica holds, so that every replica reads it. Where
+	/// `ends` are given, it is refused once the space knows of others.
+	fn commit_governing(
+		&mut self,
+		signing: &SigningKey,
+		(governing, ends): (Vec<Operation>, Option<&BTreeSet<ChangeId>>),
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<(), NodeError> {
+		let keys = self.keys.to_govern(ends);
+		(self.stored).commit(signing, &keys, governing, wall_millis, rng)?;
+		Ok(())
+	}
+
+	/// Commits what governs nothing, as [`Space::commit`] does.
+	fn commit_changes(
+		&mut self,
+		signing: &SigningKey,
+		code_types: &Types,
+		operations_left: Vec<Operation>,
+		(wall_millis, rng): (u64, &mut impl CryptoRng),
+	) -> Result<(), NodeError> {
 		// Content that the write's own definitions make secret is refused before any of it is
 		// saved, as each change checks only what the space knows to be secret when it is made.
 		if defines_types(&operations_left) {
@@ -2256,7 +2420,7 @@ impl Space {
 			.collect();
 		let mut state = State::in_storage(Overlay::new(self.stored.log().state().storage()));
 		for operation in operations {
-			state.apply(operation, Timestamp::new(wall_millis, 0))?;
+			state.try_out(operation, Timestamp::new(wall_millis, 0))?;
 			if let Operation::Assert { statement, .. } = operation
 				&& statement.field == fields::TYPE
 				&& statement.value.as_text() == Some(TYPE_DEFINITION.as_str())
@@ -2393,10 +2557,12 @@ impl Space {
 				}
 			}
 			for &id in removed {
-				if let Some(statement) = state.statement(id)?
-					&& defines(statement.entity)?
-				{
-					return Ok(true);
+				for id in state.storage().going_by(id)? {
+					if let Some(statement) = state.statement(id)?
+						&& defines(statement.entity)?
+					{
+						return Ok(true);
+					}
 				}
 			}
 		}

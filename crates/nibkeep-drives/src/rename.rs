@@ -29,7 +29,7 @@ pub fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 
 /// A path in full as `\\?\` spells it, which Windows takes however long, with a NUL at its
 /// end.
-fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
+pub(crate) fn verbatim(path: &Path) -> io::Result<Vec<u16>> {
 	let full = absolute(path)?;
 	let mut name: Vec<u16> = full.as_os_str().encode_wide().collect();
 	if name.contains(&0) {

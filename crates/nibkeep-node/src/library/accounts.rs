@@ -577,6 +577,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
+		self.settle_writing_key(space, wall_millis, rng)?;
 		// A sync with each of several replicas, one after the other, finds the same.
 		let mark = self.state_mark(space)?;
 		if self
@@ -1019,6 +1020,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<usize, NodeError> {
+		self.settle_writing_key(space, wall_millis, rng)?;
 		let author = *self.replica.signing.id().as_bytes();
 		let id = *backup.as_bytes();
 		let open = self.space(space)?;

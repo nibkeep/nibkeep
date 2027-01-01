@@ -10,6 +10,8 @@
 //! The descriptions show what the engine shows. Statements' times and authors join them
 //! with history.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs;

@@ -1,10 +1,12 @@
 //! Edits of entities: values set, added, removed and cleared, deletion and restoring, and
 //! search.
 
-use crate::common::{library, now, this_day, today};
+use crate::common::{forge, library, now, this_day, today};
 use nibkeep_base::{EntityId, StatementId};
-use nibkeep_model::{FieldDef, FieldName, Tag, TypeDef, TypeName, Value, ValueKind, fields};
-use nibkeep_node::{Edit, Library, NodeError};
+use nibkeep_model::{
+	FieldDef, FieldName, Operation, Statement, Tag, TypeDef, TypeName, Value, ValueKind, fields,
+};
+use nibkeep_node::{Edit, Library, NodeError, Unlocker};
 use nibkeep_testkit::TestRng;
 
 const BOOK: TypeName = TypeName::from_static("local.book");
@@ -479,6 +481,50 @@ fn definitions_of_types_are_not_edited_as_entities() {
 		),
 		Err(NodeError::OwnType(_))
 	));
+}
+
+/// An infected device may write a value of another entity under the ID of one of the book's:
+/// each edit of the book still sees what the ones before it did.
+#[test]
+fn edits_made_together_see_each_other_where_a_value_shares_its_id() {
+	let mut rng = TestRng::new("a shared ID edited");
+	let (directory, mut library) = library("a shared ID edited", &mut rng);
+	let personal = library.personal_space();
+	let book =
+		TypeDef::new(BOOK, 1).with_field(name("local.tag"), FieldDef::new(ValueKind::Text).many());
+	(library.define_type(personal, &book, now(), &mut rng)).expect("defines");
+	let mut new_book = |library: &mut Library| {
+		let tags = vec![(name("local.tag"), text("space"))];
+		(library.create_entity(personal, &[BOOK], tags, now(), &mut rng)).expect("creates")
+	};
+	let (one, other) = (new_book(&mut library), new_book(&mut library));
+	let view = library.entity(personal, one, this_day());
+	let shared = view.expect("a space").expect("the book").fields[0].values[0].statement;
+	drop(library);
+	let unlocker = Unlocker::Passphrase("correct horse");
+	let planted = Statement::new(shared, other, name("local.tag"), text("planted"));
+	let operations = vec![Operation::assert(planted)];
+	forge(
+		&directory,
+		&unlocker,
+		(personal, operations),
+		(None, now() + 1_000),
+		&mut rng,
+	);
+	let mut library = Library::open(&directory, &unlocker).expect("opens");
+	assert_eq!(values(&library, other, "local.tag").0.len(), 2);
+
+	let tag = || name("local.tag");
+	for (entity, value) in [(one, "space"), (other, "planted")] {
+		let mut edit = |edits: Vec<Edit>| {
+			library.edit_entity(personal, entity, edits, &today(), now() + 2_000, &mut rng)
+		};
+		let twice = vec![Edit::Remove(tag(), text(value)); 2];
+		assert!(edit(twice).is_err(), "it is removed already");
+		let again = Edit::Set(tag(), vec![text(value)]);
+		edit(vec![Edit::Remove(tag(), text(value)), again]).expect("removes and sets it");
+		assert_eq!(values(&library, entity, "local.tag").0, [text(value)]);
+	}
 }
 
 #[test]

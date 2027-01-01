@@ -229,9 +229,12 @@ fn drafts_go_to_no_mailbox() {
 	devices.status(LAPTOP);
 	let told = |devices: &Devices| {
 		let desk = &devices.libraries[DESK];
-		(desk.saves_on_other_devices(desk.personal_space(), devices.folder))
-			.expect("lists")
-			.len()
+		(desk
+			.saves()
+			.expect("the person's")
+			.on_other_devices(desk.personal_space(), devices.folder))
+		.expect("lists")
+		.len()
 	};
 	for (syncs, comes) in [(false, 0), (true, 1)] {
 		if syncs {
@@ -1400,7 +1403,12 @@ fn a_holder_for_a_while_ends_a_call_to_a_mailbox_at_its_end() {
 	// At the relay's address, nothing answers any more, so that the call waits for seconds.
 	let at: SocketAddr = relay.at().parse().expect("an address");
 	drop(relay);
-	let silent = UdpSocket::bind(at).expect("binds");
+	// The relay's endpoint may close its socket a moment after it is dropped.
+	let mut silent = None;
+	wait_until("the relay's port is free", || {
+		silent = UdpSocket::bind(at).ok();
+		silent.is_some()
+	});
 	let on_desk = Told::default();
 	let time = Duration::from_secs(5);
 	let (why, took) = hold_for_a_while(&devices.desk, Vec::new(), time, &on_desk);
@@ -1419,16 +1427,15 @@ fn a_mailbox_that_does_not_answer_says_that_it_needs_udp() {
 	let mut rng = TestRng::new("a silent mailbox");
 	let mut phone = user_library("Ada", "phone", &mut rng);
 	let relay = TestMailbox::start(&[31; 32]);
-	let (_, link) = mailbox_link(&relay, 31);
-	let at: SocketAddr = relay.at().parse().expect("an address");
-	drop(relay);
+	let (_, mut link) = mailbox_link(&relay, 31);
 	// What a firewall that drops UDP leaves of the relay.
-	let _silent = UdpSocket::bind(at).expect("binds");
+	let silent = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).expect("binds");
+	link.at = silent.local_addr().expect("an address").to_string();
 	let network = phone.network(NetworkOptions::LOCAL).expect("starts");
-	let silent = open_mailbox(&mut phone, &network, &link, DEFAULT_KEPT, &now, &mut rng);
+	let opened = open_mailbox(&mut phone, &network, &link, DEFAULT_KEPT, &now, &mut rng);
 	assert!(
-		matches!(&silent, Err(NodeError::NotReached { why, .. }) if why.contains("UDP")),
-		"{silent:?}"
+		matches!(&opened, Err(NodeError::NotReached { why, .. }) if why.contains("UDP")),
+		"{opened:?}"
 	);
 }
 

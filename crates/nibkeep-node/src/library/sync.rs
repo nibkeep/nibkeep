@@ -643,6 +643,24 @@ impl<'a> Syncing<'a> {
 		Ok(false)
 	}
 
+	/// Whether a peer was in a space through groups alone that are in it no more: it is told so,
+	/// as a member who left is ([`Syncing::ended`]), and what it made there before it knew is
+	/// taken; but not one that the space or a group revoked, which nothing tells of it.
+	fn left_with_its_groups(&self, space: &Space, peer: &ShortKey) -> Result<bool, NodeError> {
+		let log = space.stored.log();
+		if !log.is_removed(peer, &space.keys)? || log.is_revoked(peer, &space.keys)? {
+			return Ok(false);
+		}
+		for (group, _) in log.group_members_of(peer, &space.keys)? {
+			if let Some(open) = self.library.spaces.get(&group)
+				&& open.stored.log().is_revoked(peer, &open.keys)?
+			{
+				return Ok(false);
+			}
+		}
+		Ok(true)
+	}
+
 	/// A sync of `library`, with the wall clock `now`.
 	pub fn new(library: &'a mut Library, now: &'a dyn Fn() -> u64) -> Self {
 		library.observe_wall(now());
@@ -937,14 +955,33 @@ impl Syncing<'_> {
 			return Ok(None);
 		}
 		if parcel.change.kind() == nibkeep_log::Kind::Governing {
-			let going = (&going, Unreadable::LeaveOut);
-			let _ = self.library.give_sources(space, going, now, &mut self.rng);
+			let _ = self.give_sources(space, &going)?;
 			return Ok(None);
 		}
 		let held_back = self.held(space)?;
 		held_back.purges.push(parcel.clone());
 		held_back.going = std::mem::take(&mut held_back.going).and(going);
 		Ok(Some(true))
+	}
+
+	/// Gives the versions of files that lose their source another one, where none came, and
+	/// returns whether they have one now: not on a full disk, nor while this replica has no key
+	/// to seal it with that nobody who was ended holds, some of whom this sync may have ended.
+	fn give_sources(&mut self, space: SpaceId, going: &Going) -> Result<bool, NodeError> {
+		let now = (self.now)();
+		if !self.library.has_to_give(space, going, now)? {
+			return Ok(true);
+		}
+		let safe = self
+			.library
+			.settle_writing_key(space, now, &mut self.rng)
+			.unwrap_or(false);
+		let going = (going, Unreadable::LeaveOut);
+		Ok(safe
+			&& self.has_room(0)?
+			&& (self.library)
+				.give_sources(space, going, now, &mut self.rng)
+				.is_ok())
 	}
 
 	/// The purges of a space that are held back, with those that wait in the records.
@@ -998,6 +1035,8 @@ impl Syncing<'_> {
 		}
 		if !purges.is_empty() {
 			self.take_in_purges(space, &purges)?;
+			// One of them may take a type's definition.
+			self.library.read_again(space)?;
 		}
 		if held.recorded > 0 {
 			let taken: Vec<ChangeId> = (purges.iter().take(held.recorded))
@@ -1011,20 +1050,14 @@ impl Syncing<'_> {
 	}
 
 	/// Takes in purges, once this replica gave the versions of files that lose their source by
-	/// them another one, where none came. One for which it cannot, as the disk is full, comes
-	/// again at the next sync.
+	/// them another one. One for which it cannot comes again at the next sync.
 	fn take_in_purges(&mut self, space: SpaceId, purges: &[Parcel]) -> Result<(), NodeError> {
 		self.library.take_in_packs(space, (u64::MAX, &|| false))?;
 		for parcel in purges {
-			let now = (self.now)();
 			let open = self.library.space(space)?;
 			if let Some(going) = open.stored.going_with(parcel, &open.keys)? {
-				let going = (&going, Unreadable::LeaveOut);
-				if !self.has_room(0)?
-					|| (self.library)
-						.give_sources(space, going, now, &mut self.rng)
-						.is_err()
-				{
+				self.end_batch()?;
+				if !self.give_sources(space, &going)? {
 					self.refused += 1;
 					continue;
 				}
@@ -1273,7 +1306,12 @@ impl Holder for Syncing<'_> {
 				.introduced
 				.as_ref()
 				.is_some_and(|(key, spaces)| *key == peer.id() && spaces.contains(&id));
-			if listed || trusted || introduced || self.through_groups(id, governed, peer)? {
+			if listed
+				|| trusted
+				|| introduced
+				|| (governed && self.left_with_its_groups(space, peer)?)
+				|| self.through_groups(id, governed, peer)?
+			{
 				spaces.push(id);
 			}
 		}
@@ -1377,6 +1415,10 @@ impl Holder for Syncing<'_> {
 		// Drafts that cannot be told now are told by the next sync, as pages of accounts are.
 		if self.tells_drafts_in(space) {
 			let wall = (self.now)();
+			let personal = self.library.info.personal;
+			let _ = self
+				.library
+				.settle_writing_key(personal, wall, &mut self.rng);
 			let _ = self.library.refresh_drafts(wall, &mut self.rng);
 		}
 		// A replica gives an account of a space only once it counts there. Accounts only
@@ -1390,6 +1432,10 @@ impl Holder for Syncing<'_> {
 			let _ = self.library.refresh_account(space, wall, &mut self.rng);
 		}
 		Ok(())
+	}
+
+	fn in_turn(&self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, NodeError> {
+		self.library.groups_first(spaces)
 	}
 
 	fn holdings(&self, space: SpaceId) -> Result<Vec<Holding>, NodeError> {
@@ -1619,6 +1665,36 @@ impl Holder for Syncing<'_> {
 			parcel.recipe = None;
 		}
 		Ok(parcel)
+	}
+
+	/// The purges that this replica sets aside, and what builds on them, go behind the rest.
+	/// What sets a purge aside does not build on it, so the other replica holds that before the
+	/// purge comes, and destroys nothing by it.
+	fn behind(
+		&self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, NodeError> {
+		let log = self.library.space(space)?.stored.log();
+		let mut set_aside = log.set_aside_changes()?;
+		let sent: BTreeSet<&ChangeId> = changes.iter().collect();
+		set_aside.retain(|change| sent.contains(change));
+		let purges = log.purges_among(&set_aside)?;
+		let purges: BTreeSet<ChangeId> = purges.iter().map(Parcel::id).collect();
+		let mut behind = BTreeMap::new();
+		if purges.is_empty() {
+			return Ok(behind);
+		}
+		for id in changes {
+			let change = log.change(*id)?;
+			let parents = change.iter().flat_map(nibkeep_log::Change::parents);
+			let most = parents.filter_map(|parent| behind.get(parent)).max();
+			let far = most.copied().unwrap_or(0) + usize::from(purges.contains(id));
+			if far > 0 {
+				behind.insert(*id, far);
+			}
+		}
+		Ok(behind)
 	}
 
 	fn sends_changes(
@@ -1995,9 +2071,9 @@ impl Holder for Syncing<'_> {
 		self.end_batch()?;
 		self.save_blobs()?;
 		self.save_received_checks();
-		self.take_in_held_back(space, blobs_follow)?;
 		// What came may define types, or change the lists of languages.
 		self.library.read_again(space)?;
+		self.take_in_held_back(space, blobs_follow)?;
 		// Packs that came, or what tells of them, say which recipes this replica needs from
 		// nobody. One that cannot be read back now is by the holder of the sync role.
 		if self.blobs_came.remove(&space) || self.received.contains(&space) {
@@ -2021,7 +2097,14 @@ impl Holder for Syncing<'_> {
 			BTreeSet::new()
 		};
 		let changed = self.received.contains(&space).then_some(space);
-		for of in told.into_iter().chain(changed) {
+		let of: Vec<SpaceId> = told.into_iter().chain(changed).collect();
+		if !of.is_empty() {
+			let (now, personal) = ((self.now)(), self.library.info.personal);
+			let _ = self
+				.library
+				.settle_writing_key(personal, now, &mut self.rng);
+		}
+		for of in of {
 			let _ = self.library.settle_drafts(of, true, &mut self.rng);
 		}
 		// What came in a type's old shape, as from a device with an older program, moves to
@@ -2030,6 +2113,13 @@ impl Holder for Syncing<'_> {
 			let now = (self.now)();
 			self.library.settle_commits(space);
 			self.library.migrate_quietly(space, now, &mut self.rng);
+			// What a space's changes name of a group then takes effect as they come. What keeps
+			// one from it is told as the groups are settled after the sync.
+			if self.library.is_group(space)? {
+				let _ = self.library.follow_in_spaces(space, now);
+				self.ended.borrow_mut().clear();
+				self.plan = None;
+			}
 		}
 		Ok(())
 	}
@@ -2483,10 +2573,12 @@ impl<'a> Joining<'a> {
 					in_use,
 					wall: std::cell::Cell::new(super::wall_clock()),
 					accounts_refreshed: std::cell::RefCell::new(BTreeMap::new()),
+					keys_read: None,
 					noting: std::cell::RefCell::default(),
 					acting: None,
 					migrations: nibkeep_std::migrations(),
 					migrating: false,
+					giving_key: None,
 					thumbnailer: None,
 				};
 				library.refresh_languages()?;

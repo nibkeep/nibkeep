@@ -4,6 +4,7 @@
 //! ([Blobs](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/blob.md)).
 
 use std::collections::BTreeSet;
+use std::num::NonZeroU64;
 
 use nibkeep_base::cbor::{FromCbor, ToCbor, Value};
 use nibkeep_base::{Hash, SpaceId};
@@ -95,7 +96,8 @@ impl BlobMessage {
 						offers
 							.iter()
 							.map(|offer| {
-								let mut items = vec![offer.sealed.to_cbor(), offer.size.to_cbor()];
+								let mut items =
+									vec![offer.sealed.to_cbor(), offer.size.get().to_cbor()];
 								items.extend(offer.kept.map(Value::Bool));
 								Value::Array(items)
 							})
@@ -139,9 +141,9 @@ impl BlobMessage {
 			value => number(value).map(Some),
 		};
 		// A sealed blob holds a tag at least, so none is empty.
-		let whole = |value: &Value| match number(value)? {
-			0 => Err(SyncError::protocol("an offer of an empty blob")),
-			size => Ok(size),
+		let whole = |value: &Value| {
+			NonZeroU64::new(number(value)?)
+				.ok_or_else(|| SyncError::protocol("an offer of an empty blob"))
 		};
 		let at_once = |count: usize| (1..=BLOBS_AT_ONCE).contains(&count);
 		Ok(match (kind, items.as_slice()) {
@@ -277,7 +279,7 @@ fn send_hello(transport: &mut impl Transport, holder: &impl Holder) -> Result<()
 }
 
 /// Waits for the other side's hello, and returns its key if its signature checks.
-fn receive_hello(transport: &mut impl Transport) -> Result<ShortKey, SyncError> {
+pub(crate) fn receive_hello(transport: &mut impl Transport) -> Result<ShortKey, SyncError> {
 	let BlobMessage::Hello(key, signature) = BlobMessage::receive(transport)? else {
 		return Err(SyncError::protocol("expected a hello"));
 	};
@@ -405,14 +407,17 @@ fn offer<T: Transport, S: Side>(
 		if !seen.insert(*sealed) {
 			continue;
 		}
-		let Some((size, _)) = holder.blob(space, sealed)? else {
+		let held = holder.blob(space, sealed)?;
+		let Some(size) = held.and_then(|(size, _)| NonZeroU64::new(size)) else {
 			lacked.push(*sealed);
 			continue;
 		};
 		offers.push(Offered {
 			sealed: *sealed,
 			size,
-			kept: keeps.as_deref_mut().map(|keeps| keeps(space, sealed, size)),
+			kept: keeps
+				.as_deref_mut()
+				.map(|keeps| keeps(space, sealed, size.get())),
 		});
 	}
 	let to_mailbox = keeps.is_some();
@@ -435,7 +440,7 @@ fn offer<T: Transport, S: Side>(
 			let Some(offset) = *offset else {
 				continue;
 			};
-			let (sealed, size) = (offered.sealed, offered.size);
+			let (sealed, size) = (offered.sealed, offered.size.get());
 			if offset > size {
 				return Err(SyncError::protocol("an offset past a blob's end"));
 			}
@@ -507,10 +512,11 @@ fn read<T: Transport, S: Side>(
 			if sealed != read.sealed {
 				return Err(SyncError::protocol("a blob out of turn"));
 			}
-			let Some(size) = size else {
+			// None is empty, so one that is said to be is no blob, and no bytes follow.
+			let Some(size) = size.and_then(NonZeroU64::new) else {
 				continue;
 			};
-			let coming = size.saturating_sub(read.offset);
+			let coming = size.get().saturating_sub(read.offset);
 			let mut incoming = Incoming::new(transport, coming);
 			let offered = Offered {
 				sealed,
@@ -678,7 +684,7 @@ fn take_offers<T: Transport, S: Side>(
 	};
 	offsets.resize(offers.len(), None);
 	for (offset, offer) in offsets.iter_mut().zip(offers) {
-		if offset.is_some_and(|offset| offset > offer.size) {
+		if offset.is_some_and(|offset| offset > offer.size.get()) {
 			*offset = None;
 		}
 	}
@@ -697,10 +703,10 @@ fn take_offers<T: Transport, S: Side>(
 		let Some(came_size) = came_size else {
 			continue;
 		};
-		if came_size != offer.size {
+		if came_size != offer.size.get() {
 			return Err(SyncError::protocol("a blob of another size than offered"));
 		}
-		let coming = offer.size - offset;
+		let coming = offer.size.get() - offset;
 		let mut incoming = Incoming::new(transport, coming);
 		let whole = holder.receive_blob_from(space, offer, offset, &mut incoming);
 		incoming.finish()?;
@@ -727,7 +733,7 @@ mod tests {
 	fn offered(sealed: Hash) -> Offered {
 		Offered {
 			sealed,
-			size: 7,
+			size: NonZeroU64::MIN,
 			kept: None,
 		}
 	}
@@ -760,16 +766,21 @@ mod tests {
 	fn an_offer_of_an_empty_blob_breaks_the_protocol() {
 		// A sealed blob holds a tag at least.
 		let space = SpaceId::from_bytes([1; 16]);
-		for (size, reads) in [(0, false), (1, true)] {
-			for kept in [None, Some(false), Some(true)] {
-				let offer = Offered {
-					sealed: Hash::of(b"sealed"),
-					size,
-					kept,
-				};
-				let encoded = BlobMessage::Offer(space, vec![offer]).encode();
-				assert_eq!(BlobMessage::decode(&encoded).is_ok(), reads, "{size}");
-			}
+		for kept in [None, Some(false), Some(true)] {
+			let mut offer = offered(Hash::of(b"sealed"));
+			offer.kept = kept;
+			let encoded = BlobMessage::Offer(space, vec![offer]).encode();
+			assert!(BlobMessage::decode(&encoded).is_ok());
+			// Its size is 1, which is one byte of the message.
+			let sized = offer.sealed.digest();
+			let at = (encoded.windows(sized.len()))
+				.position(|window| window == sized)
+				.expect("names it")
+				+ sized.len();
+			assert_eq!(encoded[at], 1, "its size");
+			let mut empty = encoded;
+			empty[at] = 0;
+			assert!(BlobMessage::decode(&empty).is_err());
 		}
 	}
 

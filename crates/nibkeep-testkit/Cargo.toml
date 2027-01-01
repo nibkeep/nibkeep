@@ -10,6 +10,7 @@ publish = false
 [dependencies]
 nibkeep-base = { workspace = true }
 nibkeep-crypto = { workspace = true }
+nibkeep-drives = { workspace = true }
 nibkeep-time = { workspace = true }
 blake3 = { workspace = true }
 

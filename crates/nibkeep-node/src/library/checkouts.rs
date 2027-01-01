@@ -1060,14 +1060,14 @@ impl Library {
 			size: said.size,
 			modified: said.modified.as_ref(),
 		};
-		let Some(written) = self.has_written(space, copy)? else {
+		let Some((path, written)) = self.has_written(space, copy)? else {
 			return Ok(None);
 		};
 		let is_whole = written == Written::Whole;
 		Ok(Some(Record {
 			id: checkout,
 			file: state.canonical(file)?,
-			path: PathBuf::from(path),
+			path,
 			content: said.content,
 			size: said.size,
 			modified: said.modified.filter(|_| is_whole),

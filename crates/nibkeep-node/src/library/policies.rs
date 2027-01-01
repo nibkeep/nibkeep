@@ -24,6 +24,7 @@ use super::Library;
 use super::accounts::Copies;
 use super::entities::{PART, by_parts};
 use super::files::{moment, resolved_path};
+use super::noted::SaidPath;
 use crate::NodeError;
 
 /// The type of storage policies.
@@ -325,9 +326,10 @@ impl Conditions {
 				.is_none_or(|field| facts.fields.contains(field))
 			&& self.folder.as_ref().is_none_or(|folder| {
 				!facts.places.is_empty()
-					&& facts.places.iter().all(|(device, path)| {
-						*device == folder.device && Path::new(path).starts_with(&folder.path)
-					})
+					&& facts
+						.places
+						.iter()
+						.all(|(device, path)| *device == folder.device && path.is_in(&folder.path))
 			})
 			&& self.media_type.as_ref().is_none_or(|prefix| {
 				facts
@@ -517,7 +519,7 @@ pub(crate) struct Facts {
 	pub(crate) media_type: Option<String>,
 	pub(crate) size: Option<u64>,
 	/// The places it was found: each device and path.
-	pub(crate) places: Vec<(EntityId, String)>,
+	pub(crate) places: Vec<(EntityId, SaidPath)>,
 }
 
 /// The policies and rules of a space, read once for many choices.
@@ -874,7 +876,7 @@ where
 pub(crate) fn origins_of<S: Statements>(
 	state: &State<S>,
 	file: EntityId,
-) -> Result<Vec<(EntityId, EntityId, String)>, NodeError>
+) -> Result<Vec<(EntityId, EntityId, SaidPath)>, NodeError>
 where
 	NodeError: From<S::Error>,
 {
@@ -896,7 +898,7 @@ where
 		for path in state.current(origin, &PATH)? {
 			if let Some(path) = path.value.as_text() {
 				for device in &devices {
-					found.push((origin, state.canonical(*device)?, path.to_owned()));
+					found.push((origin, state.canonical(*device)?, SaidPath::new(path)));
 				}
 			}
 		}
@@ -1690,22 +1692,23 @@ impl Library {
 					continue;
 				};
 				let noted = super::noted::PlainFile {
-					path: &place.path,
+					path: place.path.as_text(),
 					content: Some(content),
 					size: Some(size),
 					modified: place.modified.as_ref(),
 				};
-				if !self.has_found(space, noted)? {
+				let Some(path) = self.has_found(space, noted)? else {
 					continue;
-				}
-				let untouched = place.holds(Some(content));
+				};
+				let untouched = place.holds(&path, Some(content));
+				let path = path.to_string_lossy().into_owned();
 				found.push(super::checking::PlainPlace {
 					file,
-					path: place.path.clone(),
 					content,
 					untouched,
 					size,
-					seen: super::checking::seen_at(&place.path).filter(|_| untouched),
+					seen: super::checking::seen_at(&path).filter(|_| untouched),
+					path,
 				});
 			}
 		}
@@ -1925,21 +1928,21 @@ fn tally(
 #[derive(Clone, Debug)]
 struct FoundAt {
 	device: EntityId,
-	path: String,
+	path: SaidPath,
 	modified: Option<Value>,
 	content: Option<Hash>,
 	size: Option<u64>,
 }
 
 impl FoundAt {
-	/// Whether the file is there still, unchanged, as the version `content`: with the
-	/// content, size and modification time its origin recorded, as adding a file tells an
-	/// unchanged one.
-	fn holds(&self, content: Option<Hash>) -> bool {
+	/// Whether the file is there still, at `path`, which this replica noted, unchanged, as the
+	/// version `content`: with the content, size and modification time its origin recorded, as
+	/// adding a file tells an unchanged one.
+	fn holds(&self, path: &Path, content: Option<Hash>) -> bool {
 		if self.content.is_none() || self.content != content {
 			return false;
 		}
-		let Ok(metadata) = fs::metadata(&self.path) else {
+		let Ok(metadata) = fs::metadata(path) else {
 			return false;
 		};
 		let modified = metadata.modified().ok().and_then(moment).map(Value::Date);
@@ -2009,9 +2012,9 @@ where
 				};
 				devices.push(device);
 			}
-			let paths: Vec<String> = values(&PATH)?
+			let paths: Vec<SaidPath> = values(&PATH)?
 				.iter()
-				.filter_map(|path| path.as_text().map(str::to_owned))
+				.filter_map(|path| path.as_text().map(SaidPath::new))
 				.collect();
 			for file in values(&ORIGIN_OF)?.iter().filter_map(Value::as_reference) {
 				let found = places.entry(file).or_default();
@@ -2021,7 +2024,7 @@ where
 					if !devices_needed.contains(device) {
 						found.push(FoundAt {
 							device: *device,
-							path: String::new(),
+							path: SaidPath::default(),
 							modified: None,
 							content: None,
 							size: None,
@@ -2146,7 +2149,7 @@ mod tests {
 			fields: [CAMERA_MAKE].into_iter().collect(),
 			media_type: Some("video/mp4".to_owned()),
 			size: Some(100),
-			places: vec![(device, "/home/ada/Downloads/film.mp4".to_owned())],
+			places: vec![(device, SaidPath::new("/home/ada/Downloads/film.mp4"))],
 		};
 		let folder = |path: &str, device: EntityId| Conditions {
 			folder: Some(Folder {
@@ -2169,7 +2172,7 @@ mod tests {
 		let mut elsewhere = facts.clone();
 		elsewhere
 			.places
-			.push((device, "/home/ada/Films/film.mp4".to_owned()));
+			.push((device, SaidPath::new("/home/ada/Films/film.mp4")));
 		assert!(
 			!folder("/home/ada/Downloads", device).hold(&elsewhere),
 			"found elsewhere too"
@@ -2433,7 +2436,8 @@ mod tests {
 					},
 					size: size_of(state, origin).expect("reads"),
 				};
-				in_place |= device == library.info.device && place.holds(content);
+				let path = std::path::PathBuf::from(place.path.as_text());
+				in_place |= device == library.info.device && place.holds(&path, content);
 			}
 			// One device, unmarked: what it holds is on its one disk.
 			let disks = (usize::from(stored || in_place), 0, 0, false);

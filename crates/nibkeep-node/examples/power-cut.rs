@@ -28,6 +28,8 @@
 //! renames and deletes files at once: here a real power cut tests the saving of folders too,
 //! and cuts the desk as well.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 // Shared with the tests.
 #[path = "../tests/common/in_process.rs"]
 mod in_process;

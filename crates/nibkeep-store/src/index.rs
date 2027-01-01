@@ -433,49 +433,37 @@ where
 			} => {
 				let reference = statement.value.as_reference();
 				touched.field(fields, statement.entity, &statement.field, reference);
-				// The state keeps one statement of an ID that was asserted twice: the one it
-				// had, perhaps recorded anew, or this one, which may replace the one indexed,
-				// of another entity or field. The fields of all three are looked at again.
-				if let Some(kept) = state.storage().about(statement.id)? {
-					touched.statement(fields, &kept);
-				}
-				if let Some(indexed) = take_out(postings, statement.id)? {
+				// The state keeps one statement of an entity of an ID that was asserted twice:
+				// the one it had, perhaps recorded anew, or this one, which may replace the one
+				// indexed, of another field. The fields of all three are looked at again. One of
+				// another entity goes by an ID of its own from then on, as this one does.
+				let going = state.storage().going_by(statement.id)?;
+				if going != [statement.id]
+					&& let Some(indexed) = take_out(postings, statement.id)?
+				{
 					touched.indexed(fields, &indexed);
 				}
-				if state.is_current(statement.id)?
-					&& let Some(current) = state.statement(statement.id)?
-					&& !fields.last_writer_wins.contains(&current.field)
-				{
-					add(log, postings, fields, &mut shown, &current)?;
-					fresh.insert(current.id);
-				}
-				for id in supersedes {
-					// One of another entity is not superseded.
-					if state.is_current(*id)? {
-						continue;
+				for id in going {
+					if let Some(kept) = state.storage().about(id)? {
+						touched.statement(fields, &kept);
 					}
-					if let Some(superseded) = state.storage().about(*id)? {
-						touched.statement(fields, &superseded);
-					}
-					if let Some(indexed) = take_out(postings, *id)? {
+					if let Some(indexed) = take_out(postings, id)? {
 						touched.indexed(fields, &indexed);
 					}
+					if state.is_current(id)?
+						&& let Some(current) = state.statement(id)?
+						&& !fields.last_writer_wins.contains(&current.field)
+					{
+						add(log, postings, fields, &mut shown, &current)?;
+						fresh.insert(current.id);
+					}
 				}
+				take_superseded(state, postings, fields, &mut touched, supersedes)?;
 			}
 			// A retraction of secret statements leaves an ordinary statement with one of
 			// their IDs current, which is then left as it is.
 			Operation::Retract { statements, .. } | Operation::RetractSecret { statements } => {
-				for id in statements {
-					if state.is_current(*id)? {
-						continue;
-					}
-					if let Some(retracted) = state.storage().about(*id)? {
-						touched.statement(fields, &retracted);
-					}
-					if let Some(indexed) = take_out(postings, *id)? {
-						touched.indexed(fields, &indexed);
-					}
-				}
+				take_superseded(state, postings, fields, &mut touched, statements)?;
 			}
 			Operation::Unknown(_) => {}
 		}
@@ -522,6 +510,35 @@ where
 	}
 	note_values(log, postings, fields, &mut shown, values)?;
 	Ok(Some(about_folders))
+}
+
+/// Takes out the statements that an operation names, those that it superseded, and notes what
+/// they were about. One of another entity than the operation names is not superseded.
+fn take_superseded<S, P>(
+	state: &SpaceState<S>,
+	postings: &P,
+	fields: Fields<'_>,
+	touched: &mut Touched,
+	named: &BTreeSet<StatementId>,
+) -> Result<(), S::Error>
+where
+	S: Statements,
+	P: Postings<Error = S::Error>,
+{
+	for &id in named {
+		for id in state.storage().going_by(id)? {
+			if state.is_current(id)? {
+				continue;
+			}
+			if let Some(superseded) = state.storage().about(id)? {
+				touched.statement(fields, &superseded);
+			}
+			if let Some(indexed) = take_out(postings, id)? {
+				touched.indexed(fields, &indexed);
+			}
+		}
+	}
+	Ok(())
 }
 
 /// The fields, with their entities, whose notes are looked at again: those that changed, and

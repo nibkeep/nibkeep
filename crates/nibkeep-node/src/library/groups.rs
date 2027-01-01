@@ -492,7 +492,7 @@ impl Library {
 		let results = [
 			self.take_group_keys(rng),
 			self.take_group_entries(wall_millis, rng),
-			self.follow_all_groups(),
+			self.follow_all_groups(wall_millis),
 			self.anchor_all_groups(wall_millis, rng),
 			self.give_group_entries(wall_millis, rng),
 			self.settle_direct(wall_millis, rng),
@@ -502,18 +502,23 @@ impl Library {
 
 	/// Follows the groups of every space it holds, as its copies of their logs say: done when
 	/// the library opens, before it takes or makes changes, and after each sync.
-	pub(crate) fn follow_all_groups(&mut self) -> Result<(), NodeError> {
+	pub(crate) fn follow_all_groups(&mut self, wall_millis: u64) -> Result<(), NodeError> {
 		let spaces: Vec<SpaceId> = self.spaces.keys().copied().collect();
 		for space in spaces {
-			self.follow_groups(space)?;
+			self.follow_groups(space, wall_millis)?;
 		}
 		Ok(())
 	}
 
 	/// Follows the groups that a space's governing changes add, and those inside them at every
 	/// level, as this replica's copies of their logs say; a group whose log it lacks is
-	/// followed with nothing. The personal space has none.
-	pub(super) fn follow_groups(&mut self, space: SpaceId) -> Result<(), NodeError> {
+	/// followed with nothing. The personal space has none. What it writes before the changes
+	/// that count change has the time `wall_millis`, as the caller's own changes do.
+	pub(super) fn follow_groups(
+		&mut self,
+		space: SpaceId,
+		wall_millis: u64,
+	) -> Result<(), NodeError> {
 		if space == self.info.personal {
 			return Ok(());
 		}
@@ -527,9 +532,11 @@ impl Library {
 				followed.push(open.stored.log().followed(&open.keys)?);
 			}
 		}
-		if (self.space(space)?.stored.log()).would_decide_again(&followed) {
-			let now = self.wall.get();
-			self.ready_for_set_aside_purges(space, now, &mut UnwrapErr(SysRng));
+		// It gives no key before it follows the groups, which say who is to have one.
+		if (self.space(space)?.stored.log()).would_decide_again(&followed)
+			&& self.writes_with_a_safe_key(space)?
+		{
+			self.ready_for_set_aside_purges(space, wall_millis, &mut UnwrapErr(SysRng));
 		}
 		let open = self
 			.spaces
@@ -541,24 +548,69 @@ impl Library {
 	}
 
 	/// After a change to a group that this replica made: follows it in each space it holds
-	/// that the group is in, at any level, and anchors the change there.
+	/// that the group is in, at any level, anchors the change there, and gives the space a new
+	/// key at once where the change ended somebody who holds the one it writes with.
 	pub(crate) fn after_group_change(
 		&mut self,
 		group: SpaceId,
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) -> Result<(), NodeError> {
-		let spaces: Vec<SpaceId> = self.spaces.keys().copied().collect();
-		for space in spaces {
-			if space == self.info.personal || space == group {
-				continue;
-			}
-			if self.inner_groups(space)?.contains(&group) {
-				self.follow_groups(space)?;
-				self.anchor_groups(space, wall_millis, rng)?;
+		for space in self.reached_by(group)? {
+			self.follow_groups(space, wall_millis)?;
+			self.anchor_groups(space, wall_millis, rng)?;
+			if self.check_not_revoked(space).is_ok() && !self.writes_with_a_safe_key(space)? {
+				self.after_departure(space, wall_millis, rng);
 			}
 		}
 		Ok(())
+	}
+
+	/// After a sync brought changes of a group: follows it in each space and group it holds
+	/// that the group is in, so that what their changes name of it takes effect there as soon
+	/// as they come, and not only once the whole sync has ended ([`Library::settle_groups`]).
+	pub(crate) fn follow_in_spaces(
+		&mut self,
+		group: SpaceId,
+		wall_millis: u64,
+	) -> Result<(), NodeError> {
+		if self.is_ai_agent()? {
+			return Ok(());
+		}
+		for space in self.reached_by(group)? {
+			self.follow_groups(space, wall_millis)?;
+		}
+		Ok(())
+	}
+
+	/// The spaces and groups it holds that a group is in, at any level.
+	fn reached_by(&self, group: SpaceId) -> Result<Vec<SpaceId>, NodeError> {
+		let mut reached = Vec::new();
+		for &space in self.spaces.keys() {
+			if space != self.info.personal
+				&& space != group
+				&& self.inner_groups(space)?.contains(&group)
+			{
+				reached.push(space);
+			}
+		}
+		Ok(reached)
+	}
+
+	/// These spaces with the groups before the others, and a group that is in another before
+	/// that one: it has fewer groups inside it.
+	pub(crate) fn groups_first(&self, spaces: Vec<SpaceId>) -> Result<Vec<SpaceId>, NodeError> {
+		let mut turns = Vec::new();
+		for space in spaces {
+			let inside = if self.is_group(space)? {
+				self.inner_groups(space)?.len()
+			} else {
+				usize::MAX
+			};
+			turns.push((inside, space));
+		}
+		turns.sort_unstable();
+		Ok(turns.into_iter().map(|(_, space)| space).collect())
 	}
 
 	/// Anchors, in every space it holds, the group changes that no anchor names yet.
@@ -586,7 +638,9 @@ impl Library {
 	/// builds on no counting anchor names yet, with the group's first key where no counting
 	/// change gives it: so the group's changes take effect there. It anchors no group that
 	/// holds the space at some level, which gives nothing through the cycle, and whose
-	/// anchors would answer each other's for ever.
+	/// anchors would answer each other's for ever; and none where its anchor would not count,
+	/// as one that names the change by which its group left the space, which another replica
+	/// that remains there anchors.
 	fn anchor_groups(
 		&mut self,
 		space: SpaceId,
@@ -597,7 +651,12 @@ impl Library {
 			return Ok(());
 		}
 		let operations = self.anchoring(space, rng)?;
-		if !operations.is_empty() {
+		if operations.is_empty() {
+			return Ok(());
+		}
+		let open = self.space(space)?;
+		let own = self.author_key().verifying_key();
+		if (open.stored.log()).would_count_now(&own, &operations, wall_millis, &open.keys)? {
 			self.commit(space, operations, wall_millis, rng)?;
 		}
 		Ok(())

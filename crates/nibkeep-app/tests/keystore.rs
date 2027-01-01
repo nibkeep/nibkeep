@@ -3,6 +3,8 @@
 //! for good where tests set `NIBKEEP_NO_KEYSTORE`. A program of its own, as it sets the
 //! process's default keystore, whose tests each run in a child of their own.
 
+#![allow(clippy::disallowed_methods, clippy::disallowed_macros)] // Tests may.
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::Arc;

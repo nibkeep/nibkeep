@@ -208,6 +208,17 @@ impl Log {
 		}
 	}
 
+	/// Whether it holds anything that [`empty`](Self::empty) destroys, also while an order hides
+	/// it.
+	fn holds(&self) -> bool {
+		!(self.changes.is_empty()
+			&& self.record_keys.is_empty()
+			&& self.blob_keys.is_empty()
+			&& self.pages.is_empty()
+			&& self.blobs.is_empty()
+			&& self.parts.is_empty())
+	}
+
 	/// Destroys what it holds, and leaves who may use it.
 	fn empty(&mut self) {
 		self.changes.clear();
@@ -760,7 +771,7 @@ impl Mailboxes for MemoryMailboxes {
 				.map(after_wait),
 			empties: mailbox
 				.stopped
-				.filter(|_| mailbox.used(now) > 0)
+				.filter(|_| mailbox.recovery.is_some() || mailbox.logs.values().any(Log::holds))
 				.map(after_wait),
 			recovery: Some(RecoveryState {
 				keys: mailbox
@@ -1391,8 +1402,8 @@ impl Mailboxes for MemoryMailboxes {
 				.logs
 				.get(&log)
 				.ok_or_else(|| MemoryError("no such log".to_owned()))?;
-			// No sealed blob is empty.
-			if offer.size == 0 || !held.keyed(&offer.sealed) {
+			let whole = offer.size.get();
+			if !held.keyed(&offer.sealed) {
 				taken.push(None);
 				continue;
 			}
@@ -1400,7 +1411,7 @@ impl Mailboxes for MemoryMailboxes {
 				let size = blob.bytes.len() as u64;
 				let counts = if offer.kept && !blob.kept { size } else { 0 };
 				let used = mailbox.uploaded.get(&caller.key.id()).copied().unwrap_or(0);
-				let fits = size == offer.size && used.saturating_add(counts) <= limit;
+				let fits = size == whole && used.saturating_add(counts) <= limit;
 				taken.push(fits.then_some(size));
 				continue;
 			}
@@ -1408,7 +1419,7 @@ impl Mailboxes for MemoryMailboxes {
 				.parts
 				.get(&offer.sealed)
 				.map_or(0, |part| part.bytes.len() as u64);
-			let rest = offer.size.saturating_sub(part);
+			let rest = whole.saturating_sub(part);
 			let used = mailbox.uploaded.get(&caller.key.id()).copied().unwrap_or(0);
 			if used.saturating_add(rest) > limit || !mailbox.room_for(rest, now) {
 				taken.push(None);
@@ -1453,7 +1464,7 @@ impl Mailboxes for MemoryMailboxes {
 			}
 			return Ok(true);
 		}
-		if offer.size == 0 || !held.keyed(&offer.sealed) {
+		if !held.keyed(&offer.sealed) {
 			return Ok(false);
 		}
 		// The label is the first offer's.
@@ -1498,14 +1509,14 @@ impl Mailboxes for MemoryMailboxes {
 		let Some(part) = held.parts.get(&offer.sealed) else {
 			return Ok(false);
 		};
-		if (part.bytes.len() as u64) < offer.size {
+		if (part.bytes.len() as u64) < offer.size.get() {
 			return Ok(false);
 		}
 		let whole = held
 			.parts
 			.remove(&offer.sealed)
 			.unwrap_or_else(|| unreachable!("read above"));
-		if whole.bytes.len() as u64 == offer.size && Hash::of(&whole.bytes) == offer.sealed {
+		if whole.bytes.len() as u64 == offer.size.get() && Hash::of(&whole.bytes) == offer.sealed {
 			held.blobs.insert(offer.sealed, Blob { came: now, ..whole });
 			return Ok(true);
 		}

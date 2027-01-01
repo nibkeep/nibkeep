@@ -2,3 +2,4 @@
 
 mod identity;
 mod pairing;
+mod small_cases;

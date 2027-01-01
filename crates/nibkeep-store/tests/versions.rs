@@ -495,8 +495,8 @@ fn a_purge_tells_which_versions_it_would_leave_without_a_source() {
 	assert_eq!(left(&[1], &[two]), BTreeSet::from([three]));
 	assert_eq!(left(&[2], &[three]), BTreeSet::new());
 	assert_eq!(left(&[0, 1, 2], &[one, two, three]), BTreeSet::new());
-	// Where another value holds the first's content, that content stays.
-	assert_eq!(left(&[0], &[]), BTreeSet::new());
+	// Where that content stays, for another value, it is not this file's any more.
+	assert_eq!(left(&[0], &[]), BTreeSet::from([two, three]));
 	let texts = |contents: &[Hash]| {
 		let sealed = stored.log().sealed_of(contents, false, &phone.keys);
 		sealed.expect("reads").len()
@@ -574,8 +574,11 @@ fn a_version_stated_beside_a_purged_value_loses_its_recipe() {
 		phone.left_without(&stored, &[purged], &[]),
 		BTreeSet::from([hash])
 	);
-	// Another change of the same file takes nothing with it.
-	assert_eq!(phone.left_without(&stored, &[before], &[]), BTreeSet::new());
+	// So does it where the version that the recipe names goes from the file.
+	assert_eq!(
+		phone.left_without(&stored, &[before], &[]),
+		BTreeSet::from([hash])
+	);
 }
 
 #[test]

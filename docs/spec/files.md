@@ -42,8 +42,8 @@ A secret file's content is in `std.secret-content`, a secret field ([Data model]
 
 - An entity that any statement, current or past, gave the type `std.secret-file` is a secret file for good, whatever its types are now.
 - A new file is secret, unless the person names it as ordinary, if:
-  - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`;
-  - or a line of a `.nibsecret` file in the place matches it, read as Git reads a `.gitignore` file, the nearest that speaks of it deciding. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
+  - a built-in name, in Git's syntax for `.gitignore`, matches its path: `.env` and `.env.*`, but not `.env.example`, `.env.sample` or `.env.template`; `.envrc`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa`, `id_dsa`, `id_ecdsa`, `id_ed25519`, `id_ecdsa_sk`, `id_ed25519_sk` and `.netrc`. The names count in any case, as `SERVER.KEY` does, but those that are not secret only as they are spelled here;
+  - or a line of a `.nibsecret` file in the place matches it, whatever the case of that file's name, read as Git reads a `.gitignore` file: of the lines that match a path, the last one of the nearest file decides, and all in a secret folder is secret, whatever a line says of it by itself. A line and a path are each read in two ways, as they are spelled and with every letter in one case, in every language, and the line matches if any reading of it matches any of the path; one that begins with `!` matches only as both are spelled. One that cannot be read, is no text or has more than 64 KiB makes every new file beside and below it secret;
   - or a secret file has or had its path.
 
 ### Git repositories
@@ -148,7 +148,7 @@ A replica reads a content from any of these that it holds:
 
 Whichever it reads, it checks the whole content against the hash that the version states. Only a reader that reads a part of a blob relies on the blob's own tags ([Cryptography](crypto.md#6-sealed-blobs)). A source that does not give the content counts as holding nothing.
 
-Any device that may edit the space can state a content beside a recipe, or in a pack, that gives something else. So a replica goes by a pack that it read back before it goes by a recipe. Where several recipes may give the content, or packs that it did not read back yet, it reads each whole and takes the first that gives the content. It may bound that work. Then it takes one that it did not check, and a reader of the whole content finds out.
+Any device of the space can make a key that says that some sealed blob holds a content, and any that may edit the space can state a content beside a recipe, or in a pack, that gives something else. So where a replica has several sources of a content by their word, it reads each whole and takes the first that gives the content: blobs of its own first, then a pack, then a recipe. A pack that it read back needs no such reading, nor does the only source. It may bound that work. Then it takes one that it did not check, and a reader of the whole content finds out.
 
 **Recipes.** A recipe says how a content is put together. It is the CBOR array `[contents, pieces]`:
 
@@ -159,7 +159,7 @@ Any device that may edit the space can state a content beside a recipe, or in a 
 
 For example, a line added in the middle of a file is `[[H], [[0, 0, 5000], h'…', [0, 5000, 7000]]]`, where `H` is the hash of the content that the blob holds.
 
-- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). One that names a content which only something else in the space holds, as another file, gives nothing. It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
+- **It names only contents that have a blob of their own** in the space: those of versions of the same file, or new text sealed for one of them (below). One that names a content which only something else in the space holds, as another file, gives nothing. What a change that is set aside states of the file counts here too: a device may have made its version on one of a phone's before it learned that another device had revoked the phone. It never names a version that is itself only a recipe. A reader takes the contents that it names from a blob or a pack, never through another recipe. So nothing is read through a chain.
 - **The program that records the version holds those contents,** in blobs or packs, and reads the content back from the recipe before it saves it. It may lack one only if it left that out because a place on the device held the file, once other disks had proven their copies ([Storage policies](policies.md#6-what-a-replica-keeps)). Otherwise it seals the version whole.
 - **Bounds.** The pieces' lengths add up to the length that the version states. A recipe is at most 1 MiB, holds at most 65,536 pieces, and takes no piece from past the end of a content. One that breaks these rules holds nothing.
 - **Much new text.** A program whose recipe would hold more than 4 KiB of new text seals that text as a blob, one for the whole recipe, and names that among the contents.
@@ -201,7 +201,7 @@ A pack is sealed as any blob, compressed in blocks of 1 MiB ([Cryptography](cryp
 
 But no blob is spare while anything else needs its content: a recipe of a version that did not come back names it, or a statement, current or past, of any field and entity states it, other than those versions and, for a pack, a value of `std.pack`. What an origin or a checkout says that a plain copy held, or a thumbnail that it was made of, only names a content, and needs none. Nor is one whose keys disagree on what it holds. Before it deletes a spare blob, a replica opens it and checks that it holds the content that all this was decided for, as the hash in a blob's key is only a claim ([Log](log.md#6-blob-keys)).
 
-A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back.
+A replica deletes what is spare as [Storage policies](policies.md#7-removing-copies) says. It drops nothing for a pack that it does not hold, or did not read back. Of the sealed blobs whose keys say that they hold a pack, it reads back one that does, as reading it whole shows first, also where it gives every version: once anything found its key wrong, they would come back no more. It reads none of another length than the pack's statement gives, and drops the keys that it finds wrong ([Log](log.md#6-blob-keys)).
 
 **Who makes one, and of what.** Any replica that may edit the file. It leaves out the current versions and the blobs that they are read from, versions that another pack covers, and purged ones. When it does so is the engine's choice ([technical design](../Technical-design.md#153-packing)). A pack is never written again: later versions get a pack of their own. It counts by any statement of it, current or replaced, so only a purge takes it away.
 
@@ -222,6 +222,8 @@ A person may also purge some versions of a file and keep the others, as after a 
 - one pack for the old versions of a file, in a change that comes before the purge. It may hold versions that another pack covers too;
 - a blob for a version that is current or the only one, or whose content something else than a file's version states.
 
+A recipe that names a content of a version which the purge takes from the file is a source no more, also where the content itself stays, as something else states it.
+
 A recipe that takes nothing from what the purge destroys counts as a source only once the replica read the version whole by it, as another device may have stated the version beside a recipe that gives something else. The replica may bound that work, and then makes a source.
 
 Text that another version also holds is not only in what was purged, so it stays.
@@ -236,7 +238,7 @@ The same holds for every purge after which a version would lose a source, such a
 
 So no version is lost because the purging device disappeared before its pack was passed on.
 
-**Recipes that name a purged content** give nothing any more, and the hash in one would confirm a guess of that content. So a replica deletes them in the transaction that takes the purge in, as their versions have other sources by then. A recipe that comes later goes as the sync ends, if it names a content that no blob key and no pack gives, once each version that its change states has a blob key. The replica notes both ([Storage](storage.md#2-the-log-file)), and takes no such recipe again while the purge counts. If the purge is set aside later, the replica needs the recipes again of the versions without a blob key, as the pack made with the purge may be set aside too.
+**Recipes that name a purged content** give nothing any more, and the hash in one would confirm a guess of that content. So a replica deletes them in the transaction that takes the purge in, as their versions have other sources by then. A recipe that comes later goes as the sync ends, if it names a content that no blob key and no pack gives, once each version that its change states has a blob key. The replica notes both ([Storage](storage.md#2-the-log-file)), and takes no such recipe again while the purge counts. If the purge is set aside later, the replica needs the recipes again of the versions without a blob key, as the pack made with the purge may be set aside too. A change that the replica cannot read, as its space key comes later or its payload is none, states nothing until it reads, and stops neither a purge nor a sync. The replica judges its recipe once the key came.
 
 **Purges made apart.** A pack that was made apart from a purge may still hold what that took. A replica that holds a pack finds this out by three things:
 
@@ -306,7 +308,7 @@ A place counts only on the replica that recorded it, which keeps a list of its o
   - The link is no link of the space, and is never recorded. It stands for the folder: where a person moves or renames it, the folder's home or name changes, and where those change, the link moves.
   - A link that is gone, alone or with the folder it was in, deletes nothing. The replica makes it again. The person deletes the folder in its own place, or in the space.
   - A place that held a copy of the folder before it got a place of its own goes on recording what was saved in the copy. Once nothing in the copy is left to record, the link takes its place.
-- A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax.
+- A place holds what [section 2](#2-where-a-file-is) puts in the folder. It never records a `.nib` or `.git`, nor the inside of a Git repository, nor what is not recorded yet and its `.nibignore` files name, in Git's syntax, in any case of its letters on Windows and macOS, as Git reads them there.
 - **A live place leaves out what programs write for a while,** as nobody there says what to record: a file that is not recorded yet and whose name, in any case,
   - starts with `~$`, `.~lock.` or `.#`, as the lock files of office programs and editors do;
   - ends in `.tmp`, `.part`, `.partial` or `.crdownload`, as temporary files and unfinished downloads do;
@@ -328,7 +330,7 @@ A place on demand is a live place whose files take no space on the disk until a 
 - **What is a placeholder.** A replica writes a file there as one, whether or not it holds the content. It writes whole:
   - a secret file;
   - a text that it merged from branches, as no version holds that;
-  - a `.nibignore` or `.nibsecret` file, as programs read these unasked;
+  - a `.nibignore` or `.nibsecret` file, in any case of its name, as programs read these unasked;
   - an empty file, as it has no content to ask for; one whose hash is not that of nothing is not empty, whatever length its version states;
   - a file that the person keeps on the device, if the replica holds its content.
 - **The name of a placeholder** says what it stands for, so that no program reads one to find out. It is text in three lines, with a line feed between them: `nibkeep-files/1`, the entity's ID, and the content hash of the version. The last line is empty for a folder, and for a file whose content only the disk or the space's secrets have.

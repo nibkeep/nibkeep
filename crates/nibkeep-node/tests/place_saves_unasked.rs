@@ -148,7 +148,9 @@ fn what_holds_nothing_new_is_not_kept() {
 	assert_eq!(kept.pass(32).saved, ["d.md"]);
 	let personal = kept.place.library.personal_space();
 	let save = &(kept.place.library)
-		.saves_in_folder(personal, kept.place.folder)
+		.saves()
+		.expect("the person's")
+		.in_folder(personal, kept.place.folder)
 		.expect("lists")[0];
 	assert_eq!(save.entity.is_some(), FILES_HAVE_NUMBERS);
 	assert_eq!(save.from.len(), usize::from(FILES_HAVE_NUMBERS));

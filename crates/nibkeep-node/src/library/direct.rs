@@ -18,6 +18,7 @@ use nibkeep_model::{Operation, Statement, Value, fields};
 
 use super::Library;
 use super::entities::display_name;
+use super::revocation::Ending;
 use crate::{MemberRole, NodeError};
 
 impl Library {
@@ -497,9 +498,7 @@ impl Library {
 		wall_millis: u64,
 		rng: &mut impl CryptoRng,
 	) {
-		if let Ok(roster) = self.roster(space) {
-			let _ = self.rotate(space, &[], &roster, wall_millis, rng);
-		}
+		let _ = self.rotate(space, &Ending::default(), wall_millis, rng);
 		let _ = self.settle_secrets(wall_millis, rng);
 	}
 }

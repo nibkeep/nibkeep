@@ -17,7 +17,7 @@ use nibkeep_sync::mailbox::{Caller, MailboxOffer, Mailboxes, Token};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Timestamp;
 
-use crate::folder;
+use crate::{folder, sized};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -104,7 +104,7 @@ impl World {
 			.expect("receives");
 		let offer = MailboxOffer {
 			sealed,
-			size: bytes.len() as u64,
+			size: sized(bytes.len() as u64),
 			kept,
 		};
 		let mut rest = bytes;
