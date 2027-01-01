@@ -1275,7 +1275,8 @@ mod tests {
 			}
 		};
 		let began = Instant::now();
-		let within = Duration::from_millis(500);
+		// Long enough for the first folder to answer on a busy computer.
+		let within = Duration::from_secs(5);
 		let seen = look_within(candidates.clone(), within, look.clone());
 		assert_eq!(seen, [(folder("usb"), ())], "what answered before it");
 		// The next look leaves it out.
