@@ -13,7 +13,7 @@ use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_model::Value;
 use nibkeep_model::storage::Statements as _;
 use nibkeep_std::{CONTENT, LINK_TARGET, SECRET_CONTENT};
-use nibkeep_store::Save;
+use nibkeep_store::{Save, Saved};
 
 use super::index::{Arrivals, Entry, Index, Unsettled, Version};
 use super::layout::{Hashes, Layout, OnDisk};
@@ -21,7 +21,7 @@ use super::locate::{Listings, Located, located_in, place_for_new};
 use super::own::{self, Links};
 use super::pace::Pacing;
 use super::repositories::remove_stopped_clone;
-use super::saves::{FoundEdit, is_kept};
+use super::saves::{Became, FoundEdit, is_kept};
 use super::secrecy::{Rules, is_nibsecret};
 use super::state::{Current, FolderState, split};
 use super::walk::{Found, FoundKind, Number, Walked, glance, is_passing, look, nanos, walk};
@@ -348,6 +348,9 @@ pub(super) struct Compared {
 	pub(super) saved: BTreeMap<String, Save>,
 	/// What was saved, is not due to be recorded yet, and is due to be kept as a save.
 	pub(super) to_keep: Vec<FoundEdit>,
+	/// The copies that hold a version, and whose last save holds it too, though no commit here
+	/// recorded it: that save is not needed any longer, and those before it are past.
+	pub(super) recorded: Vec<Became>,
 }
 
 /// What a path is compared with: the index's entries, the space's state, and whether the
@@ -409,11 +412,7 @@ impl Compared {
 	/// clean unless it is a change, a conflict, or what a commit cannot take: a file the space
 	/// does not hold is a new one, a change.
 	pub(super) fn clean(&self) -> Vec<String> {
-		let changed: BTreeSet<&str> = (self.pending.iter())
-			.map(|pending| pending.path.as_str())
-			.chain((self.conflicts.iter()).map(|conflict| conflict.path.as_str()))
-			.chain(self.skipped.iter().map(|(path, _)| path.as_str()))
-			.collect();
+		let changed = self.not_clean();
 		let mut clean: Vec<String> = (self.found.iter())
 			.filter(|path| !changed.contains(path.as_str()))
 			.cloned()
@@ -421,6 +420,57 @@ impl Compared {
 			.collect();
 		clean.sort();
 		clean
+	}
+
+	/// The paths with a change or a conflict, and of what a commit cannot take.
+	fn not_clean(&self) -> BTreeSet<&str> {
+		(self.pending.iter())
+			.map(|pending| pending.path.as_str())
+			.chain((self.conflicts.iter()).map(|conflict| conflict.path.as_str()))
+			.chain(self.skipped.iter().map(|(path, _)| path.as_str()))
+			.collect()
+	}
+
+	/// Takes in the last save of each path, and which of them a version holds: of the copies that
+	/// hold a version as the index has them, or will, those whose last save holds it too, as where
+	/// another device recorded the same, or the secrets had to be unlocked to tell that a secret
+	/// file's copy is as the space has it. A save that holds something else, as of an edit that
+	/// was undone, stays open until a commit.
+	fn take_saves(
+		&mut self,
+		saved: BTreeMap<String, Save>,
+		(entries, found): (&BTreeMap<String, Entry>, &BTreeMap<String, Found>),
+		state: &FolderState,
+	) {
+		if saved.is_empty() {
+			return;
+		}
+		let not_clean = self.not_clean();
+		let refreshed: BTreeMap<&String, &Entry> = (self.refreshed.iter())
+			.map(|(held, entry)| (held, entry))
+			.collect();
+		let recorded = saved.iter().filter_map(|(path, save)| {
+			if not_clean.contains(path.as_str()) || self.resting.contains(path) {
+				return None;
+			}
+			let at = found.get(path)?;
+			let held = self.layout.held_path(path)?;
+			let entry = (refreshed.get(&held).copied()).or_else(|| entries.get(&held))?;
+			let content = entry.version.content();
+			// The looks tell it without the secrets, and the content where the file had just been
+			// written as it was kept, so that its looks tell nothing.
+			let holds_it = is_kept(save, at)
+				|| matches!(save.saved, Saved::File { content: kept, .. } if content == Some(kept));
+			holds_it.then(|| Became {
+				path: path.clone(),
+				entity: Some(entry.entity),
+				content,
+				secret: state.is_secret(entry.entity),
+				was: None,
+			})
+		});
+		self.recorded = recorded.collect();
+		self.saved = saved;
 	}
 
 	/// The folders of the space that are here where the space has them, and in which the copy
@@ -912,11 +962,11 @@ impl Library {
 		let new = not_seen(&found, &seen);
 		pair_moves((new, gone), &against, read_new, &mut compared);
 		settle_changes((state, &conflicts, purged), pacing, &found, &mut compared);
+		compared.read = hashes.read();
+		compared.take_saves(saved, (&entries, &found), state);
 		// Moved, not copied: what a status lists of every file is told from it.
 		compared.found = found.into_keys().collect();
 		compared.left_out = left_out;
-		compared.read = hashes.read();
-		compared.saved = saved;
 		Ok(compared)
 	}
 

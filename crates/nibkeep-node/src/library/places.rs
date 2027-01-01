@@ -2127,7 +2127,8 @@ impl Library {
 	}
 
 	/// Takes into the index what comparing a place's copy found: copies that hold a version of
-	/// the space, folders where they are, and what is no longer there.
+	/// the space, folders where they are, and what is no longer there. The saves that hold what
+	/// those copies do are needed no longer.
 	fn take_compared(
 		&self,
 		space: SpaceId,
@@ -2145,6 +2146,7 @@ impl Library {
 			},
 		)?;
 		self.note_secrets(space, (folder, index), state, &compared.refreshed)?;
+		self.note_became(folder, &compared.recorded);
 		index.unmark(folder, &compared.unmarked)
 	}
 

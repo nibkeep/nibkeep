@@ -195,6 +195,35 @@ fn what_a_commit_records_is_past_and_what_it_leaves_is_not() {
 }
 
 #[test]
+fn what_another_device_records_is_past_here_too_and_an_undone_edit_is_not() {
+	let mut devices = Devices::new(
+		"saves recorded elsewhere",
+		2,
+		&[("notes.md", b"one\n"), ("undone.md", b"one\n")],
+	);
+	let folder = devices.folder;
+	for text in ["draft\n", "two\n"] {
+		devices.write(DESK, "notes.md", text.as_bytes());
+		devices.status(DESK);
+	}
+	devices.write(DESK, "undone.md", b"undone\n");
+	devices.status(DESK);
+	devices.write(DESK, "undone.md", b"one\n");
+	// The laptop commits what the desk has saved last.
+	devices.edit(LAPTOP, "notes.md", b"two\n");
+	devices.sync_all();
+	devices.update(DESK);
+	assert_eq!(devices.status(DESK).changes, []);
+	// The save that the version holds goes, and the one before it is past. Nothing recorded the
+	// undone edit, so it stays until a commit takes the whole place.
+	let kept = [
+		("undone.md", "undone\n", false),
+		("notes.md", "draft\n", true),
+	];
+	assert_eq!(texts(&devices.libraries[DESK], folder), expected(&kept));
+}
+
+#[test]
 fn a_restore_and_a_forced_removal_keep_the_edits_they_take() {
 	let mut place = Place::new("saves and removals");
 	let personal = place.library.personal_space();
