@@ -1,6 +1,6 @@
 # Getting started
 
-This page takes you through a first session with `nib`, NibKeep's command-line tool: a library on one computer, a few entries in it, a folder with history, and a second computer that syncs with the first. It was written with version 0.3.0, and leaves out some of what the commands print.
+This page takes you through a first session with `nib`, NibKeep's command-line tool: a library on one computer, a few entries in it, a folder with history, and a second computer that syncs with the first. It leaves out some of what the commands print.
 
 > [!WARNING]
 > NibKeep is in early development, and nobody outside the project has reviewed its security yet. Try it with data that you also keep elsewhere. Keep your real passwords in the password manager you use now.

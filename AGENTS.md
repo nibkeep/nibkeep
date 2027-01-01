@@ -91,7 +91,7 @@ How to run and record them is in `docs/Development.md` (Benchmarks), including p
   - Other projects are named only neutrally, without judging them.
   - What others can use goes to the documentation: how to take part in `CONTRIBUTING.md`, how to build, test and measure in `docs/Development.md`, known limits and tests that fail now and then in `docs/Known-limits.md`, technical decisions and their reasons in `docs/Technical-design.md`, changed in place when a decision changes.
   - Keep politically sensitive place names out.
-- **Writing style.** Plain English, short sentences, one idea each. Say a thing once, in the document it belongs to, and link to it from the others. Say what is, not how it came to be. A distinction people find elusive is a design smell.
+- **Writing style.** Plain English, short sentences, one idea each. Say a thing once, in the document it belongs to, and link to it from the others. Say what is, not how it came to be. A distinction people find elusive is a design smell. Name no current version of a program, and no exact size or speed, unless the sentence is about that release or that measurement: write `X.Y.Z` in sample output, and say what a size grows with.
 - **Threat priorities.** One infected device must not damage the others. Memory theft matters only for passwords and other secrets.
 - **Formats at version 1.** A format changes only by a new version, which every later version of NibKeep reads (`docs/Plan.md`, "Version 1 of the formats").
 
