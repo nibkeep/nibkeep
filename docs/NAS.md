@@ -65,7 +65,7 @@ journalctl -u nibsync@family
 The journal says what it does:
 
 ```text
-nibsync 0.3.0 serves the library in /var/lib/nibkeep/family.
+nibsync X.Y.Z serves the library in /var/lib/nibkeep/family.
 Syncing the library with your other devices.
 Taking connections at UDP port 53300.
 ```

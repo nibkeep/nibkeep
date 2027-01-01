@@ -10,7 +10,7 @@ On each replica, one program runs the replica's endpoint, and both connects and 
 
 - `nib sync --serve` holds the role, or waits for it. `nib sync` asks the holder to sync, or holds the role while it syncs when no program does.
 - `nib device pair`, `nib space invite` and `nib space join` borrow the network.
-- The apps take the role, or wait for it, while the library is unlocked and on another device too, and on a phone only while on the screen. Their Sync asks the holder, and adding a device borrows the network.
+- The apps take the role, or wait for it, while the library is unlocked and on another device too, and on a phone only while on the screen, or for a while as the phone's system starts them in the background. Their Sync asks the holder, and adding a device borrows the network.
 - `nibsync` holds the role for the libraries that the person chose, with no app open (section 6, the [technical design](../Technical-design.md#106-syncing-from-login)).
 
 ## 1. Connections

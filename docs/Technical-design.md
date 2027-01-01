@@ -2,7 +2,7 @@
 
 This page holds the technical design that NibKeep has settled on, with the reasons in brief. The [specifications](spec/README.md) define the formats precisely. The [design guidelines](Design.md) say what NibKeep is for, [Known limits](Known-limits.md) what is missing or imperfect, and the [development plan](Plan.md) what comes next.
 
-A decision is changed here, in place, with its reasons; the page's history keeps the older ones. The formats have reached version 1. A format changes only by a new version, which every later version of NibKeep reads ([how versions are numbered](Plan.md#version-1-of-the-formats)).
+A decision is changed here, in place, with its reasons; the page's history keeps the older ones. Each format has a version of its own, which its [specification](spec/README.md) states, and changes only by a new version, which every later version of NibKeep reads ([how versions are numbered](Plan.md#version-1-of-the-formats)).
 
 ## 1. Code layout
 
@@ -372,7 +372,7 @@ NibKeep is a platform for apps by any vendor, as a cloud drive is, but with no s
   - State files are to be kept one for each version of their format, so apps of different versions do not rebuild each other's. A purge is to rewrite its own version's and delete the others.
 - **Not chosen:** every app opening one replica, which works only where apps can share files, and gives every app every key; and one process that holds the replica for the others, which works only on computers.
 
-Joining by a link, state files per format version and file providers are not built yet.
+Joining an app on the same device by a link, and state files per format version, are not built yet. Of the file providers, only Windows' is ([15.9](#159-files-on-demand)).
 
 ## 8. Keys at rest and unlocking
 
@@ -477,7 +477,7 @@ flowchart LR
 - **Counting.** A file's copies are on the disks whose latest pages hold its current content, sealed or as an unchanged plain copy ([storage policies specification](spec/policies.md#5-copies)). A disk counts once, and counts as away or as an archive node's only if all the replicas on it agree. `nib policy check` lists, for each policy, the files that lack copies, with when each disk's account was issued; `nib file where FILE` shows which disks hold a file.
 - **The space's changes count too,** against the space's Critical policy, as the [design guidelines](Design.md#68-device-roles-and-storage-policies) ask for every space's metadata. A disk holds a change when its account's heads are that change or build on it. The check says how many disks hold all the changes, and how many of them are away.
 - **Accounts are claims.** An infected replica can claim copies it lacks, or a role or mark its device was not given, though not for another replica. So accounts only count and show: no copy is removed on an account's word ([9.9](#99-the-planner)).
-- **Size.** An account takes about 41 bytes for each blob, and every replica keeps every account whole: a million blobs on ten replicas take about 400 MB of each log file ([Known limits](Known-limits.md#work-that-grows-with-the-library)).
+- **Size.** An account lists every blob that its replica holds, each by its hash, and every replica keeps every account whole. So accounts grow with the blobs times the replicas: a million blobs on ten replicas take hundreds of megabytes of each log file ([Known limits](Known-limits.md#work-that-grows-with-the-library)).
 
 ### 9.7 Checking and repair
 
@@ -611,7 +611,7 @@ flowchart LR
 - **Phones.** Android shows a USB drive to apps only through the system's folder picker, with no path that an app can open. So an app makes and updates backups in folders that the person picks. The engine reaches every backup through a small interface of files, which on Android the app serves from the picked folder.
   - The folder is recorded by its path on the drive, so a computer finds it too. The phone's own storage, which is its replica's disk, is not offered.
   - A phone names the drive by its file system serial, where a computer may name it by its partition table, so a backup that a phone updated last and a replica on the same drive count as two disks ([Known limits](Known-limits.md#files-copies-and-backups)).
-  - The phone updates a backup when the person asks, as phones sync only while an app is open. A backup there stands for no copy in a removal, as removals run on computers.
+  - The phone updates a backup only when the person asks, while the app is open. A backup there stands for no copy in a removal, as removals run on computers.
 - **Not chosen:**
   - a key file on the backup under a passphrase: it would restore without a device, but leave whoever finds the drive a passphrase to guess;
   - a file for each item: slow on FAT, and large on exFAT, whose clusters on a large drive take 128 KiB each: about 4 GB for a library of 10,000 entities;
@@ -776,7 +776,7 @@ A computer should stay in step, and be reachable, with no app open. The [sync sp
   - *The unit.* `apps/nib/service/nibsync@.service`, a systemd template, runs one instance per library, each with its environment file `/etc/nibkeep/NAME.conf`: a user of its own, `nibkeep`, whose state folder holds the libraries and the files of `--key-file`; a restart after a failure; room for 4096 open files, where each connection holds about 6 and 1024 ran out with 200 at once; and a sandbox that leaves only the state folder writable. [Serving a library from a NAS](NAS.md) has the steps.
 - **On a Mac,** a sandboxed app's login item, signed by a free personal team with an App Group and Keychain Sharing, starts at login. It reaches the local network after its app quits, and reads the app's key from the keychain without a prompt. But it cannot resolve the app's security-scoped bookmark (Cocoa error 259), so from login it serves only libraries in the group's shared container, not one in a folder the person chose.
 - **Windows' firewall.** Turning syncing from login on asks the administrator once for one rule, "NibKeep": any program, private networks only, UDP 53300 to 53309 and 5353. PowerShell, `cmd` and `netsh` are started by their full paths in Windows' own folder, and in that folder, so that no program of the same name in the current folder runs in their place, least of all with the administrator's rights. Per-program rules would turn some holders away. Blocked programs stay blocked, and public networks get no rule: where a sync, adding a device or joining finds none of the other devices, `nib` says which home network Windows counts as public, or which of its programs a rule blocks, read with PowerShell's cmdlets of the network and the firewall, and an app's core answers the same as data, for the app to word (`nibkeep-app`'s `firewall`). NibKeep changes no firewall on Linux or macOS; the documentation names the ports.
-- **Phones** sync while an app is in the foreground. Background sync on Android, and background refresh on iOS, need decisions of their own.
+- **Phones** sync while an app is in the foreground, and in the runs that the phone's system starts while it is closed ([10.5](#105-the-sync-role)). On iOS, no run is tried yet.
 
 ### 10.7 Relays
 
@@ -1540,17 +1540,16 @@ What the [design guidelines](Design.md) promise and nothing builds yet, beyond t
 - **Files on demand on other systems than Windows** ([15.9](#159-files-on-demand)), through the platform's file provider.
 - **Derived data beyond thumbnails** ([9.8](#98-thumbnails)): previews, transcodes, transcripts and extracted text, each linked to its original, with corrections kept as ordinary data.
 - **Views and collections beyond lists:** saved queries with a presentation (list, table, gallery, board, calendar, map, folder tree). Storage rules will be written as such queries too.
-- **Relays that keep what they pass on,** so that devices that are never online at once sync, in phase 8. Relays that pass packets on between devices online at once are built ([10.7](#107-relays)).
 - **Pairing by QR code,** besides the typed code, and **safety codes** that two members compare in a space with secrets, as Signal users do.
 - **A space that asks for confirmation for its ordinary fields too,** as for its secret fields.
 - **Signed releases,** with a hybrid key ([4.1](#41-hybrid-signatures)), and reproducible builds later. Until then, GitHub attests which workflow and commit built each release ([Development](Development.md#verifying-a-release)). Each attestation is signed with a key made for its run, so no key is kept, but with ECDSA alone.
-- **Background sync on phones,** and the login item on macOS.
+- **Background sync on iPhones.** The engine's part is built for every phone ([10.5](#105-the-sync-role)), and tried on Android alone. And **the login item on macOS.**
 - **Signing keys inside secure hardware,** made there and never leaving it, so that malware on a device cannot take its replica's signing key away. They need a suite of their own: P-256, the curve that secure hardware supports, with ML-DSA-65, both halves inside the hardware. P-256 alone would give up what hybrid signatures guard ([4.1](#41-hybrid-signatures)). Where the hardware makes no ML-DSA key, the signing key stays in the key file.
 - **Windows Hello and Touch ID.**
 - **Rotating secrets keys with values sealed anew,** so that a revoked holder cannot read old secrets.
 - **Making an ordinary file secret** outside places, as `nib commit --secret` does in one ([15.7](#157-secrets-in-folders)).
-- **Importers and exporters for CSV and KeePass's KDBX,** as plugins, and **no core dumps** from the programs that hold secrets.
-- **Separate apps:** joining by a link, and file providers ([section 7.10](#710-separate-apps-on-one-library)).
+- **Importers and exporters for CSV and KeePass's KDBX,** as plugins, and **no core dumps** from `nib`, `nibsync` and apps, as the helper that runs plugins leaves none already ([17.1](#171-plugins)).
+- **Separate apps:** joining an app on the same device by a link, and a state file for each version of its format ([section 7.10](#710-separate-apps-on-one-library)).
 - **An editor told before purging a value that another member's device migrated too** ([5.7](#57-migrations)), which only an admin may purge.
 
 ## 20. Open questions

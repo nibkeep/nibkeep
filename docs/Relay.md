@@ -83,7 +83,7 @@ journalctl -u nibrelay
 The journal says what it does:
 
 ```text
-nibrelay 0.3.0 forwards for every device, each connection up to 1024 KiB each second.
+nibrelay X.Y.Z forwards for every device, each connection up to 1024 KiB each second.
 It gets its certificate for relay.example.org from https://acme-v02.api.letsencrypt.org/directory, and keeps it in /var/lib/nibrelay.
 Taking connections for https://relay.example.org: HTTPS at [::]:443, HTTP at [::]:80, QUIC at [::]:7842.
 ```

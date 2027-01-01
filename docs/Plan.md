@@ -1,7 +1,7 @@
 # NibKeep development plan
 
 > [!NOTE]
-> **Status: draft.** Last updated 2026-11-30.
+> **Status: draft.** Last updated 2027-01-01.
 > How NibKeep gets built: which Rust crates implement the layers of the [design guidelines](Design.md), in what order, and how each step is tested. The design guidelines say *what* to build and why. The [technical design](Technical-design.md) says how it is built.
 
 ## Contents
@@ -294,6 +294,8 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 | Recovery codes | A printed code that brings back a user's spaces, roles and secrets from a backup, or from a library that no longer unlocks, and revokes the lost devices ([technical design](Technical-design.md#111-recovery-codes)) |
 | AI agents on the person's replica | `nib mcp enable` connects an AI client on the person's own computer, with no pairing code, second folder or passphrase ([technical design](Technical-design.md#14-ai-agents)) |
 | Devices that choose their spaces | Each device holds only the spaces chosen for it, with their keys and secrets ([technical design](Technical-design.md#1310-devices-that-choose-their-spaces)) |
+| Files and folders | One home for each file and folder; versions that share what they have in common; folders that are live, or kept by commits; saves between commits, and drafts on the person's other devices; files on demand on Windows ([technical design](Technical-design.md#15-files-and-folders)) |
+| 8. The Internet, its first part | Sync at the addresses that devices state and through relays, pairing and invitations by a link, and mailboxes, where devices that are never online at once leave changes for each other; `nibrelay`, which anyone may run ([technical design](Technical-design.md#107-relays)) |
 | Version 1 of the formats | Formats that from now on change only by new versions ([below](#version-1-of-the-formats)) |
 
 **Still to do from these phases:**
@@ -306,7 +308,7 @@ Each phase below is built, and its scenarios run as tests: S2, S3, S5, S9, S12 a
 
 ### Version 1 of the formats
 
-Every format has reached version 1, and changes only by a new version, which every later version of NibKeep reads. Each [specification](spec/README.md) begins with the version that it is at.
+Every format has reached version 1 or a later one, and changes only by a new version, which every later version of NibKeep reads. Several have changed since version 1, each by itself, so their numbers differ: each [specification](spec/README.md) begins with the version that it is at.
 
 Every change to a format makes a new version. Its specification says whether engines that know only the version before can still read and write what it stores, as with a new kind of value or a new table, or must leave it alone ([engines of different versions](Technical-design.md#710-separate-apps-on-one-library)). That is what a minor or a major version number would say, so formats need no semantic versioning. Each program records in the replica the versions its engine reads, and an engine that finds a later version changes nothing and asks for an update.
 
@@ -314,15 +316,15 @@ Every change to a format makes a new version. Its specification says whether eng
 
 The folders with commits that 0.4.0 made, called trees, are the one exception: nothing turns them into folders of the new shape. A tree's files show at the top of the space, without its folders and commits, and 0.4.0 still reads them. So a library with trees is made anew, from the folders on the disk.
 
-The new version is built in this order, and reaches `main` as a whole:
+The new version was built in this order, and reached `main` as a whole:
 
 1. homes, names, deletions, and commits that name a state, in the engine and `nib`, with the migration to one home;
 2. the new layouts of the log and state files, recipes, small blobs in a database, packs, and purges of some versions;
 3. live places.
 
-What comes next is meant to add to the formats, never to change them:
+What comes after is meant to add to the formats, never to change them:
 
-- Phase 8 adds relays as a new version of the sync protocol, and what replicas say about them as ordinary statements.
+- Phase 8 added relays as a new version of the sync protocol, and what replicas say about them as ordinary statements.
 - Phase 9 adds plugins' approvals and pinned versions as ordinary entities, as long as the app that runs a plugin enforces its limits, rather than a rule that every replica applies, as for AI agents. Its first step did so, with the standard type `std.plugin-approval` and a new format, plugins' packages ([Plugins](spec/plugins.md)).
 - A change to which changes count, such as recovering through another member's device ([technical design](Technical-design.md#111-recovery-codes)), would be a new version of the log, which every device needs before it counts. A design that can add instead does so.
 
@@ -345,7 +347,7 @@ The fixture of version 1 is `fixtures/libraries/v1`, written again with hybrid s
 
 Both come after version 1 of the formats, and are meant to add to the formats only. Each will be planned in detail when it comes closer.
 
-- **Phase 8. Phones and the Internet.** Sync over the Internet through self-hostable relays; file providers. Scenarios S1 (Grandma's story) and S4 ("That Christmas").
+- **Phase 8. Phones and the Internet.** Sync over the Internet, through relays and mailboxes that anyone may run, is built, and so are files on demand on Windows; left are the file providers of the other systems ([technical design](Technical-design.md#159-files-on-demand)), and what the [known limits](Known-limits.md#relays) list of relays. Scenarios S1 (Grandma's story) and S4 ("That Christmas").
 - **Phase 9. Plugins.** Plugins' packages and approvals are built, on the host that runs them ([technical design](Technical-design.md#171-plugins)); left are each app's extension points, and the host holding a plugin to its capabilities ([open questions](Technical-design.md#20-open-questions)). Scenario S8 (installing a plugin).
 
 ## 6. Risks

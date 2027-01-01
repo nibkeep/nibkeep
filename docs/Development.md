@@ -338,7 +338,7 @@ The `linux-musl` builds are static: they need no library of the system, not even
 
 The relay, `nibrelay`, is built only so, for a server: `nibrelay-vX.Y.Z-x86_64-unknown-linux-musl` and `nibrelay-vX.Y.Z-aarch64-unknown-linux-musl`, which hold its unit in `service/` ([Running a relay](Relay.md)). It is built apart from `nib` and `nibsync`, so that the features that its server takes of shared dependencies do not reach them. Continuous integration checks that the builds for 64-bit ARM link and run.
 
-A tag with a hyphen, such as `v0.4.0-rc.1`, makes a pre-release.
+A tag with a hyphen, such as `vX.Y.Z-rc.1`, makes a pre-release.
 
 Only a commit that `main` holds is released, and only if `cargo deny check` finds nothing in its dependencies. Only an admin of the repository makes a tag that starts with `v`, and nobody moves or deletes one. A published release is immutable. So a mistake in a tag or a release takes a new version: build `main` by hand first, as below, which tells what `cargo deny` finds too.
 
@@ -346,7 +346,7 @@ Started by hand, the workflow builds a tag, branch or commit, and keeps the arch
 
 ```sh
 gh workflow run release.yml -f ref=main
-gh workflow run release.yml --ref v0.4.0 -f ref=v0.4.0 -f release=true
+gh workflow run release.yml --ref vX.Y.Z -f ref=vX.Y.Z -f release=true
 ```
 
 ### The image for containers

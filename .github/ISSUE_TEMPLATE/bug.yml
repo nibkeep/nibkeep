@@ -31,7 +31,7 @@ body:
     attributes:
       label: Version
       description: What `nib --version` prints, or the version of the `nibkeep` crate.
-      placeholder: nib 0.3.0 (56ceebdca684)
+      placeholder: nib X.Y.Z (56ceebdca684)
     validations:
       required: true
   - type: input
