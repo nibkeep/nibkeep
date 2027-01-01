@@ -46,7 +46,7 @@ For each change:
 5. Fix the findings, or give the reasons for skipping them in the short summary for the user. A finding that is a hole in the design, rather than in the change's code, is worked as section 4 says.
 6. If the change may affect performance, run benchmarks as described in the section "3. Benchmarks" and compare results.
 7. Commit with a brief yet descriptive message adhering to the rules in section "1. Commits and pull requests".
-8. Open a pull request once the user agrees, with what the change is for and how it was tested. Push a finished piece of work together, not commit by commit: every push to a pull request starts a CI run of an hour or two.
+8. Open a pull request once the user agrees, with what the change is for and how it was tested. Push a finished piece of work together, not commit by commit: every push to a pull request starts a whole CI run.
 9. Once the pull request is open, look at its checks and at what the maintainer answers, and bring both to the user. Only the maintainer merges.
 
 ## 3. Benchmarks
