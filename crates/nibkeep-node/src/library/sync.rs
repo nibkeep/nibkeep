@@ -1663,6 +1663,36 @@ impl Holder for Syncing<'_> {
 		Ok(parcel)
 	}
 
+	/// The purges that this replica sets aside, and what builds on them, go behind the rest.
+	/// What sets a purge aside does not build on it, so the other replica holds that before the
+	/// purge comes, and destroys nothing by it.
+	fn behind(
+		&self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, NodeError> {
+		let log = self.library.space(space)?.stored.log();
+		let mut set_aside = log.set_aside_changes()?;
+		let sent: BTreeSet<&ChangeId> = changes.iter().collect();
+		set_aside.retain(|change| sent.contains(change));
+		let purges = log.purges_among(&set_aside)?;
+		let purges: BTreeSet<ChangeId> = purges.iter().map(Parcel::id).collect();
+		let mut behind = BTreeMap::new();
+		if purges.is_empty() {
+			return Ok(behind);
+		}
+		for id in changes {
+			let change = log.change(*id)?;
+			let parents = change.iter().flat_map(nibkeep_log::Change::parents);
+			let most = parents.filter_map(|parent| behind.get(parent)).max();
+			let far = most.copied().unwrap_or(0) + usize::from(purges.contains(id));
+			if far > 0 {
+				behind.insert(*id, far);
+			}
+		}
+		Ok(behind)
+	}
+
 	fn sends_changes(
 		&mut self,
 		space: SpaceId,

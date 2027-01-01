@@ -1,7 +1,7 @@
 //! A sync between two replicas, over a transport: who they are, which spaces they share,
 //! and for each space, what one holds and the other lacks ([Sync](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/sync.md#3-syncing)).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Read};
 
 use nibkeep_base::cbor::{self, Value};
@@ -266,6 +266,22 @@ pub trait Holder {
 		peer: &Peer,
 		id: ChangeId,
 	) -> Result<Option<Parcel>, Self::Error>;
+
+	/// Which of these changes, which are about to go to another side in this order, parents
+	/// first, go behind the others, each with how far: those of a higher number come later, and
+	/// one without has 0. What builds on a change may have no lower number. None by default.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the data cannot be read.
+	fn behind(
+		&self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, Self::Error> {
+		let _ = (space, changes);
+		Ok(BTreeMap::new())
+	}
 
 	/// Notes that these changes of a space are about to go to a mailbox: those that it lacks,
 	/// before the first is sent. A replica remembers here the sealed blobs that it is to offer
@@ -856,7 +872,7 @@ fn sync_space<T: Transport, S: Side>(
 	};
 	let mailbox = matches!(mode, Mode::Mailbox | Mode::Taking);
 	if mode != Mode::Taking {
-		let lacked = reconciling.in_order(&have);
+		let lacked = to_send(holder, space, reconciling.in_order(&have))?;
 		send_lacked(
 			transport,
 			holder,
@@ -1268,7 +1284,7 @@ fn send_wanted<T: Transport, S: Side>(
 	let space = now.synced.space;
 	// Sending may take long, and what came before is not to wait meanwhile.
 	holder.pause()?;
-	for lacked in now.reconciling.in_order(ids) {
+	for lacked in to_send(holder, space, now.reconciling.in_order(ids))? {
 		send_item(
 			transport,
 			holder,
@@ -1357,6 +1373,32 @@ fn finish<S: Side>(
 	Ok(())
 }
 
+/// What the other side lacks, in the order in which it goes: that of its items, but the
+/// changes that [`Side::behind`] names behind the other changes.
+fn to_send<S: Side>(
+	holder: &mut S,
+	space: SpaceId,
+	mut lacked: Vec<Lacked>,
+) -> Result<Vec<Lacked>, SyncError> {
+	let behind = holder.behind(space, &changes_of(&lacked))?;
+	if !behind.is_empty() {
+		lacked.sort_by_key(|lacked| match lacked {
+			Lacked::Whole(Holding::Change { id, .. }) => behind.get(id).copied().unwrap_or(0),
+			_ => usize::MAX,
+		});
+	}
+	Ok(lacked)
+}
+
+/// The changes among items, in their order.
+fn changes_of(lacked: &[Lacked]) -> Vec<ChangeId> {
+	let change = |lacked: &Lacked| match lacked {
+		Lacked::Whole(Holding::Change { id, .. }) => Some(*id),
+		_ => None,
+	};
+	lacked.iter().filter_map(change).collect()
+}
+
 /// Sends, as the initiator, the items that the other side, a mailbox if `mailbox`, lacks.
 fn send_lacked<T: Transport, S: Side>(
 	transport: &mut T,
@@ -1366,13 +1408,7 @@ fn send_lacked<T: Transport, S: Side>(
 	sent: &mut Counts,
 ) -> Result<(), SyncError> {
 	if mailbox {
-		let changes: Vec<ChangeId> = (lacked.iter())
-			.filter_map(|lacked| match lacked {
-				Lacked::Whole(Holding::Change { id, .. }) => Some(*id),
-				_ => None,
-			})
-			.collect();
-		holder.sends_changes(space, &changes)?;
+		holder.sends_changes(space, &changes_of(&lacked))?;
 	}
 	for lacked in lacked {
 		send_item(transport, holder, (space, mailbox), lacked, sent)?;

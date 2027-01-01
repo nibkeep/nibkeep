@@ -2,7 +2,7 @@
 //! mailboxes reads and writes it: a replica's [`Holder`] with the peer it syncs with, or a
 //! mailbox with the replica that uses it ([`crate::mailbox`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::num::NonZeroU64;
 
@@ -37,6 +37,16 @@ pub(crate) trait Side {
 		id: ChangeId,
 		complete: bool,
 	) -> Result<Option<Parcel>, SyncError>;
+	/// Which of the changes that this side is about to send go behind the others, as
+	/// [`Holder::behind`] says. A mailbox, which does not know which changes count, names none.
+	fn behind(
+		&mut self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, SyncError> {
+		let _ = (space, changes);
+		Ok(BTreeMap::new())
+	}
 	/// The changes that this side is about to send a mailbox.
 	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError>;
 	fn account(&mut self, space: SpaceId, id: &Hash) -> Result<Option<Vec<u8>>, SyncError>;
@@ -159,6 +169,14 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 		self.holder
 			.parcel(space, &self.peer, id)
 			.map_err(SyncError::holder)
+	}
+
+	fn behind(
+		&mut self,
+		space: SpaceId,
+		changes: &[ChangeId],
+	) -> Result<BTreeMap<ChangeId, usize>, SyncError> {
+		(self.holder.behind(space, changes)).map_err(SyncError::holder)
 	}
 
 	fn sends_changes(&mut self, space: SpaceId, changes: &[ChangeId]) -> Result<(), SyncError> {
