@@ -15,7 +15,7 @@ use std::collections::BTreeSet;
 use std::sync::mpsc;
 
 use crate::common::in_process::Pipe;
-use crate::common::{invite_member, now, sync_in_memory, user_library};
+use crate::common::{invite_member, no_bursts, now, sync_in_memory, user_library};
 use nibkeep_base::{EntityId, Hash, SpaceId, StatementId};
 use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload};
 use nibkeep_model::{Name, Operation, Statement, TypeName, Value, fields};
@@ -66,6 +66,8 @@ impl World {
 	fn new(rng: &mut TestRng) -> Self {
 		let mut mona = user_library("Mona", "laptop", rng);
 		let mut sam = user_library("Sam", "phone", rng);
+		// Another program opens it too, in some tests.
+		sam.set_ticks(&no_bursts());
 		let mut fred = user_library("Fred", "tablet", rng);
 		let mut at = now() + 100_000;
 		let household = mona.create_group("Household", at, rng).expect("makes it");

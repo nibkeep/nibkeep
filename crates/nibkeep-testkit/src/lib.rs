@@ -166,7 +166,11 @@ pub fn test_directory(default: impl AsRef<Path>) -> PathBuf {
 		None => default.as_ref().to_owned(),
 	};
 	match std::env::var("NEXTEST_TEST_NAME") {
-		Ok(test) => directory.join(short_name(&test)),
+		Ok(test) => {
+			// Tests of two executables may have one name.
+			let executable = std::env::var("NEXTEST_BINARY_ID").unwrap_or_default();
+			directory.join(short_name(&format!("{executable} {test}")))
+		}
 		Err(_) => directory,
 	}
 }

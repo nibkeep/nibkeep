@@ -248,10 +248,13 @@ fn a_program_that_writes_without_a_pause_lets_this_one_write() {
 	if let Some(directory) = std::env::var_os(CHILD) {
 		let directory = PathBuf::from(directory);
 		let mut library = open(&directory.join("library"));
-		child::note(&directory, &[0]);
 		let mut rng = TestRng::new("the busy program");
 		for number in 0..AT_MOST {
 			add_person(&mut library, &format!("Busyperson {number}"), &mut rng);
+			if number == 0 {
+				// The other begins once this one writes, and not before it began.
+				child::note(&directory, &[0]);
+			}
 		}
 		std::process::exit(0);
 	}

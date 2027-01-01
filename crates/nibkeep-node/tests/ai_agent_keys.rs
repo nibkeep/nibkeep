@@ -9,7 +9,7 @@ use crate::common;
 
 use std::path::{Path, PathBuf};
 
-use crate::common::{library, now, pair_named, replica_keys, sync_in_memory};
+use crate::common::{library, no_bursts, now, pair_named, replica_keys, sync_in_memory};
 use nibkeep_base::cbor::{self, Value as Cbor};
 use nibkeep_base::{EntityId, SpaceId};
 use nibkeep_crypto::{Envelope, SigningKey};
@@ -33,6 +33,8 @@ impl Setup {
 	fn new(seed: &str) -> Self {
 		let mut rng = TestRng::new(seed);
 		let (directory, mut laptop) = library(&format!("{seed} laptop"), &mut rng);
+		// It stays open while an AI client opens it too.
+		laptop.set_ticks(&no_bursts());
 		let book = TypeName::from_static("local.book");
 		laptop
 			.define_type(

@@ -301,6 +301,19 @@ pub(crate) fn library_at(directory: &Path, rng: &mut TestRng) -> Library {
 	.expect("creates")
 }
 
+/// A clock for [`Library::set_ticks`] by which no two changes come within one burst, however fast
+/// the computer: each reading is a minute after the last. A burst holds the state file's write
+/// lock until the library is used again, so a test that opens a library twice at once would wait
+/// for itself.
+pub(crate) fn no_bursts() -> nibkeep_node::Ticks {
+	let started = std::time::Instant::now();
+	let minutes = std::sync::atomic::AtomicU64::new(0);
+	nibkeep_node::Ticks::from_fn(move || {
+		let read = minutes.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+		started + std::time::Duration::from_secs(60 * read)
+	})
+}
+
 /// Editing and viewing today, at [`now`], two hours east of UTC.
 pub(crate) fn today() -> nibkeep_node::Dating {
 	nibkeep_node::Dating::today(now(), 120).expect("a valid moment")
