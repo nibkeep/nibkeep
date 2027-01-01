@@ -230,6 +230,7 @@ fn joining_that_fails_brings_back_the_library_it_was_to_replace() {
 	if !in_child(false) {
 		return;
 	}
+	let _alone = nibkeep_testkit::pairing_alone();
 	let (folder, text) = with_library("joining fails");
 	let failed = setup::join_library(&text, ("11111111", None, "phone"), &BY_KEYSTORE, None, true);
 	assert!(failed.is_err(), "no device shows the code");

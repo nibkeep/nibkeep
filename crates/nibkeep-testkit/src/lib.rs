@@ -6,7 +6,7 @@
 use std::convert::Infallible;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nibkeep_base::{EntityId, SpaceId, StatementId};
@@ -201,6 +201,38 @@ pub fn free_port() -> u16 {
 		})
 		.find(|port| std::net::UdpSocket::bind(("0.0.0.0", *port)).is_ok())
 		.expect("a free port")
+}
+
+/// Waits until no other test on this computer adds a device or joins a library by the real
+/// announcements on the network, also one in another process, and keeps them out until the file
+/// goes. A device announces only the first two digits of its code, so a test that looks for a
+/// code of its own would else, 1 time in 90, find the device of another test.
+///
+/// # Panics
+///
+/// Panics if the lock file in the system's temporary folder cannot be opened or locked.
+#[must_use = "another test pairs at once when it goes"]
+pub fn pairing_alone() -> std::fs::File {
+	let path = std::env::temp_dir().join("nibkeep-tests-pairing.lock");
+	// Windows locks no file that was opened to append alone.
+	let file = (std::fs::File::options()
+		.create(true)
+		.truncate(false)
+		.write(true))
+	.open(&path)
+	.expect("opens the lock file");
+	file.lock().expect("locks it");
+	file
+}
+
+/// Sets a flag as it goes, also when a test fails meanwhile: for a thread that goes on until
+/// another is done, which would else never end once the other panicked.
+pub struct SetAtEnd<'a>(pub &'a AtomicBool);
+
+impl Drop for SetAtEnd<'_> {
+	fn drop(&mut self) {
+		self.0.store(true, Ordering::SeqCst);
+	}
 }
 
 /// The name of the test running on this thread, with its file's module, such as

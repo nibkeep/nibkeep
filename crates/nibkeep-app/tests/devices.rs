@@ -3,6 +3,7 @@
 
 use std::time::Duration;
 
+use nibkeep_testkit::pairing_alone;
 use serde_json::{Value as Json, json};
 
 use crate::{ask, folder, kept_out, made, turn};
@@ -24,6 +25,7 @@ fn ended() -> Json {
 #[test]
 fn devices_are_added_one_at_a_time_with_a_code_until_stopped_or_locked() {
 	let _turn = turn();
+	let _alone = pairing_alone();
 	assert_eq!(ask(&json!({"op": "stop_adding"})), json!({}));
 	assert_eq!(ask(&json!({"op": "lock"})), json!({}));
 	assert_eq!(ask(&json!({"op": "add_device"}))["kind"], "locked");
@@ -54,6 +56,7 @@ fn devices_are_added_one_at_a_time_with_a_code_until_stopped_or_locked() {
 #[test]
 fn devices_that_never_come_say_what_of_the_firewall_keeps_them_out() {
 	let _turn = turn();
+	let _alone = pairing_alone();
 	made("adds a device kept out");
 	let firewall = kept_out();
 	let added = ask(&json!({"op": "add_device", "seconds": 1}));
@@ -80,6 +83,7 @@ fn devices_that_never_come_say_what_of_the_firewall_keeps_them_out() {
 )]
 fn devices_joining_that_finds_none_says_what_of_the_firewall_keeps_it_out() {
 	let _turn = turn();
+	let _alone = pairing_alone();
 	let firewall = kept_out();
 	let failed = ask(&json!({
 		"op": "join", "folder": folder("joins kept out"), "code": "12-345-678",
@@ -124,6 +128,7 @@ fn devices_joining_is_refused_before_the_network_starts() {
 #[test]
 fn devices_are_added_with_a_link_that_names_the_relay_given() {
 	let _turn = turn();
+	let _alone = pairing_alone();
 	made("adds a device with a link");
 	// Without the link asked for, none is shown.
 	let plain = ask(&json!({"op": "add_device", "seconds": 60}));
