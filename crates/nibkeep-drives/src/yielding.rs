@@ -225,7 +225,7 @@ mod tests {
 	use std::path::PathBuf;
 	use std::sync::mpsc;
 	use std::thread;
-	use std::time::Duration;
+	use std::time::{Duration, Instant};
 
 	use super::*;
 
@@ -293,9 +293,16 @@ mod tests {
 		let program = thread::spawn(move || {
 			let _ = tell.send(change(&changing));
 		});
-		let early = told.recv_timeout(Duration::from_millis(300));
-		assert!(early.is_err(), "it waits while the file is open here");
-		let stopped = reading.read(&mut piece).expect_err("makes way");
+		// The thread may take a while to come to the file, on a busy computer.
+		let started = Instant::now();
+		let stopped = loop {
+			let early = told.recv_timeout(Duration::from_millis(300));
+			assert!(early.is_err(), "it waits while the file is open here");
+			match reading.rewind().and_then(|()| reading.read(&mut piece)) {
+				Ok(_) => assert!(started.elapsed() < Duration::from_secs(20), "no way made"),
+				Err(stopped) => break stopped,
+			}
+		};
 		assert_eq!(stopped.kind(), io::ErrorKind::ResourceBusy);
 		(told.recv_timeout(Duration::from_secs(20)))
 			.expect("goes on")

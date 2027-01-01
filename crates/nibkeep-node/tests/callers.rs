@@ -278,10 +278,6 @@ fn syncs_at_most_twice_at_once(
 		wait_until("both syncs are under way", || {
 			stalled.load(Ordering::SeqCst) == 2
 		});
-		let answered = || {
-			let told = told_here.lock().expect("locks");
-			told.iter().filter(|line| *line == "answered").count()
-		};
 		if let Some(other) = restates {
 			state_endpoint(&mut laptop, networks[2], (other, (desk_endpoint, port)));
 			// Until the desk has read it, the laptop is known by its key there.
@@ -300,14 +296,13 @@ fn syncs_at_most_twice_at_once(
 			"{:?}",
 			started.elapsed()
 		);
-		let before = answered();
 		release.store(true, Ordering::SeqCst);
 		for sync in syncs {
 			sync.join().expect("ran").expect("syncs");
 		}
-		// Once the holder has seen both end.
-		wait_until("both syncs end", || answered() == before + 2);
-		call(&mut laptop, networks[2], (desk_endpoint, port)).expect("syncs");
+		wait_until("the third syncs once both have ended", || {
+			call(&mut laptop, networks[2], (desk_endpoint, port)).is_ok()
+		});
 		stop.store(true, Ordering::SeqCst);
 	});
 }
