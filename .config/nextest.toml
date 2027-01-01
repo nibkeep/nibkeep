@@ -1,0 +1,12 @@
+# How `cargo nextest run` runs the tests, each in a process of its own (docs/Development.md,
+# Building and checking).
+
+[profile.default]
+fail-fast = false
+# Name what passed in the summary only where it was slow.
+final-status-level = "slow"
+
+# The simulations run their seeds on several threads.
+[[profile.default.overrides]]
+filter = 'test(/^infected(_member)?_simulation::/)'
+threads-required = 4

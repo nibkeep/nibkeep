@@ -63,7 +63,7 @@ jobs:
     env:
       # The tests' programs with all their debug information fill the Linux runner's
       # disk; line tables still say where a test failed.
-      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_CHECKED_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -90,7 +90,16 @@ jobs:
           toolchain: stable
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         if: steps.change.outputs.tests != 'skip'
-      - run: cargo test --locked --workspace --all-features
+      - uses: taiki-e/install-action@3e258e9f8bebcb4a8b78db183a4c155b8469827b # v2.91.15
+        if: steps.change.outputs.tests != 'skip'
+        with:
+          tool: cargo-nextest@0.9.155
+      # Each test in a process of its own, as tests that run at once in one wait for each
+      # other, and optimized: both together take a fraction of the time.
+      - run: cargo nextest run --locked --workspace --all-features --cargo-profile checked
+        if: steps.change.outputs.tests != 'skip'
+      # The examples in the documentation, which nextest does not run.
+      - run: cargo test --locked --workspace --all-features --profile checked --doc
         if: steps.change.outputs.tests != 'skip'
       - name: The room the tests left on the disk
         if: always() && runner.os == 'Linux' && steps.change.outputs.tests != 'skip'
