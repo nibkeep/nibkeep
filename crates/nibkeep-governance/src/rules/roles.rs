@@ -1483,7 +1483,8 @@ impl<'a> Members<'a> {
 	}
 
 	/// Of the counting facts, the first in their order that would leave the space with
-	/// members and no direct admin, by the facts it builds on and itself; or else, if all
+	/// members and no direct admin, by the facts it builds on and itself, where those alone
+	/// leave one, as it is not what took the last admin otherwise; or else, if all
 	/// of them together leave none, the latest that took the role from an admin. `None` if
 	/// none does.
 	pub(super) fn leaving_no_admin(&self, labels: &[Label]) -> Option<usize> {
@@ -1494,6 +1495,9 @@ impl<'a> Members<'a> {
 				continue;
 			}
 			let mut roles = self.roles_among(self.ancestors[at].iter().copied().filter(counting));
+			if without_admin(&roles) {
+				continue;
+			}
 			for (member, _) in &fact.roles {
 				if let Some(role) = fact.role_of(*member) {
 					roles.insert(*member, role);

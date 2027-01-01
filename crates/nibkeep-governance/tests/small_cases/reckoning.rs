@@ -656,7 +656,9 @@ impl<'a> Reckoning<'a> {
 		let below = |at: usize| self.case.changes[at].below & then;
 		let mut givers = each(then & !1).filter(|&at| self.given(at).is_some());
 		givers
-			.find(|&at| self.leaves_no_admin(below(at) | (1 << at)))
+			.find(|&at| {
+				!self.leaves_no_admin(below(at)) && self.leaves_no_admin(below(at) | (1 << at))
+			})
 			.or_else(|| {
 				let takes = |at: usize| {
 					self.given(at).is_some_and(|(person, role)| {

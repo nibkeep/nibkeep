@@ -774,6 +774,23 @@ fn no_change_leaves_the_space_without_a_direct_admin() {
 	assert!(family.counts(&promoting));
 }
 
+/// Two admins step down at once, and a viewer who knows of both leaves. Only the two leave the
+/// space without an admin, so one of them does not count, and the viewer is out.
+#[test]
+fn who_leaves_after_two_admins_stepped_down_at_once_is_out() {
+	let mut family = family("leaving after the admins stepped down");
+	family.give_role(0, PARTNER, ADMIN);
+	family.sync_all();
+	let partner_steps_down = family.give_role(1, PARTNER, EDITOR);
+	let founder_steps_down = family.give_role(0, FOUNDER, EDITOR);
+	family.sync_all();
+	let leaving = family.give_role(2, SISTER, "none");
+	family.sync_all();
+	assert!(family.counts(&partner_steps_down));
+	assert!(!family.counts(&founder_steps_down));
+	assert!(family.counts(&leaving));
+}
+
 #[test]
 fn only_a_members_own_replicas_list_and_revoke_its_replicas() {
 	// The sister has a phone and a tablet.
