@@ -5,6 +5,8 @@
 fail-fast = false
 # Name what passed in the summary only where it was slow.
 final-status-level = "slow"
+# A test that hangs ends after ten minutes, and what it printed is shown. The slowest take four.
+slow-timeout = { period = "60s", terminate-after = 10 }
 
 # The simulations run their seeds on several threads.
 [[profile.default.overrides]]
