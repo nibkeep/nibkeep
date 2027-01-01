@@ -647,6 +647,39 @@ fn many_claims_are_decided_soon() {
 	are_decided_soon((&changes, 31 * DAY), &below);
 }
 
+/// A viewer's devices, of which each three revoke each other.
+#[test]
+fn rings_of_devices_are_decided_each_alike() {
+	rings_are_decided(50);
+}
+
+/// The same for many: telling whose a key is goes through none but the changes that list it, so
+/// four times as many take about 16 times as long, and not 64. The best of some turns counts, as
+/// other tests may take the computer's time.
+#[test]
+#[ignore = "1,200 devices, for a release build"]
+fn many_rings_of_devices_are_decided_soon() {
+	let (mut few, mut many) = (Duration::MAX, Duration::MAX);
+	for _ in 0..4 {
+		few = few.min(rings_are_decided(100));
+		many = many.min(rings_are_decided(400));
+	}
+	assert!(many < few * 35, "{few:?}, and {many:?}");
+}
+
+/// Checks what counts of so many rings of three devices, and says how long that took.
+fn rings_are_decided(rings: usize) -> Duration {
+	let mut world = World::new();
+	let (facts, below) = world.rings(rings);
+	let start = Instant::now();
+	let counting = world.decide_facts(&facts, &below);
+	let took = start.elapsed();
+	println!("{rings} rings, in {took:?}");
+	// The first two changes, and of each ring the listings and two of the revocations.
+	assert_eq!(counting.len(), 2 + 5 * rings);
+	took
+}
+
 /// That deciding which of some changes count, made a step apart, where each knows those that
 /// `below` says of it, takes about as long as it does now, and not many times that.
 fn are_decided_soon((changes, step): (&[(Key, Act)], u64), below: &[BTreeSet<usize>]) {

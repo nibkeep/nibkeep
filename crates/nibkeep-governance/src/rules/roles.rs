@@ -330,6 +330,11 @@ pub(super) struct Members<'a> {
 	space: SpaceId,
 	/// For every key that a fact revokes, the facts that revoke it.
 	revoking: BTreeMap<KeyBytes, Vec<usize>>,
+	/// For every key that a fact lists, the facts that list it, so that telling whose a key is
+	/// goes through no others, however many there are.
+	listing: BTreeMap<KeyBytes, BTreeSet<usize>>,
+	/// For every member that a fact gives a role, the facts that do, likewise.
+	giving: BTreeMap<EntityId, BTreeSet<usize>>,
 	/// Each fact's index, by its ID.
 	index: BTreeMap<ChangeId, usize>,
 	/// What each fact knows of the groups, and the keys that the groups in the space list
@@ -477,9 +482,17 @@ impl<'a> Members<'a> {
 		codes: &'a Codes,
 	) -> Self {
 		let mut revoking: BTreeMap<KeyBytes, Vec<usize>> = BTreeMap::new();
+		let mut listing: BTreeMap<KeyBytes, BTreeSet<usize>> = BTreeMap::new();
+		let mut giving: BTreeMap<EntityId, BTreeSet<usize>> = BTreeMap::new();
 		for (at, fact) in facts.iter().enumerate() {
 			for key in &fact.revokes {
 				revoking.entry(*key).or_default().push(at);
+			}
+			for (_, key) in &fact.lists {
+				listing.entry(*key).or_default().insert(at);
+			}
+			for (member, _) in &fact.roles {
+				giving.entry(*member).or_default().insert(at);
 			}
 		}
 		let (admin_since, authors) = admins_since(facts, never);
@@ -491,6 +504,8 @@ impl<'a> Members<'a> {
 			reach,
 			space,
 			revoking,
+			listing,
+			giving,
 			index: facts
 				.iter()
 				.enumerate()
@@ -533,10 +548,9 @@ impl<'a> Members<'a> {
 		let who = self.who(at, labels);
 		let listed_for = || {
 			let key = &self.facts[at].author;
-			let counting = (self.ancestors[at].iter().rev()).find(|&&listing| {
-				labels[listing] == Label::Counts && self.facts[listing].lists(key)
-			});
-			(counting.and_then(|&listing| self.facts[listing].owner_of(key)))
+			let mut listings = self.listings_before(at, key).rev();
+			let counting = listings.find(|&listing| labels[listing] == Label::Counts);
+			(counting.and_then(|listing| self.facts[listing].owner_of(key)))
 				.or(self.authors[at])
 				.filter(|_| who.most.is_some())
 		};
@@ -626,10 +640,8 @@ impl<'a> Members<'a> {
 	/// by which it lists its author, as no counting fact that it builds on lists them.
 	pub(super) fn waits_for_code(&self, at: usize, labels: &[Label]) -> bool {
 		self.facts[at].by_code.is_some()
-			&& !(self.ancestors[at].iter()).any(|&listing| {
-				labels[listing] == Label::Counts
-					&& self.facts[listing].lists(&self.facts[at].author)
-			})
+			&& !(self.listings_before(at, &self.facts[at].author))
+				.any(|listing| labels[listing] == Label::Counts)
 			&& self.code_holds(at, labels) == CodeHolds::Unless
 	}
 
@@ -1079,6 +1091,16 @@ impl<'a> Members<'a> {
 		}))
 	}
 
+	/// The facts that list a key, of those that fact `at` builds on, in their order.
+	fn listings_before(
+		&self,
+		at: usize,
+		key: &KeyBytes,
+	) -> impl DoubleEndedIterator<Item = usize> + use<'_> {
+		let listings = self.listing.get(key).into_iter().flatten().copied();
+		listings.filter(move |listing| self.ancestors[at].contains(listing))
+	}
+
 	/// The members that a key could belong to at fact `at`, whichever of the undecided facts
 	/// count, with `None` for nobody: the owner that the latest counting fact it builds on that
 	/// lists the key names; or, for a key that no such fact lists and that lists itself at `at`
@@ -1086,8 +1108,8 @@ impl<'a> Members<'a> {
 	/// unless the code lists nobody. So who lists a key again for its owner has nobody wait.
 	fn owners(&self, key: &KeyBytes, at: usize, labels: &[Label]) -> BTreeSet<Option<EntityId>> {
 		let mut owners = BTreeSet::new();
-		for &listing in self.ancestors[at].iter().rev() {
-			if labels[listing] == Label::SetAside || !self.facts[listing].lists(key) {
+		for listing in self.listings_before(at, key).rev() {
+			if labels[listing] == Label::SetAside {
 				continue;
 			}
 			owners.insert(self.facts[listing].owner_of(key));
@@ -1111,7 +1133,12 @@ impl<'a> Members<'a> {
 	/// give a member, whichever of the undecided ones count: of those that no other of them
 	/// builds on, the lowest.
 	fn role(&self, member: EntityId, at: usize, labels: &[Label]) -> (Role, Role) {
-		let given = self.said(at, labels, |fact| fact.role_of(member));
+		let givers = (self.giving.get(&member).into_iter())
+			.flat_map(|givers| self.ancestors[at].intersection(givers));
+		let given: Vec<(usize, Role)> = givers
+			.filter(|giver| labels[**giver] != Label::SetAside)
+			.filter_map(|&giver| Some((giver, self.facts[giver].role_of(member)?)))
+			.collect();
 		self.answers(&given, Role::None, at, labels)
 	}
 
@@ -1419,11 +1446,11 @@ impl<'a> Members<'a> {
 		labels: &[Label],
 	) -> Vec<(usize, bool)> {
 		let mut lowering = Vec::new();
-		for (other, fact) in self.facts.iter().enumerate() {
+		for &other in self.giving.get(&path.record).into_iter().flatten() {
 			if labels[other] == Label::SetAside {
 				continue;
 			}
-			let lower = fact.role_of(path.record).filter(|role| *role < most);
+			let lower = (self.facts[other].role_of(path.record)).filter(|role| *role < most);
 			let Some(role) = lower.filter(|_| self.is_apart(at, other)) else {
 				continue;
 			};

@@ -316,11 +316,63 @@ impl World {
 		let facts: Vec<Fact> = (changes.iter().enumerate())
 			.map(|(at, &(author, act))| self.make_fact(Place::Space, at, (author, act), step))
 			.collect();
-		let of_id: BTreeMap<ChangeId, usize> = (0..changes.len())
+		self.decide_facts(&facts, below)
+	}
+
+	/// The facts of a space where a viewer, as often as `rings` says, lists three new devices, each
+	/// of which then revokes the next, knowing nothing that another revoked; with what each knows.
+	pub(super) fn rings(&mut self, rings: usize) -> (Vec<Fact>, Vec<BTreeSet<usize>>) {
+		const DEVICES: [Key; 3] = [Key::PartnersNew, Key::Laptop, Key::SistersNew];
+		const STEP: u64 = 1_000;
+		let mut rng = TestRng::new("rings");
+		let mut facts = Vec::new();
+		let mut below = Vec::new();
+		// What a viewer's devices know: who is in the space, and which devices are listed.
+		let mut listed = BTreeSet::new();
+		let mut add = |fact: Fact, listed: &BTreeSet<usize>| {
+			facts.push(fact);
+			below.push(listed.clone());
+		};
+		let begins = [
+			(Key::Desktop, Act::Found { members: true }),
+			(Key::Desktop, Act::Invite(Key::Partners, Role::Viewer)),
+		];
+		for (at, change) in begins.into_iter().enumerate() {
+			add(self.make_fact(Place::Space, at, change, STEP), &listed);
+			listed.insert(at);
+		}
+		for first in (0..rings).map(|ring| begins.len() + 2 * DEVICES.len() * ring) {
+			for key in DEVICES {
+				let encryption = DecryptionKey::generate(&mut rng).encryption_key();
+				self.keys[key as usize] = (rng.signing_key(), encryption);
+			}
+			for (at, key) in (first..).zip(DEVICES) {
+				let lists = (Key::Partners, Act::List(key, Person::Partner));
+				add(self.make_fact(Place::Space, at, lists, STEP), &listed);
+				listed.insert(at);
+			}
+			for (place, key) in DEVICES.into_iter().enumerate() {
+				let at = first + DEVICES.len() + place;
+				let next = DEVICES[(place + 1) % DEVICES.len()];
+				let revokes = (key, Act::Revoke(next));
+				add(self.make_fact(Place::Space, at, revokes, STEP), &listed);
+			}
+		}
+		(facts, below)
+	}
+
+	/// Which of some facts of the space count, by their places, where each knows those that
+	/// `below` says of it.
+	pub(super) fn decide_facts(
+		&self,
+		facts: &[Fact],
+		below: &[BTreeSet<usize>],
+	) -> BTreeSet<usize> {
+		let of_id: BTreeMap<ChangeId, usize> = (0..facts.len())
 			.map(|at| (change_id(Place::Space, at), at))
 			.collect();
 		let Ok(counting) =
-			decide::<Infallible>(&facts, Some(below), (self.space, None), |earlier, of| {
+			decide::<Infallible>(facts, Some(below), (self.space, None), |earlier, of| {
 				let (earlier, of) = (of_id[&earlier], of_id[&of]);
 				Ok(earlier == of || below[of].contains(&earlier))
 			});
