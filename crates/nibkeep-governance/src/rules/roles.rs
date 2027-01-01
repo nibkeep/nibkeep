@@ -341,9 +341,8 @@ pub(super) struct Members<'a> {
 	people: RefCell<BTreeMap<usize, Rc<Who>>>,
 	/// Each fact's verdict, once decided, likewise.
 	verdicts: RefCell<BTreeMap<usize, Verdict>>,
-	/// Which facts saw each claim, in their order, and whether it is void, once both are
-	/// decided, likewise.
-	seen: RefCell<BTreeMap<usize, Rc<(Vec<usize>, bool)>>>,
+	/// What each claim comes to, once decided, likewise.
+	claimed: RefCell<BTreeMap<usize, Rc<Claimed>>>,
 	/// The facts taken to count though the recovery code by which each lists its author could
 	/// still be revoked ([`Members::settle`]).
 	settled: RefCell<BTreeSet<usize>>,
@@ -355,6 +354,14 @@ pub(super) struct Members<'a> {
 	/// For each fact that lists its author by a recovery code, the facts that name the code
 	/// and those that revoke it.
 	codes: &'a Codes,
+}
+
+/// What a claim to the admin role comes to, whoever asks.
+struct Claimed {
+	/// The facts that saw it, in their order.
+	seers: Vec<usize>,
+	/// Whether it is withdrawn, or rejected in time.
+	void: bool,
 }
 
 /// Whether the recovery code by which a fact lists its author lists them, as far as decided.
@@ -492,7 +499,7 @@ impl<'a> Members<'a> {
 			groups: RefCell::default(),
 			people: RefCell::default(),
 			verdicts: RefCell::default(),
-			seen: RefCell::default(),
+			claimed: RefCell::default(),
 			settled: RefCell::default(),
 			codes,
 			chosen: facts
@@ -543,7 +550,7 @@ impl<'a> Members<'a> {
 	pub(super) fn forget_decided(&self) {
 		self.people.borrow_mut().clear();
 		self.verdicts.borrow_mut().clear();
-		self.seen.borrow_mut().clear();
+		self.claimed.borrow_mut().clear();
 		self.settled.borrow_mut().clear();
 	}
 
@@ -907,11 +914,15 @@ impl<'a> Members<'a> {
 		let Some(claimant) = (deciding.person_of)(claim)? else {
 			return Some(false);
 		};
-		let decided = self.seen_and_void(claim, &claimant, labels);
+		let claimed = self.claimed(claim, &claimant, labels);
 		// The earliest change that `at` builds on and that shows another member saw it.
 		let known = &self.ancestors[at];
-		let seer = if let Some((seers, _)) = decided.as_deref() {
-			seers.iter().find(|seer| known.contains(seer)).copied()
+		let seer = if let Some(claimed) = &claimed {
+			claimed
+				.seers
+				.iter()
+				.find(|seer| known.contains(seer))
+				.copied()
 		} else {
 			let seers = deciding.seers(claim, &claimant, known.iter().copied(), 1)?;
 			seers.first().copied()
@@ -923,8 +934,8 @@ impl<'a> Members<'a> {
 			return Some(false);
 		};
 		// A withdrawal, or a rejection in time, voids it, by when it was first seen of all.
-		let void = if let Some((_, void)) = decided.as_deref() {
-			*void
+		let void = if let Some(claimed) = &claimed {
+			claimed.void
 		} else {
 			let all = (claim + 1)..self.facts.len();
 			let first = deciding.seers(claim, &claimant, all, 1)?;
@@ -937,16 +948,10 @@ impl<'a> Members<'a> {
 		Some(!undoing_only || !self.undoes_not(at, labels)?)
 	}
 
-	/// Which facts saw a claim by the person whose records are `claimant`, in their order, and
-	/// whether it is void: found once, as neither hangs on who asks. `None` while one of them is
-	/// undecided.
-	fn seen_and_void(
-		&self,
-		claim: usize,
-		claimant: &Records,
-		labels: &[Label],
-	) -> Option<Rc<(Vec<usize>, bool)>> {
-		if let Some(found) = self.seen.borrow().get(&claim) {
+	/// What a claim by the person whose records are `claimant` comes to, found once; `None`
+	/// while any of it is undecided.
+	fn claimed(&self, claim: usize, claimant: &Records, labels: &[Label]) -> Option<Rc<Claimed>> {
+		if let Some(found) = self.claimed.borrow().get(&claim) {
 			return Some(Rc::clone(found));
 		}
 		let mut deciding = self.deciding_claims(labels);
@@ -954,8 +959,8 @@ impl<'a> Members<'a> {
 		let seers = deciding.seers(claim, claimant, all, usize::MAX)?;
 		let first = seers.first().map(|&first| self.facts[first].order.0);
 		let void = deciding.void(claim, first)?;
-		let found = Rc::new((seers, void));
-		self.seen.borrow_mut().insert(claim, Rc::clone(&found));
+		let found = Rc::new(Claimed { seers, void });
+		self.claimed.borrow_mut().insert(claim, Rc::clone(&found));
 		Some(found)
 	}
 
