@@ -8,14 +8,14 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::common::holders::{
-	PATIENCE, Paired, Stops, Told, call, caller, clock, free_port, hold, paired, told, wait_until,
+	PATIENCE, Paired, Stops, Told, call, caller, clock, hold, paired, told, wait_until,
 };
 use crate::common::{library, today};
 use nibkeep_model::{Value, fields};
 use nibkeep_net::Protocol;
 use nibkeep_node::{Edit, Library, Syncing};
 use nibkeep_sync::{Reason, SyncError, Transport, TransportError};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 /// The address of a holder on `port` of this computer.
 fn at(port: u16) -> [SocketAddr; 1] {

@@ -19,7 +19,7 @@ use nibkeep_node::{
 };
 use nibkeep_std::CONTENT;
 use nibkeep_sync::Holder;
-use nibkeep_testkit::{TestRng, assert_empty};
+use nibkeep_testkit::{TestRng, assert_empty, free_port};
 
 use crate::common::copies::{DESK, Devices, LAPTOP, THIRD, new_folder, scratch, write_at};
 use crate::common::place_turns::{DESK_PASSPHRASE, LAPTOP_PASSPHRASE};
@@ -27,7 +27,7 @@ use crate::common::{
 	invite_member, library, now, pair_ai_agent_named, replica_keys, sync_in_memory, user_library,
 };
 use crate::purging_versions::{Comes, sync_two_apart};
-use crate::role::{Stops, clock, endpoint, free_port, laptop_and_desk, run_holder, wait_until};
+use crate::role::{Stops, clock, endpoint, laptop_and_desk, run_holder, wait_until};
 
 const FILES: &[(&str, &[u8])] = &[("a.md", b"a\n"), ("b.md", b"b\n")];
 

@@ -5,7 +5,7 @@
 
 use crate::common;
 
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -16,7 +16,7 @@ use nibkeep_node::{
 	Background, BackgroundOptions, Closed, Held, HeldUntil, Holding, Library, NetworkOptions,
 	PairingCode, Records, Role, Until,
 };
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 /// How long a test waits for what holders do: longer than a place rests at most after a slow look
 /// at it, a minute. Where nothing tells them that a file was saved, as on Android, they look every
@@ -79,14 +79,6 @@ fn records(closed: &Closed) -> Records {
 
 pub(crate) fn endpoint(closed: &Closed) -> [u8; 32] {
 	closed.open().expect("opens").endpoint()
-}
-
-/// A UDP port that is free now, on this computer.
-pub(crate) fn free_port() -> u16 {
-	UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// How many runs the holders began.

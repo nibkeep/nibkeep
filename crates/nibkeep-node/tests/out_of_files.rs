@@ -11,8 +11,9 @@ mod common;
 use std::fs::File;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use common::holders::{Stops, Told, call, caller, free_port, hold, paired, told, wait_until};
+use common::holders::{Stops, Told, call, caller, hold, paired, told, wait_until};
 use nibkeep_sync::{Reason, SyncError};
+use nibkeep_testkit::free_port;
 use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
 
 #[test]

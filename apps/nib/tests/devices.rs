@@ -7,6 +7,7 @@ use clap::Parser;
 use nibkeep_cli::{Cli, CliError};
 use nibkeep_node::NodeError;
 use nibkeep_node::at_login::FirewallBlock;
+use nibkeep_testkit::free_port;
 
 #[test]
 fn a_new_library_lists_this_device_alone() {
@@ -383,14 +384,6 @@ fn hold(
 		&mut |_| {},
 	)
 	.expect("holds");
-}
-
-/// A UDP port that is free now.
-fn free_port() -> u16 {
-	std::net::UdpSocket::bind((std::net::Ipv4Addr::LOCALHOST, 0))
-		.and_then(|socket| socket.local_addr())
-		.expect("binds")
-		.port()
 }
 
 /// Pairs a library on a device named desk, in a folder of its own named after `name`, with

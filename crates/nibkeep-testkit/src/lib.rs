@@ -140,6 +140,9 @@ pub fn millis_at(date: &str, hour: u8, minute: u8) -> u64 {
 /// where a test runs as an app that may only write in its own container, and whose path is
 /// known only on the phone, the default is the app's temporary directory instead.
 ///
+/// Where `cargo nextest` runs each test in a process of its own, each has a directory of its
+/// own below that one: a name that no other test of a process takes may be one of another's.
+///
 /// On iOS, the first call also raises the process's limit of open files, as
 /// [`allow_more_open_files`] does.
 ///
@@ -150,7 +153,7 @@ pub fn millis_at(date: &str, hour: u8, minute: u8) -> u64 {
 #[must_use]
 pub fn test_directory(default: impl AsRef<Path>) -> PathBuf {
 	allow_more_open_files();
-	match std::env::var_os("NIBKEEP_TEST_DIR") {
+	let directory = match std::env::var_os("NIBKEEP_TEST_DIR") {
 		Some(directory) => {
 			let directory = PathBuf::from(directory);
 			assert!(
@@ -161,7 +164,39 @@ pub fn test_directory(default: impl AsRef<Path>) -> PathBuf {
 		}
 		None if cfg!(target_os = "ios") => std::env::temp_dir(),
 		None => default.as_ref().to_owned(),
+	};
+	match std::env::var("NEXTEST_TEST_NAME") {
+		Ok(test) => directory.join(short_name(&test)),
+		Err(_) => directory,
 	}
+}
+
+/// A name for the directory of a test: short, as Windows bounds the length of a path, which the
+/// tests of long names come close to.
+fn short_name(test: &str) -> String {
+	use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+	let mut hasher = DefaultHasher::new();
+	test.hash(&mut hasher);
+	format!("{:08x}", hasher.finish() >> 32)
+}
+
+/// A UDP port that no program holds now, for a test that states it before it takes it. It is
+/// none of those that the system hands out to whoever asks for any, which the tests that run
+/// meanwhile, in other processes too, could be given before this one takes it.
+///
+/// # Panics
+///
+/// Panics if none of a few hundred ports is free.
+#[must_use]
+pub fn free_port() -> u16 {
+	use std::hash::{BuildHasher as _, RandomState};
+	(0..300_u16)
+		.map(|attempt| {
+			let random = RandomState::new().hash_one(attempt) % 10_000;
+			20_000 + u16::try_from(random).expect("below 10,000")
+		})
+		.find(|port| std::net::UdpSocket::bind(("0.0.0.0", *port)).is_ok())
+		.expect("a free port")
 }
 
 /// The name of the test running on this thread, with its file's module, such as

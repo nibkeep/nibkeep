@@ -13,14 +13,12 @@ use std::time::Duration;
 use image::ImageFormat;
 use nibkeep_base::EntityId;
 use nibkeep_node::{Closed, FolderPoint, Held, LivePass, NodeError, Pace, PlaceMode};
-use nibkeep_testkit::TestRng;
+use nibkeep_testkit::{TestRng, free_port};
 
 use crate::common::copies::{new_folder, scratch, write_at};
 use crate::common::{self, library, now};
 use crate::place_saves::{expected, texts};
-use crate::role::{
-	Stops, clock, endpoint, free_port, laptop_and_desk, run_holder_telling, wait_until,
-};
+use crate::role::{Stops, clock, endpoint, laptop_and_desk, run_holder_telling, wait_until};
 use crate::thumbnails::picture;
 
 /// Sets how the place of `folder` keeps in step.
