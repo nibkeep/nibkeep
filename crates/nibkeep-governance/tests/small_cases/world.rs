@@ -306,15 +306,15 @@ impl World {
 		counting
 	}
 
-	/// Which of some changes count, by their places, where each knows those that `below` says
-	/// of it: for more of them than a [`Set`] holds.
+	/// Which of some changes, made `step` milliseconds apart, count, by their places, where each
+	/// knows those that `below` says of it: for more of them than a [`Set`] holds.
 	pub(super) fn decide_many(
 		&mut self,
-		changes: &[(Key, Act)],
+		(changes, step): (&[(Key, Act)], u64),
 		below: &[BTreeSet<usize>],
 	) -> BTreeSet<usize> {
 		let facts: Vec<Fact> = (changes.iter().enumerate())
-			.map(|(at, &(author, act))| self.make_fact(Place::Space, at, (author, act), 1_000))
+			.map(|(at, &(author, act))| self.make_fact(Place::Space, at, (author, act), step))
 			.collect();
 		let of_id: BTreeMap<ChangeId, usize> = (0..changes.len())
 			.map(|at| (change_id(Place::Space, at), at))

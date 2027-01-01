@@ -8,7 +8,7 @@ use nibkeep_governance::Role;
 
 use super::groups::{self, GroupAct};
 use super::world::{Act, Case, Change, Key, Person, Set, World, holds};
-use super::{SECOND, check, set, shared};
+use super::{DAY, SECOND, check, set, shared};
 
 /// What is added to a beginning whose changes each know those before: by whom, and which of
 /// what is added it builds on, by their places here, with all of the beginning.
@@ -587,9 +587,9 @@ fn a_revocation_waits_for_nothing_that_only_tells_who_else_its_author_is() {
 	}
 }
 
-/// Three devices of a viewer that revoke each other, and what one of them wrote after about
-/// its member's own role, all undecided together: telling what they come to takes no longer
-/// than there are changes to go through for each, however many there are.
+/// Three devices of a viewer that revoke each other, and what one or two of them wrote after
+/// about their member's own role, all undecided together: telling what they come to takes no
+/// longer than there are changes to go through for each, however many there are.
 #[test]
 fn many_changes_that_wait_together_are_decided_soon() {
 	let partner = Person::Partner;
@@ -606,17 +606,53 @@ fn many_changes_that_wait_together_are_decided_soon() {
 		(Key::Laptop, Act::Revoke(Key::Partners)),
 	]);
 	let ring = changes.len();
-	changes.extend([(Key::Partners, Act::Give(partner, Role::None)); 400]);
+	for writers in [&[Key::Partners][..], &[Key::Partners, Key::PartnersNew]] {
+		let mut changes = changes.clone();
+		let writes = writers
+			.iter()
+			.map(|key| (*key, Act::Give(partner, Role::None)));
+		changes.extend(writes.cycle().take(1_000));
+		// Each of a device's own builds on those that it wrote before.
+		let below: Vec<BTreeSet<usize>> = (0..changes.len())
+			.map(|at| match at {
+				at if at < begun => (0..at).collect(),
+				at if at < ring => (0..begun).collect(),
+				at => {
+					let first = ring + (at - ring) % writers.len();
+					(0..begun)
+						.chain((first..at).step_by(writers.len()))
+						.collect()
+				}
+			})
+			.collect();
+		are_decided_soon((&changes, SECOND), &below);
+	}
+}
+
+/// An editor who claims the admin role once a month, again and again, and then gives roles,
+/// which each claim could allow: what a claim comes to is found once, however many ask.
+#[test]
+fn many_claims_are_decided_soon() {
+	let mut changes = vec![
+		(Key::Desktop, Act::Found { members: true }),
+		(Key::Desktop, Act::Invite(Key::Partners, Role::Editor)),
+		(Key::Desktop, Act::Invite(Key::Sisters, Role::Viewer)),
+	];
+	changes.extend([(Key::Partners, Act::Claim(Person::Partner)); 300]);
+	changes.extend([(Key::Partners, Act::Give(Person::Sister, Role::Editor)); 300]);
+	// None of the roles that they give builds on another.
 	let below: Vec<BTreeSet<usize>> = (0..changes.len())
-		.map(|at| match at {
-			at if at < begun => (0..at).collect(),
-			at if at < ring => (0..begun).collect(),
-			at => (0..begun).chain(ring..at).collect(),
-		})
+		.map(|at| (0..at.min(303)).collect())
 		.collect();
+	are_decided_soon((&changes, 31 * DAY), &below);
+}
+
+/// That deciding which of some changes count, made a step apart, where each knows those that
+/// `below` says of it, takes about as long as it does now, and not many times that.
+fn are_decided_soon((changes, step): (&[(Key, Act)], u64), below: &[BTreeSet<usize>]) {
 	let start = Instant::now();
-	let counting = World::new().decide_many(&changes, &below);
+	let counting = World::new().decide_many((changes, step), below);
 	let took = start.elapsed();
-	println!("{} count, in {took:?}", counting.len());
-	assert!(took < Duration::from_secs(60), "it took {took:?}");
+	println!("{} count of {}, in {took:?}", counting.len(), changes.len());
+	assert!(took < Duration::from_secs(20), "it took {took:?}");
 }

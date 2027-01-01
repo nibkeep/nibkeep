@@ -341,6 +341,9 @@ pub(super) struct Members<'a> {
 	people: RefCell<BTreeMap<usize, Rc<Who>>>,
 	/// Each fact's verdict, once decided, likewise.
 	verdicts: RefCell<BTreeMap<usize, Verdict>>,
+	/// Which facts saw each claim, in their order, and whether it is void, once both are
+	/// decided, likewise.
+	seen: RefCell<BTreeMap<usize, Rc<(Vec<usize>, bool)>>>,
 	/// The facts taken to count though the recovery code by which each lists its author could
 	/// still be revoked ([`Members::settle`]).
 	settled: RefCell<BTreeSet<usize>>,
@@ -489,6 +492,7 @@ impl<'a> Members<'a> {
 			groups: RefCell::default(),
 			people: RefCell::default(),
 			verdicts: RefCell::default(),
+			seen: RefCell::default(),
 			settled: RefCell::default(),
 			codes,
 			chosen: facts
@@ -534,11 +538,12 @@ impl<'a> Members<'a> {
 			.map_or((true, None), |member| self.seniority(member))
 	}
 
-	/// Forgets the people and verdicts found for facts, as the labels they were decided by are
-	/// to be decided anew.
+	/// Forgets the people, verdicts and claims found for facts, as the labels they were decided
+	/// by are to be decided anew.
 	pub(super) fn forget_decided(&self) {
 		self.people.borrow_mut().clear();
 		self.verdicts.borrow_mut().clear();
+		self.seen.borrow_mut().clear();
 		self.settled.borrow_mut().clear();
 	}
 
@@ -902,24 +907,56 @@ impl<'a> Members<'a> {
 		let Some(claimant) = (deciding.person_of)(claim)? else {
 			return Some(false);
 		};
+		let decided = self.seen_and_void(claim, &claimant, labels);
 		// The earliest change that `at` builds on and that shows another member saw it.
-		let known = self.ancestors[at].iter().copied();
-		let Some(&seer) = deciding.seers(claim, &claimant, known, 1)?.first() else {
+		let known = &self.ancestors[at];
+		let seer = if let Some((seers, _)) = decided.as_deref() {
+			seers.iter().find(|seer| known.contains(seer)).copied()
+		} else {
+			let seers = deciding.seers(claim, &claimant, known.iter().copied(), 1)?;
+			seers.first().copied()
+		};
+		let Some(seer) = seer else {
 			return Some(false);
 		};
 		let Some(undoing_only) = given_at(self.facts[seer].order.0, self.facts[at].order.0) else {
 			return Some(false);
 		};
 		// A withdrawal, or a rejection in time, voids it, by when it was first seen of all.
-		let all = (claim + 1)..self.facts.len();
-		let first = deciding
-			.seers(claim, &claimant, all, 1)?
-			.first()
-			.map(|&first| self.facts[first].order.0);
-		if deciding.void(claim, first)? {
+		let void = if let Some((_, void)) = decided.as_deref() {
+			*void
+		} else {
+			let all = (claim + 1)..self.facts.len();
+			let first = deciding.seers(claim, &claimant, all, 1)?;
+			let first = first.first().map(|&first| self.facts[first].order.0);
+			deciding.void(claim, first)?
+		};
+		if void {
 			return Some(false);
 		}
 		Some(!undoing_only || !self.undoes_not(at, labels)?)
+	}
+
+	/// Which facts saw a claim by the person whose records are `claimant`, in their order, and
+	/// whether it is void: found once, as neither hangs on who asks. `None` while one of them is
+	/// undecided.
+	fn seen_and_void(
+		&self,
+		claim: usize,
+		claimant: &Records,
+		labels: &[Label],
+	) -> Option<Rc<(Vec<usize>, bool)>> {
+		if let Some(found) = self.seen.borrow().get(&claim) {
+			return Some(Rc::clone(found));
+		}
+		let mut deciding = self.deciding_claims(labels);
+		let all = (claim + 1)..self.facts.len();
+		let seers = deciding.seers(claim, claimant, all, usize::MAX)?;
+		let first = seers.first().map(|&first| self.facts[first].order.0);
+		let void = deciding.void(claim, first)?;
+		let found = Rc::new((seers, void));
+		self.seen.borrow_mut().insert(claim, Rc::clone(&found));
+		Some(found)
 	}
 
 	/// How to decide claims, by what is decided of the facts.
@@ -1387,23 +1424,26 @@ impl<'a> Members<'a> {
 			};
 			let mut surely = role < least;
 			// Of two that lower each other's authors, the junior admin's sets nothing aside.
-			let need = match self.verdict(other, labels) {
-				Verdict::Allowed { need } => Some(need),
-				Verdict::Undecided => Some((Role::None, Role::Admin)),
-				Verdict::Refused => None,
-			};
-			if let Some((less, more)) = need.filter(|_| !path.by_group) {
-				let who = self.who(other, labels);
-				let is_junior = |need: Role| {
-					move |theirs: &EntityId| {
-						(self.facts[at].role_of(*theirs)).is_some_and(|role| role < need)
-							&& self.seniority(*theirs) > self.seniority(path.record)
-					}
-				};
-				if who.members.iter().all(is_junior(less)) {
-					continue;
+			let is_junior = |need: Role| {
+				move |theirs: &EntityId| {
+					(self.facts[at].role_of(*theirs)).is_some_and(|role| role < need)
+						&& self.seniority(*theirs) > self.seniority(path.record)
 				}
-				surely &= !who.members.iter().any(is_junior(more));
+			};
+			// What the other needs takes long to tell, and matters only for such two.
+			if !path.by_group && !self.facts[at].roles.is_empty() {
+				let who = self.who(other, labels);
+				if who.members.iter().any(is_junior(Role::Admin)) {
+					let (less, more) = match self.verdict(other, labels) {
+						Verdict::Allowed { need } => need,
+						Verdict::Undecided => (Role::None, Role::Admin),
+						Verdict::Refused => (Role::None, Role::None),
+					};
+					if who.members.iter().all(is_junior(less)) {
+						continue;
+					}
+					surely &= !who.members.iter().any(is_junior(more));
+				}
 			}
 			lowering.push((other, surely));
 		}
