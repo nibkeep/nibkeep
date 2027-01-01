@@ -6,10 +6,11 @@
 use std::fs;
 
 use nibkeep_crypto::PassphraseParams;
-use nibkeep_node::{Commit, Library, NewProtection, NodeError, Save, Saved, Unlocker};
+use nibkeep_node::{Commit, FolderPoint, Library, NewProtection, NodeError, Save, Saved, Unlocker};
 use nibkeep_std::SECRET_CONTENT;
 use nibkeep_testkit::assert_empty;
 
+use crate::common::copies::{DESK, Devices, scratch};
 use crate::common::now;
 use crate::place_saves::{Place, list};
 
@@ -253,4 +254,64 @@ fn an_ai_client_never_has_the_secrets_of_the_library_that_it_works_on() {
 	));
 	assert!(!place.library.unlock_kept_secrets().expect("reads"));
 	assert!(!place.library.secrets_unlocked(personal));
+}
+
+/// Two devices whose folders held the same secret file before the desk took its own for the
+/// library's folder, with its secrets locked: so the desk could not tell, and kept a save.
+fn with_a_copy_taken_in_locked(name: &str) -> Devices {
+	let token = b"TOKEN=one\n";
+	let mut devices = Devices::with_secrets(name, 1, &[(".env", token)]);
+	let root = scratch(&format!("{name}, the desk's own"));
+	devices.join_without_copy("desk", root.clone());
+	devices.write(DESK, ".env", token);
+	let (folder, at) = (devices.folder, devices.tick());
+	let desk = &mut devices.libraries[DESK];
+	desk.lock_secrets();
+	let personal = desk.personal_space();
+	desk.write_folder(
+		personal,
+		folder,
+		&root,
+		FolderPoint::Now,
+		at,
+		&mut devices.rng,
+	)
+	.expect("takes the folder");
+	devices.status(DESK);
+	let saves = list(&devices.libraries[DESK], folder);
+	assert_eq!(saves.len(), 1);
+	assert!(matches!(saves[0].saved, Saved::Secret { .. }));
+	assert!(!saves[0].is_past);
+	devices
+}
+
+#[test]
+fn a_save_of_a_secret_file_goes_once_the_secrets_tell_that_a_version_holds_it() {
+	let mut devices = with_a_copy_taken_in_locked("saves of a secret taken in");
+	let desk = &mut devices.libraries[DESK];
+	desk.unlock_secrets(&SECRETS).expect("unlocks");
+	assert_empty!(devices.status(DESK).changes);
+	assert_empty!(list(&devices.libraries[DESK], devices.folder));
+}
+
+#[test]
+fn a_save_of_a_secret_file_left_open_is_past_once_its_copy_is_known_also_when_locked() {
+	let mut devices = with_a_copy_taken_in_locked("saves of a secret left open");
+	// The saves from before the desk could tell, as a version that did not note it left them.
+	let kept = (devices.libraries[DESK].directory()).join("saves.sqlite");
+	let before = kept.with_file_name("saves before");
+	devices.while_closed(DESK, || {
+		fs::copy(&kept, &before).expect("copies");
+	});
+	let desk = &mut devices.libraries[DESK];
+	desk.unlock_secrets(&SECRETS).expect("unlocks");
+	assert_empty!(devices.status(DESK).changes);
+	devices.while_closed(DESK, || {
+		fs::rename(&before, &kept).expect("puts back");
+	});
+	devices.libraries[DESK].lock_secrets();
+	assert_empty!(devices.status(DESK).changes);
+	let saves = list(&devices.libraries[DESK], devices.folder);
+	assert_eq!(saves.len(), 1);
+	assert!(saves[0].is_past && saves[0].entity.is_some());
 }

@@ -124,7 +124,8 @@ pub(super) struct KeptEdits {
 	pub(super) left: BTreeSet<String>,
 }
 
-/// A file or link that a commit, or a version of a live place, recorded.
+/// A file or link that a commit, or a version of a live place, recorded, or whose copy was found
+/// to hold a version.
 #[derive(Clone, Debug)]
 pub(super) struct Became {
 	pub(super) path: String,
@@ -541,10 +542,10 @@ impl Library {
 		Ok(from)
 	}
 
-	/// Notes what a commit, or a version of a live place, recorded: the saves until then are
-	/// past, and those that hold what the version does go. Of what is a secret file now, those
-	/// that were kept before anything said so go too, as only the library's key protects them.
-	/// If that fails, they only count as not committed for longer.
+	/// Notes what a version holds, recorded here or found to hold what a copy does: the saves
+	/// until then are past, and those that hold what the version does go. Of what is a secret
+	/// file now, those that were kept before anything said so go too, as only the library's key
+	/// protects them. If that fails, they only count as not committed for longer.
 	pub(super) fn note_became(&self, folder: EntityId, became: &[Became]) {
 		if became.is_empty() || !self.has_saves() {
 			return;
@@ -586,7 +587,8 @@ impl Library {
 	}
 
 	/// The saves of secret files that hold what a version recorded of them does: only opened
-	/// do they tell, as each is sealed anew. A commit of a secret file has the secrets unlocked.
+	/// do they tell, as each is sealed anew. A commit of a secret file has the secrets unlocked;
+	/// where they are locked, none is told, and each only becomes past.
 	fn sealed_as_recorded(&self, folder: EntityId, became: &[Became]) -> Vec<SaveId> {
 		if became.iter().all(|one| !one.secret) {
 			return Vec::new();
