@@ -56,6 +56,13 @@ pub(super) struct Offered {
 	pub(super) there: BTreeMap<SpaceId, BTreeSet<Hash>>,
 	/// Whether the replica refused something that the sync brought, as its disk is full.
 	pub(super) lacks_some: bool,
+	/// Whether the relay tells what the mailbox keeps, for its copies to count.
+	pub(super) counts: bool,
+	/// Whether the relay destroys at once what an order lets go, as its operator set no wait
+	/// time, so that nothing there counts.
+	pub(super) no_wait: bool,
+	/// The logs in which the mailbox takes what the replica sends.
+	pub(super) takes: BTreeSet<SpaceId>,
 }
 
 impl Offered {

@@ -67,6 +67,7 @@ fn types_are_listed() {
 		"\
 local.book                    1 field
 org.nibkeep.backup            6 fields
+org.nibkeep.counted-mailbox   1 field
 org.nibkeep.device            7 fields
 org.nibkeep.field-definition  12 fields
 org.nibkeep.group             1 field
@@ -144,7 +145,7 @@ fn types_have_a_json_form() {
 		listed[0],
 		json!({ "name": "local.book", "label": null, "labels": {}, "version": 1, "fields": 2 })
 	);
-	assert_eq!(listed.as_array().map(Vec::len), Some(45));
+	assert_eq!(listed.as_array().map(Vec::len), Some(46));
 	let grown = test.json(&["type", "add", "book", "isbn:text:lww"]);
 	assert_eq!(grown["version"], 2);
 	assert_eq!(grown["fields"][1]["name"], "local.isbn");

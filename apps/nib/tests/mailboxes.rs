@@ -488,3 +488,83 @@ fn a_mailboxs_plan_is_renewed_by_a_link_and_the_mailbox_moved_to_its_new_relay()
 		nibkeep_node::endpoint_text(&other.endpoint())
 	);
 }
+
+#[test]
+fn a_mailbox_marked_as_kept_away_from_home_counts_as_a_copy() {
+	let relay = TestMailbox::start(&[37; 32]);
+	let (mailbox, link) = mailbox_link(&relay, 7);
+	let mut test = library("mailbox marked");
+	test.nib(&["mailbox", "open", &link]).expect("opens");
+	let file = test.here.join("deed.txt");
+	std::fs::write(&file, "the deed of the house").expect("writes");
+	test.nib(&["file", "add", file.to_str().expect("text")])
+		.expect("adds");
+	let synced = |test: &mut Test| {
+		let _ = test.nib(&["sync", "--wait", "0"]);
+	};
+	synced(&mut test);
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(
+		shown.contains(
+			"  Counts as no copy: if its relay is away from home, nib mailbox mark --away says so\n"
+		),
+		"{shown}"
+	);
+	assert_eq!(test.json(&["mailbox", "list"])[0]["away"], false);
+	let disks = |test: &mut Test| {
+		let check = test.json(&["policy", "check"]);
+		check["disks"].as_array().expect("disks").len()
+	};
+	assert_eq!(disks(&mut test), 1);
+
+	// Where it is kept must be said, one way.
+	for wrong in [
+		&["nib", "mailbox", "mark"][..],
+		&["nib", "mailbox", "mark", "--away", "--home"],
+	] {
+		Cli::try_parse_from(wrong).expect_err("refuses");
+	}
+	let marked = test.nib(&["mailbox", "mark", "--away"]).expect("marks");
+	assert!(
+		marked.starts_with(&format!(
+			"Your mailbox {mailbox} at {} is kept away from home: the files that it keeps for good count as copies there",
+			relay.at()
+		)),
+		"{marked}"
+	);
+	synced(&mut test);
+	let shown = test.nib(&["mailbox", "list"]).expect("lists");
+	assert!(
+		shown.contains("  Kept away from home: the files that it keeps for good count as copies\n"),
+		"{shown}"
+	);
+	assert!(!shown.contains("Counts as no copy"), "{shown}");
+	assert_eq!(test.json(&["mailbox", "list"])[0]["away"], true);
+	let check = test.nib(&["policy", "check"]).expect("checks");
+	assert!(
+		check.contains("  the mailbox at 127.0.0.1; away from home, as told "),
+		"{check}"
+	);
+	let copies = test.json(&["file", "where", "deed.txt"]);
+	let copies = copies["copies"].as_array().expect("copies");
+	let there = copies
+		.iter()
+		.find(|copy| copy["disk"]["mailboxes"] != serde_json::json!([]))
+		.expect("in the mailbox");
+	assert_eq!(there["counts"], true);
+	assert_eq!(
+		there["disk"]["mailboxes"],
+		serde_json::json!([{
+			"mailbox": mailbox.to_string(),
+			"host": "127.0.0.1",
+			"member": null,
+		}])
+	);
+
+	let prefix = &mailbox.to_string()[..6];
+	let marked = test
+		.nib(&["mailbox", "mark", prefix, "--home"])
+		.expect("marks");
+	assert!(marked.ends_with("counts as no copy.\n"), "{marked}");
+	assert_eq!(disks(&mut test), 1);
+}

@@ -23,7 +23,7 @@ use crate::library::sync::{AskedFor, Joining, Replica, Sponsor, Syncing};
 use crate::library::taking::NewDevice;
 use crate::link::{Link, LinkKind};
 use crate::role::Records;
-use crate::{Closed, Library, MemberRole, NodeError};
+use crate::{AskedMailbox, Closed, Library, MemberRole, NodeError};
 
 /// An AI agent that pairing adds a replica of: its name, and the spaces besides the personal
 /// one chosen for it.
@@ -1718,6 +1718,9 @@ pub struct RemovalPass {
 	pub removed: Removed,
 	/// The syncs with the replicas asked to prove their copies.
 	pub synced: Vec<SyncedWith>,
+	/// The mailboxes asked to prove their copies, as they were to stand for some, each with
+	/// why it could not be asked, if so.
+	pub mailboxes: Vec<AskedMailbox>,
 	/// How many thumbnails made twice it purged, those this replica made of contents that
 	/// show another ([`Library::purge_thumbnails_made_twice`]).
 	pub thumbnails: usize,
@@ -1733,9 +1736,10 @@ pub struct RemovalPass {
 /// after the other, on the network or at its addresses, putting the challenges to it, and
 /// removes the copies whose proofs came in time ([`Library::remove_proven`]), marked in
 /// `records` while they go, and of two copies of one content that it holds the larger, which it
-/// reads until `stop` says to stop; then purges the thumbnails that it made twice
-/// ([`Library::purge_thumbnails_made_twice`]). A replica not found whose endpoint is among
-/// those `unreached` at their addresses at the last try is not connected to, and proves
+/// reads until `stop` says to stop. A mailbox of the person's is asked for proofs last, of the
+/// copies that the replicas asked leave it to stand for. Then it purges the thumbnails that it
+/// made twice ([`Library::purge_thumbnails_made_twice`]). A replica not found whose endpoint is
+/// among those `unreached` at their addresses at the last try is not connected to, and proves
 /// nothing in this pass. First, it destroys what purges destroyed whose wait has ended
 /// ([`Library::destroy_due`]).
 ///
@@ -1779,7 +1783,8 @@ pub fn remove_unkept(
 			Some(&mut removals),
 		));
 	}
-	let mut removed = library.remove_proven(&removals, records, (now(), stop), rng)?;
+	let (mut removed, mailboxes) =
+		crate::remove_with_mailboxes(library, network, (removals, records), (now, stop), rng)?;
 	// A purge that fails waits for the next pass, and what the pass did stands.
 	let thumbnails = library
 		.purge_thumbnails_made_twice(now(), rng)
@@ -1794,6 +1799,7 @@ pub fn remove_unkept(
 	Ok(RemovalPass {
 		removed,
 		synced,
+		mailboxes,
 		thumbnails,
 		destroyed,
 	})

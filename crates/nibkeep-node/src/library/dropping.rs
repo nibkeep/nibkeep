@@ -430,7 +430,7 @@ impl Library {
 		if self.other_holders(space)?.is_empty() {
 			refused.push(DropRefusal::OnlyDevice);
 		}
-		let copies = self.copies_by_disk(space, wall_millis)?;
+		let copies = self.copies_on_devices(space, wall_millis)?;
 		let needs = self.critical_needs(space)?;
 		let others: std::collections::BTreeSet<usize> = (0..copies.disks.len())
 			.filter(|&disk| disk != Copies::OWN)
@@ -463,7 +463,7 @@ impl Library {
 	/// What a drop of a space waits for now, as [`DropWait`] says.
 	fn drop_waits(&self, space: SpaceId, wall_millis: u64) -> Result<Vec<DropWait>, NodeError> {
 		let mut waits = Vec::new();
-		let copies = self.copies_by_disk(space, wall_millis)?;
+		let copies = self.copies_on_devices(space, wall_millis)?;
 		let needs = self.critical_needs(space)?;
 		let changes = self.change_copies(space, &copies, needs)?;
 		if changes.here_alone > 0 {

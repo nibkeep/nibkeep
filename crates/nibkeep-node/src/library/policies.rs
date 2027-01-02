@@ -102,7 +102,9 @@ pub(crate) fn is_own_field(field: &FieldName) -> bool {
 /// Whether a type is one of those of policies and rules, whose entities only the policy
 /// functions make.
 pub(crate) fn is_own_type(name: &TypeName) -> bool {
-	*name == STORAGE_POLICY || *name == STORAGE_RULE || *name == super::backups::BACKUP
+	[STORAGE_POLICY, STORAGE_RULE].contains(name)
+		|| *name == super::backups::BACKUP
+		|| *name == super::counted::COUNTED_MAILBOX
 }
 
 /// The definitions of the types of policies and rules, which NibKeep defines in code.
@@ -1540,7 +1542,7 @@ impl Library {
 	/// part by part, `part` entities at a time: first where its files were found, which
 	/// their origins say, in short, then the files, with the fields that rules look at. With
 	/// `without_own`, it counts only the files whose copies this replica's disk holds, as
-	/// though it did not.
+	/// though it did not, and no copy in a mailbox.
 	fn check_policies_in_parts(
 		&self,
 		space: SpaceId,
@@ -1559,7 +1561,7 @@ impl Library {
 		wall_millis: u64,
 	) -> Result<PolicyCheck, NodeError> {
 		let policies = self.read_policies(space)?;
-		let copies = self.copies_by_disk(space, wall_millis)?;
+		let copies = self.copies_counted(space, !without_own, wall_millis)?;
 		let open = self.space(space)?;
 		let state = open.stored.log().state();
 		let of_type = |name: &TypeName| -> Result<Vec<EntityId>, NodeError> {

@@ -249,6 +249,7 @@ Of mailboxes:
 
 - A device has a right at a mailbox only while the rules give it one, and a code that was revoked opens nothing: `nibkeep-relay life::every_life_of_four_steps_of_the_owners_holds_to_the_rules`, `nibkeep-relay life::every_life_of_three_steps_of_the_rights_holds_to_the_rules`.
 - A mailbox destroys what it holds only once the wait time has passed, and never what a device objected to: `nibkeep-relay life::every_life_of_two_steps_holds_to_the_rules`, `nibkeep-relay life::every_life_of_four_steps_of_the_plan_holds_to_the_rules`.
+- No device removes a copy on a mailbox's word, nor on that of the device that accounts for it: only once the relay proves the copy, and another disk proves its own: `nibkeep-node counted_mailboxes::a_mailbox_stands_for_a_copy_away_from_home_once_marked_for_30_days_and_proven`, `nibkeep-node counted_mailboxes::a_mailbox_is_never_all_that_stands_for_a_copy`, `nibkeep-node counted_mailboxes::an_infected_owner_device_s_word_for_a_mailbox_lets_no_copy_go`.
 
 ### Benchmarks
 

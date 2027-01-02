@@ -1483,7 +1483,7 @@ impl Holder for Syncing<'_> {
 		if !self.has_room(u64::try_from(page.len()).unwrap_or(u64::MAX))? {
 			return Ok(false);
 		}
-		let Some(checked) = self.library.check_account(space, &page)? else {
+		let Some(checked) = self.library.check_account(space, &page, &self.pages)? else {
 			return Ok(false);
 		};
 		self.pages.push((space, checked));

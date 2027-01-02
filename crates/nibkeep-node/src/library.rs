@@ -42,6 +42,7 @@ pub(crate) mod checkouts;
 pub(crate) mod claims;
 pub(crate) mod conflicts;
 pub(crate) mod copies;
+pub(crate) mod counted;
 mod deleting_types;
 pub(crate) mod direct;
 pub(crate) mod dropping;
@@ -2779,6 +2780,7 @@ fn code_types() -> Types {
 		.into_iter()
 		.chain(policies::types())
 		.chain(backups::types())
+		.chain(counted::types())
 	{
 		types.add(definition);
 	}

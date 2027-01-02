@@ -41,6 +41,28 @@ A mailbox keeps the changes of each space in it, and its files up to a size: 1 M
 
 Once a file has many versions, one of your devices puts the old ones together into one smaller file, a pack. The mailbox then lets go of what the pack replaced, 30 days after one of your devices tells it to; `nib mailbox list` shows such orders. A new device still gets every version from it.
 
+## Count it as a copy
+
+A mailbox on a server far from your home can be the copy that outlives a fire or a theft. `nib` cannot tell where the relay is, so the mailbox counts as no copy until you say so:
+
+```console
+$ nib mailbox mark --away
+Your mailbox 5b0c… at relay.example.org:53340 is kept away from home: the files that it keeps for good count as copies there, once your devices next sync with it. nib policy check shows them.
+```
+
+Say so only of a relay on a computer that is neither in your home nor one of your own devices. A relay on your NAS, or on any computer that holds your library too, keeps its files on a disk that counts already: marked as away, one disk would count as two, and a fire would take both. `nib mailbox mark --home` takes the mark back.
+
+From then on, `nib policy check` counts the mailbox's relay as one more disk, away from home, and `nib file where FILE` names it. What counts:
+
+- the files that it keeps for good, those up to its size (above). With `--keep 20MiB`, most photos count too, and take room in the mailbox's plan;
+- the space's changes, all of them.
+
+A temporary file does not count, nor a file that is ordered released, nor anything once the plan ended. The relay reads each file again every 4 weeks, and asks your devices for one that it finds damaged.
+
+**A device may let go of a file because the mailbox has it,** as it does because your NAS has it, if all of this holds: the file's policy is met without the device's copy, the device does not keep the file, as it takes more than the device's size, you marked the mailbox at least 30 days ago, and the relay proves at that moment that it holds the file. One other disk of yours must prove its copy then too: a mailbox is never the only other copy. Mark it `--home` if you do not want this.
+
+A mailbox is no backup of what you delete: a purge reaches it as it reaches your devices. Keep [backups](Getting-started.md) too.
+
 ## Share a space through it
 
 Put a shared space in your mailbox, so that its members' devices sync through it too:
@@ -62,6 +84,7 @@ $ nib mailbox list
 Your mailbox 5b0c… at relay.example.org:53340
   Personal: files of up to 1 MiB kept
   Household: files of up to 10 MiB kept
+  Kept away from home: the files that it keeps for good count as copies
   Synced 2026-12-15 18:20
   Uses 2.1 GB of 5 GB; waits 30 days before it carries out an order
   Order 4: to destroy what it holds of 7a1e…, due 2027-01-14 18:20
@@ -142,7 +165,7 @@ Your mailbox 5b0c… answers at relay.example.net:53340: its records name it the
 Left the new records at the old relay too, for your devices that sync only through the mailbox.
 ```
 
-It checks that the mailbox answers there first. Your other devices, and the members of the spaces that you share through it, sync with it there from their next sync. A space where another admin put your mailbox names the old relay until that admin moves it too, with the same command.
+It checks that the mailbox answers there first. Your other devices, and the members of the spaces that you share through it, sync with it there from their next sync. A space where another admin put your mailbox names the old relay until that admin moves it too, with the same command. If the mailbox counted as a copy, mark it again with `nib mailbox mark --away`, if the new relay is away from home too.
 
 A link that renews the plan works only at the relay that it was made for: after a move, ask for a new one.
 

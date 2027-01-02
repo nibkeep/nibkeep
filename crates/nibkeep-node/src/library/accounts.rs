@@ -7,7 +7,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap};
 
-use nibkeep_base::{ChangeId, EntityId, Hash, SpaceId, StatementId};
+use nibkeep_base::{ChangeId, EntityId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_crypto::{KeyId, VerifyingKey};
 use nibkeep_governance::{AWAY, DEVICE, DEVICE_ROLE, KEEPS_UP_TO, WAITS};
@@ -17,6 +17,7 @@ use nibkeep_store::StoredPage;
 
 use super::Library;
 use super::checking::COUNTS_FOR_MILLIS;
+use super::counted::is_of_a_mailbox;
 use crate::{NodeError, place};
 
 /// The context of the key, derived from a space's ID, that a disk's name is hashed with.
@@ -75,6 +76,8 @@ pub struct Disk {
 	pub unrepaired: u64,
 	/// The backups on it whose accounts came.
 	pub backups: Vec<DiskBackup>,
+	/// The mailboxes on it that count as copies: a relay's disk, with what it keeps for good.
+	pub mailboxes: Vec<DiskMailbox>,
 }
 
 /// How a disk is marked: as an archive node's, and as kept away from home.
@@ -95,6 +98,18 @@ pub struct DiskBackup {
 	pub name: Option<String>,
 	/// The number of its update that its account tells of.
 	pub update: u64,
+}
+
+/// A mailbox on a relay's disk, which counts as its person's devices marked it as kept away
+/// from home.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiskMailbox {
+	/// The mailbox.
+	pub mailbox: MailboxId,
+	/// The host of its relay.
+	pub host: String,
+	/// The name of the member whose mailbox it is, if it is not this replica's user's.
+	pub member: Option<String>,
 }
 
 /// A replica on a disk.
@@ -663,7 +678,8 @@ impl Library {
 	/// Checks a page of an account that another replica sent: whether its author signed it,
 	/// it is of this space, its author is a replica of the space that counts there and not
 	/// this one, and it is later than the one of that page that the log file keeps. Returns
-	/// it as the log file keeps it if so, for [`Library::save_accounts`].
+	/// it as the log file keeps it if so, for [`Library::save_accounts`]. `waiting` are those
+	/// that it returned before and that are not saved yet, which its author's limits count too.
 	///
 	/// # Errors
 	///
@@ -672,6 +688,7 @@ impl Library {
 		&self,
 		space: SpaceId,
 		bytes: &[u8],
+		waiting: &[(SpaceId, StoredPage)],
 	) -> Result<Option<StoredPage>, NodeError> {
 		let Ok(page) = AccountPage::from_bytes(bytes) else {
 			return Ok(None);
@@ -697,15 +714,32 @@ impl Library {
 			open.stored.account_page_ids()?
 		};
 		// One replica speaks for a few backups at most, so that none fills the others' disks
-		// with pages about backups it made up.
-		if let Some(backup) = stored.backup {
-			let spoken_for: BTreeSet<[u8; 16]> = kept
+		// with pages about backups it made up; and for the mailboxes that the space is
+		// synced with, and a few others.
+		if let Some(about) = stored.backup {
+			let mut spoken_for: BTreeSet<[u8; 16]> = kept
 				.iter()
 				.filter(|kept| kept.author == stored.author)
 				.filter_map(|kept| kept.backup)
 				.collect();
-			if !spoken_for.contains(&backup) && spoken_for.len() >= BACKUPS_PER_REPLICA {
-				return Ok(None);
+			if !spoken_for.contains(&about) {
+				let of_author = (waiting.iter())
+					.filter(|(of, page)| *of == space && page.author == stored.author);
+				spoken_for.extend(of_author.filter_map(|(_, page)| page.backup));
+			}
+			if !spoken_for.contains(&about) {
+				let about = EntityId::from_bytes(about);
+				let (mailboxes, backups): (Vec<EntityId>, Vec<EntityId>) =
+					(spoken_for.into_iter().map(EntityId::from_bytes))
+						.partition(|about| is_of_a_mailbox(*about));
+				let takes = if is_of_a_mailbox(about) {
+					self.takes_pages_about(space, about, mailboxes.into_iter())?
+				} else {
+					backups.len() < BACKUPS_PER_REPLICA
+				};
+				if !takes {
+					return Ok(None);
+				}
 			}
 		}
 		let later = kept
@@ -798,6 +832,42 @@ impl Library {
 		space: SpaceId,
 		wall_millis: u64,
 	) -> Result<Copies, NodeError> {
+		let (mut copies, mut by_id) = self.copies_but_mailboxes(space, wall_millis)?;
+		self.add_mailbox_copies(space, &mut copies, &mut by_id)?;
+		Ok(copies)
+	}
+
+	/// The copies of a space by disk as [`Library::copies_by_disk`] gives them, but those in
+	/// mailboxes: for what a device gives up for good on the word of accounts alone, as the
+	/// drop of a space.
+	pub(crate) fn copies_on_devices(
+		&self,
+		space: SpaceId,
+		wall_millis: u64,
+	) -> Result<Copies, NodeError> {
+		Ok(self.copies_but_mailboxes(space, wall_millis)?.0)
+	}
+
+	/// The copies of a space by disk, `with_mailboxes` or without.
+	pub(crate) fn copies_counted(
+		&self,
+		space: SpaceId,
+		with_mailboxes: bool,
+		wall_millis: u64,
+	) -> Result<Copies, NodeError> {
+		if with_mailboxes {
+			self.copies_by_disk(space, wall_millis)
+		} else {
+			self.copies_on_devices(space, wall_millis)
+		}
+	}
+
+	/// The copies of [`Library::copies_on_devices`], with the index of each disk by its ID.
+	fn copies_but_mailboxes(
+		&self,
+		space: SpaceId,
+		wall_millis: u64,
+	) -> Result<(Copies, BTreeMap<Hash, usize>), NodeError> {
 		let own = self.replica.signing.id();
 		let pages = self.own_pages(space)?;
 		let own_disk = self.own_disk(space);
@@ -831,6 +901,7 @@ impl Library {
 				damaged,
 				unrepaired,
 				backups: Vec::new(),
+				mailboxes: Vec::new(),
 			}],
 			by_sealed: BTreeMap::new(),
 			by_copy: BTreeMap::new(),
@@ -856,6 +927,7 @@ impl Library {
 					damaged: 0,
 					unrepaired: 0,
 					backups: Vec::new(),
+					mailboxes: Vec::new(),
 				});
 				copies.disks.len() - 1
 			});
@@ -883,7 +955,7 @@ impl Library {
 			copies.heads.push((index, head.heads));
 		}
 		self.add_backup_copies(space, &mut copies, &mut by_id)?;
-		Ok(copies)
+		Ok((copies, by_id))
 	}
 
 	/// Adds the backups of a space to `copies`, each as the replica that updated it last
@@ -919,6 +991,7 @@ impl Library {
 					damaged: 0,
 					unrepaired: 0,
 					backups: Vec::new(),
+					mailboxes: Vec::new(),
 				});
 				copies.disks.len() - 1
 			});
@@ -944,6 +1017,61 @@ impl Library {
 		Ok(())
 	}
 
+	/// Adds the mailboxes that count as copies of a space to `copies`, each as its person's
+	/// device that told of it last says: its relay's disk, kept away from home, and no archive
+	/// node's; `by_id` holds the index of each disk by its ID.
+	fn add_mailbox_copies(
+		&self,
+		space: SpaceId,
+		copies: &mut Copies,
+		by_id: &mut BTreeMap<Hash, usize>,
+	) -> Result<(), NodeError> {
+		for used in self.mailboxes_counting(space)? {
+			let Some(account) = self.mailbox_account(space, &used)? else {
+				continue;
+			};
+			// Another member's, which that person marks no longer.
+			if !account.head.away {
+				continue;
+			}
+			let id = used.disk(space);
+			let index = *by_id.entry(id).or_insert_with(|| {
+				copies.disks.push(Disk {
+					id,
+					here: false,
+					replicas: Vec::new(),
+					archive: false,
+					away: true,
+					issued: None,
+					damaged: 0,
+					unrepaired: 0,
+					backups: Vec::new(),
+					mailboxes: Vec::new(),
+				});
+				copies.disks.len() - 1
+			});
+			let disk = &mut copies.disks[index];
+			disk.mailboxes.push(DiskMailbox {
+				mailbox: used.mailbox,
+				host: used.at.host(),
+				member: (!used.own).then_some(used.owner_name).flatten(),
+			});
+			disk.archive = false;
+			disk.issued = disk.issued.max(Some(account.issued));
+			disk.damaged = disk.damaged.saturating_add(account.head.damaged);
+			disk.unrepaired = disk.unrepaired.saturating_add(account.head.unrepaired);
+			for (sealed, checked) in account.blobs {
+				copies
+					.by_sealed
+					.entry(sealed)
+					.or_default()
+					.push((index, checked));
+			}
+			copies.heads.push((index, account.head.heads));
+		}
+		Ok(())
+	}
+
 	/// The latest account of each backup of a space, as the replica that counts there and
 	/// tells of its latest update says it, this one included: its head, when that was
 	/// issued, and its sealed blobs with when each was last checked.
@@ -951,12 +1079,26 @@ impl Library {
 		&self,
 		space: SpaceId,
 	) -> Result<BTreeMap<EntityId, BackupAccount>, NodeError> {
+		let mut pages = self.space(space)?.stored.backup_account_pages()?;
+		pages.retain(|page| {
+			!(page.backup).is_some_and(|id| is_of_a_mailbox(EntityId::from_bytes(id)))
+		});
+		self.accounts_told_by(space, pages)
+	}
+
+	/// The latest accounts that `pages` tell of backups and mailboxes of a space, as
+	/// [`Library::backup_accounts`] says, by the IDs that they name.
+	pub(crate) fn accounts_told_by(
+		&self,
+		space: SpaceId,
+		pages: Vec<StoredPage>,
+	) -> Result<BTreeMap<EntityId, BackupAccount>, NodeError> {
 		let own = *self.replica.signing.id().as_bytes();
 		let open = self.space(space)?;
 		// Each author's pages about each backup, opened.
 		let mut by_author: BTreeMap<(EntityId, [u8; 32]), PagesAbout> = BTreeMap::new();
 		let mut counting: BTreeMap<[u8; 32], bool> = BTreeMap::new();
-		for stored in open.stored.backup_account_pages()? {
+		for stored in pages {
 			let Some(backup) = stored.backup.map(EntityId::from_bytes) else {
 				continue;
 			};
@@ -1147,14 +1289,18 @@ impl Library {
 			.map(|account| account.blobs.iter().map(|(sealed, _)| *sealed).collect()))
 	}
 
-	/// The sealed blobs of a space that the latest account of any other replica, or of a
-	/// backup, lists.
+	/// The sealed blobs of a space that the latest account of any other replica, of a backup,
+	/// or of a mailbox that counts, lists.
 	pub(crate) fn listed_anywhere(&self, space: SpaceId) -> Result<BTreeSet<Hash>, NodeError> {
 		let replicas = self.other_accounts(space)?.into_values();
 		let backups = self.backup_accounts(space)?.into_values();
+		let mut mailboxes = Vec::new();
+		for used in self.mailboxes_counting(space)? {
+			mailboxes.extend(self.mailbox_account(space, &used)?);
+		}
 		Ok(replicas
 			.map(|account| account.blobs)
-			.chain(backups.map(|account| account.blobs))
+			.chain(backups.chain(mailboxes).map(|account| account.blobs))
 			.flatten()
 			.map(|(sealed, _)| sealed)
 			.collect())

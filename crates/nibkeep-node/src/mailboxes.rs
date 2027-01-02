@@ -30,10 +30,12 @@ use crate::network::{ADDRESS_TIMEOUT, At, look_up};
 use crate::role::Records;
 use crate::{Library, NodeError, Relay};
 
+mod counted;
 pub(crate) mod recovering;
 mod releases;
 mod step;
 
+pub use counted::{AskedMailbox, remove_with_mailboxes};
 use releases::{Offered, Releases, disagreed};
 use step::After;
 
@@ -461,7 +463,10 @@ pub(crate) fn sync_mailboxes_in(
 	now: &dyn Fn() -> u64,
 	rng: &mut impl CryptoRng,
 ) -> Result<Vec<MailboxSyncedWith>, NodeError> {
-	let used = library.mailboxes_in_use()?;
+	let mut used = library.mailboxes_in_use()?;
+	// The person's own last, as what each did is recorded by the mailbox's ID alone: a space of
+	// another admin may name one at the relay that it moved from.
+	used.sort_by_key(|used| used.own);
 	if let Some(records) = records {
 		records.forget_mailboxes_but(&used.iter().map(|used| used.mailbox).collect())?;
 	}
@@ -549,9 +554,15 @@ fn sync_mailbox(
 	if library.check_not_revoked(library.personal_space()).is_ok() {
 		// What fails here, the next sync does.
 		let left = (&state, &synced, &offered);
-		with.upkeep.failed = settle_mailbox(library, network, with, left, records, now)
-			.err()
-			.map(|error| error.to_string());
+		let mut left = settle_mailbox(library, network, with, left, records, now);
+		if with.upkeep.owner {
+			let accounted = logs_synced(library, &used, &synced).and_then(|logs| {
+				let of = (&*with, &synced, &offered);
+				counted::account(library, network, of, &logs, records, (now, rng))
+			});
+			left = left.and(accounted);
+		}
+		with.upkeep.failed = left.err().map(|error| error.to_string());
 	}
 	Ok(synced)
 }
@@ -569,10 +580,7 @@ fn settle_mailbox(
 	now: &dyn Fn() -> u64,
 ) -> Result<(), NodeError> {
 	let used = with.mailbox.clone();
-	let named = logs_there(library, &used)?;
-	let logs: BTreeSet<SpaceId> = (synced.logs.iter().map(|log| log.space))
-		.filter(|log| named.contains(log))
-		.collect();
+	let logs = logs_synced(library, &used, synced)?;
 	let judging = (&used, state, &logs);
 	let against = disagreed(library, judging, offered.lacks_some, (records, now()))?;
 	if with.upkeep.owner {
@@ -636,6 +644,18 @@ fn settle_mailbox(
 		off.returned = true;
 	}
 	Ok(())
+}
+
+/// The logs that a sync with the mailbox `used` synced and that the records put there still.
+fn logs_synced(
+	library: &Library,
+	used: &UsedMailbox,
+	synced: &MailboxSynced,
+) -> Result<BTreeSet<SpaceId>, NodeError> {
+	let named = logs_there(library, used)?;
+	Ok((synced.logs.iter().map(|log| log.space))
+		.filter(|log| named.contains(log))
+		.collect())
 }
 
 /// The logs that the records which the library holds now put in the mailbox `used`: a sync may
@@ -722,6 +742,8 @@ fn sync_connected<T: Transport>(
 		.filter(|log| held.contains(log) && !logs.contains(log))
 		.collect();
 	let mut offered = Offered::default();
+	offered.counts = session.counts();
+	offered.no_wait = state.wait == 0;
 	if with.upkeep.owner {
 		offered.purges = step::before(
 			library,
@@ -740,6 +762,8 @@ fn sync_connected<T: Transport>(
 		)?;
 		logs.retain(|log| session.welcome().logs.contains(log));
 	}
+	// With the logs that this put there just now.
+	offered.takes.extend(&session.welcome().takes);
 	// A mailbox that holds nothing and takes nothing, as one whose plan only forwards: the
 	// hello told the relay whom to forward for.
 	if state.used == 0 && session.welcome().takes.is_empty() {
@@ -1124,6 +1148,11 @@ pub fn move_mailbox(
 		}
 	}
 	let old = sync_with_mailbox(library, network, mailbox.clone(), records, now, rng);
+	// That sync may have accounted for it there once more; and a space whose record this device
+	// may not change names it there still.
+	if relay != mailbox.relay {
+		library.withdraw_accounts(mailbox, now(), rng)?;
+	}
 	Ok(MailboxMoved { moved, left, old })
 }
 

@@ -28,6 +28,7 @@ use super::Library;
 use super::accounts::{Checked, DiskMarks, disk_id};
 use super::behind::WaitingMove;
 use super::checking::COUNTS_FOR_MILLIS;
+use super::mailboxes::UsedMailbox;
 use super::opening::Holds;
 use super::planner::Keeps;
 use super::policies::{Kept, Policies, facts_of, own_choices};
@@ -41,6 +42,10 @@ const PROOFS_STAND: Duration = Duration::from_secs(480);
 
 /// How many copies a pass removes at most, so that a device removes a little at a time.
 pub const REMOVALS_AT_ONCE: usize = 1024;
+
+/// How many copies a pass asks mailboxes to prove at most: 256, as a relay may read each from a
+/// bucket that its operator pays to read.
+const ASKED_OF_MAILBOXES: usize = 256;
 
 /// How long a disk must have been marked as an archive node's, or as kept away from home,
 /// as this replica's records keep it, before it stands as one for a copy that this replica
@@ -91,6 +96,10 @@ struct Candidate {
 	/// How many copies this replica's own disk keeps besides: one where it holds an
 	/// unchanged original of a content that its policy keeps in place.
 	own: usize,
+	/// The mailboxes that may stand for one copy away from home, by the keys that stand for
+	/// them among the provers, where the other disks fall one short: one of them is to prove
+	/// it too then. Empty where the other disks are enough.
+	mailboxes: Vec<[u8; 32]>,
 	/// What stands for it.
 	instead: Instead,
 }
@@ -108,6 +117,7 @@ impl Candidate {
 			archived: 0,
 			away: 0,
 			own: 0,
+			mailboxes: Vec::new(),
 			instead,
 		}
 	}
@@ -133,7 +143,7 @@ type ChallengesOf = BTreeMap<(Hash, bool), (Challenge, [u8; 32])>;
 
 /// What a pass asks of one replica: the challenges to put to it in each space, each with
 /// the answer that this replica's own copy gives; when they were put; and which it proved.
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct Asking {
 	challenges: BTreeMap<SpaceId, ChallengesOf>,
 	asked: Option<Instant>,
@@ -159,6 +169,8 @@ pub struct Removals {
 	/// The backups plugged into this computer that may stand for copies, by the key that
 	/// stands for each among the provers, with their folders: this replica reads them itself.
 	backups: BTreeMap<[u8; 32], PathBuf>,
+	/// The mailboxes of the person's that may stand for a copy.
+	mailboxes: Vec<UsedMailbox>,
 }
 
 /// A move of this replica's whose leftovers a pass purges once the copies in the new space
@@ -190,21 +202,30 @@ fn contents_moving(moves: &[WaitingMove]) -> BTreeMap<SpaceId, BTreeSet<Hash>> {
 	moving
 }
 
-/// Those of the copies that could go which a pass takes, [`REMOVALS_AT_ONCE`] at most: from a
-/// random place, so that copies whose proofs keep failing do not take every pass's room. The
-/// others wait, as `removals` then says.
+/// Those of the copies that could go which a pass takes, [`REMOVALS_AT_ONCE`] at most, and
+/// [`ASKED_OF_MAILBOXES`] of those that a mailbox is to stand for: from a random place, so that
+/// copies whose proofs keep failing do not take every pass's room. The others wait, as
+/// `removals` then says.
 fn at_once(
 	mut eligible: Vec<Candidate>,
 	removals: &mut Removals,
 	rng: &mut impl CryptoRng,
 ) -> Vec<Candidate> {
-	if eligible.len() > REMOVALS_AT_ONCE {
+	let all = eligible.len();
+	if all > ASKED_OF_MAILBOXES {
 		let mut bytes = [0; 8];
 		rng.fill_bytes(&mut bytes);
-		let start = usize::try_from(u64::from_le_bytes(bytes) % eligible.len() as u64).unwrap_or(0);
+		let start = usize::try_from(u64::from_le_bytes(bytes) % all as u64).unwrap_or(0);
 		eligible.rotate_left(start);
-		removals.waiting += eligible.len() - REMOVALS_AT_ONCE;
-		eligible.truncate(REMOVALS_AT_ONCE);
+	}
+	let mut of_mailboxes = 0;
+	eligible.retain(|candidate| {
+		of_mailboxes += usize::from(!candidate.mailboxes.is_empty());
+		candidate.mailboxes.is_empty() || of_mailboxes <= ASKED_OF_MAILBOXES
+	});
+	eligible.truncate(REMOVALS_AT_ONCE);
+	if eligible.len() < all {
+		removals.waiting += all - eligible.len();
 		removals.more = true;
 	}
 	eligible
@@ -224,6 +245,21 @@ fn needs_of(needs: &BTreeMap<Hash, Needs>, content: &Hash, keeps: &Keeps) -> Nee
 		} else {
 			Needs::FALLBACK
 		})
+}
+
+impl Removed {
+	/// Counts what the rest of the pass did too.
+	pub(crate) fn add(&mut self, rest: Self) {
+		self.copies += rest.copies;
+		self.bytes = self.bytes.saturating_add(rest.bytes);
+		self.packed += rest.packed;
+		self.packed_bytes = self.packed_bytes.saturating_add(rest.packed_bytes);
+		self.waiting += rest.waiting;
+		self.more |= rest.more;
+		self.moves += rest.moves;
+		self.deleted.extend(rest.deleted);
+		self.failed.extend(rest.failed);
+	}
 }
 
 impl Removals {
@@ -276,11 +312,90 @@ impl Removals {
 		}
 	}
 
-	/// Whether enough of the replicas asked for a candidate proved their copies, while their
-	/// proofs stand: as many as it needs, and as many of them archive nodes' and away from
-	/// home as it needs; one that proved an original only where `in_place` says that an
-	/// original counts.
+	/// The mailboxes that the pass asks to prove copies.
+	pub(crate) fn mailboxes(&self) -> Vec<UsedMailbox> {
+		(self.mailboxes.iter())
+			.filter(|used| self.asking.contains_key(&used.prover()))
+			.cloned()
+			.collect()
+	}
+
+	/// The challenges to put to the mailbox that `prover` stands for, in each space: those of
+	/// the copies that the other disks asked proved theirs for, but for the one that a mailbox
+	/// stands for, and that no other mailbox proved yet. Notes when they are put.
+	pub(crate) fn left_to_mailboxes(&mut self, prover: KeyId) -> BTreeMap<SpaceId, Vec<Challenge>> {
+		let Some(asking) = self.asking.get(prover.as_bytes()) else {
+			return BTreeMap::new();
+		};
+		let mut left: BTreeMap<SpaceId, BTreeMap<Hash, Challenge>> = BTreeMap::new();
+		for candidate in &self.candidates {
+			if candidate.mailboxes.contains(prover.as_bytes())
+				&& self.others_proved(candidate, true)
+				&& !self.mailbox_proved(candidate)
+				&& let Some(challenges) = asking.challenges.get(&candidate.space)
+				&& let Some((challenge, _)) = challenges.get(&(candidate.sealed, false))
+			{
+				(left.entry(candidate.space).or_default())
+					.insert(candidate.sealed, challenge.clone());
+			}
+		}
+		if !left.is_empty()
+			&& let Some(asking) = self.asking.get_mut(prover.as_bytes())
+		{
+			asking.asked.get_or_insert_with(Instant::now);
+		}
+		(left.into_iter())
+			.map(|(space, challenges)| (space, challenges.into_values().collect()))
+			.collect()
+	}
+
+	/// Takes out of the pass the copies that a mailbox is to stand for, so that the others go
+	/// before mailboxes are asked, which may take long.
+	pub(crate) fn take_those_of_mailboxes(&mut self) -> Self {
+		let (theirs, others) = (std::mem::take(&mut self.candidates).into_iter())
+			.partition(|candidate| !candidate.mailboxes.is_empty());
+		self.candidates = others;
+		Self {
+			candidates: theirs,
+			asking: self.asking.clone(),
+			mailboxes: std::mem::take(&mut self.mailboxes),
+			..Self::default()
+		}
+	}
+
+	/// Whether the pass has copies to remove.
+	pub(crate) const fn has_candidates(&self) -> bool {
+		!self.candidates.is_empty()
+	}
+
+	/// The mailboxes of those that may stand for a candidate that proved its copy, while their
+	/// proofs stand.
+	fn proved_by<'r>(&'r self, candidate: &'r Candidate) -> impl Iterator<Item = &'r [u8; 32]> {
+		(candidate.mailboxes.iter()).filter(|prover| {
+			let of = (&candidate.sealed, &candidate.content);
+			self.all_proved(candidate.space, of, &[(**prover, false)])
+		})
+	}
+
+	/// Whether one of the mailboxes that may stand for a candidate proved its copy, while its
+	/// proofs stand.
+	fn mailbox_proved(&self, candidate: &Candidate) -> bool {
+		self.proved_by(candidate).next().is_some()
+	}
+
+	/// Whether enough of those asked for a candidate proved their copies, while their proofs
+	/// stand: of the replicas and backups, as [`Removals::others_proved`] says, and a mailbox
+	/// where one is to stand for a copy.
 	fn proven(&self, candidate: &Candidate, in_place: bool) -> bool {
+		self.others_proved(candidate, in_place)
+			&& (candidate.mailboxes.is_empty() || self.mailbox_proved(candidate))
+	}
+
+	/// Whether enough of the replicas and backups asked for a candidate proved their copies,
+	/// while their proofs stand: as many as it needs, and as many of them archive nodes' and
+	/// away from home as it needs; one that proved an original only where `in_place` says that
+	/// an original counts.
+	fn others_proved(&self, candidate: &Candidate, in_place: bool) -> bool {
 		let proved: Vec<&(Prover, DiskMarks)> = candidate
 			.provers
 			.iter()
@@ -401,6 +516,17 @@ struct BackupHere {
 	folder: PathBuf,
 }
 
+/// A mailbox of the person's that may stand for copies of a space: marked as kept away from
+/// home for as long as a mark is to stand.
+struct MailboxThere {
+	/// The key that stands for it among the provers.
+	prover: [u8; 32],
+	/// Its relay's disk.
+	disk: Hash,
+	/// What it keeps, as its account says, with when the relay last read each in full.
+	sealed: Checked,
+}
+
 /// The key that stands for a backup among the provers of a pass: no replica's, as it is
 /// derived from the backup's ID.
 fn backup_prover(backup: EntityId) -> [u8; 32] {
@@ -518,6 +644,40 @@ fn choose_disks(
 	})
 }
 
+/// The disks that may stand for a copy as [`choose_disks`] chooses them, and, where too few
+/// can, one short of them, with the mailboxes of which one is to stand for that one: for a
+/// single copy away from home, never an archive node's, and never with no other disk, however
+/// many mailboxes keep it.
+fn choose_with_mailboxes(
+	(sealed, content): (&Hash, &Hash),
+	(needs, own): (Needs, usize),
+	(disks, mailboxes): (&OnDisks, &[MailboxThere]),
+	since: u64,
+) -> Option<(Chosen, Vec<[u8; 32]>)> {
+	if let Some(chosen) = choose_disks((sealed, content), (needs, own), disks, since) {
+		return Some((chosen, Vec::new()));
+	}
+	let standing: Vec<[u8; 32]> = (mailboxes.iter())
+		.filter(|there| !disks.contains_key(&there.disk))
+		.filter(|there| (there.sealed.get(sealed)).is_some_and(|checked| *checked >= since))
+		.map(|there| there.prover)
+		.collect();
+	if standing.is_empty() {
+		return None;
+	}
+	let away = needs.away.saturating_sub(1);
+	let copies = (needs.copies.max(needs.archived).max(needs.away)).saturating_sub(1);
+	let own_copies = u32::try_from(own).unwrap_or(u32::MAX);
+	let others = Needs {
+		// One other disk at least, besides what this replica's own disk keeps.
+		copies: copies.max(own_copies.saturating_add(1)),
+		away,
+		..needs
+	};
+	let chosen = choose_disks((sealed, content), (others, own), disks, since)?;
+	Some((chosen, standing))
+}
+
 /// The replicas that may stand for a copy, as [`choose_disks`] chooses them.
 struct Chosen {
 	provers: Vec<(Prover, DiskMarks)>,
@@ -578,6 +738,32 @@ pub(crate) fn answer_from(
 /// longer keeps each copy, and its waits; `None` on one that never waited.
 type DeviceWaits<'a> = Option<(&'a Records, &'a [(u64, u64)])>;
 
+/// Brings up to date in `records`, as of `wall_millis`, since when each of `counting`, the
+/// mailboxes that the person marked as kept away from home, counts in each space that this
+/// replica syncs with it; returns those whose marks have stood [`MARKS_STAND`] there. They are
+/// kept apart from the disks' marks, whose IDs other replicas state, and each for the mailbox
+/// rather than its relay, so that another one there waits anew.
+///
+/// Then leaves in `counting` those that the last sync reached: another proves nothing now, a
+/// later sync tries there again, and the other disks prove nothing in vain meanwhile.
+fn mailboxes_standing(
+	records: &Records,
+	counting: &mut Vec<UsedMailbox>,
+	wall_millis: u64,
+) -> Result<BTreeSet<(SpaceId, [u8; 32])>, NodeError> {
+	let since = records.mark_mailboxes(counting, wall_millis)?;
+	if !counting.is_empty() {
+		let recorded = records.mailboxes()?;
+		counting.retain(|used| {
+			(recorded.get(&used.mailbox)).is_none_or(|synced| synced.error.is_none())
+		});
+	}
+	Ok((since.into_iter())
+		.filter(|(_, since)| wall_millis.saturating_sub(*since) >= MARKS_STAND)
+		.map(|(of, _)| of)
+		.collect())
+}
+
 impl Library {
 	/// Plans a pass of removals, as of `wall_millis`: the sealed blobs that this replica
 	/// holds and no longer keeps, as the planner says, at most [`REMOVALS_AT_ONCE`] of them,
@@ -612,7 +798,9 @@ impl Library {
 		let plan = self.plan(wall_millis)?;
 		let held = records.holds(wall_millis)?;
 		let mut removals = Removals::default();
+		let mut counting = self.mailboxes_marked()?;
 		let marks = self.marks_standing(records, plan.keys().copied(), wall_millis)?;
+		let mailboxes_stand = mailboxes_standing(records, &mut counting, wall_millis)?;
 		let unmarked = BTreeMap::new();
 		let reached = self.reached_replicas(found)?;
 		let reached_keys: BTreeSet<[u8; 32]> = reached.keys().copied().collect();
@@ -625,8 +813,7 @@ impl Library {
 		} else {
 			Vec::new()
 		};
-		removals.backups = local
-			.iter()
+		removals.backups = (local.iter())
 			.map(|here| (here.prover, here.folder.clone()))
 			.collect();
 		let mut eligible = Vec::new();
@@ -669,10 +856,16 @@ impl Library {
 					local.as_slice(),
 					marks.get(&space).unwrap_or(&unmarked),
 				);
+				// A device that drops the space leaves it to no relay.
+				let mailboxes = if *keeps == Keeps::Nothing || unkept.is_empty() {
+					Vec::new()
+				} else {
+					self.mailboxes_there(space, &counting, &mailboxes_stand)?
+				};
 				eligible.extend(self.eligible_in(
 					(space, keeps, needs),
 					unkept,
-					(standing, &held, moving.get(&space)),
+					(standing, &mailboxes, &held, moving.get(&space)),
 					(wall_millis, waits, &mut unkept_now),
 					&mut removals.waiting,
 				)?);
@@ -689,6 +882,7 @@ impl Library {
 				eligible.push(Candidate::unproven(space, (sealed, content), instead));
 			}
 		}
+		removals.mailboxes = counting;
 		records.forget_unkept_but(&unkept_now)?;
 		records.forget_needs_but(&plan.keys().copied().collect())?;
 		for candidate in at_once(eligible, &mut removals, rng) {
@@ -837,7 +1031,12 @@ impl Library {
 		&self,
 		(space, keeps, needs): (SpaceId, &Keeps, &BTreeMap<Hash, Needs>),
 		mut unkept: Vec<(Hash, Hash)>,
-		(standing, held, moving): (Standing<'_>, &BTreeSet<Hash>, Option<&BTreeSet<Hash>>),
+		(standing, mailboxes, held, moving): (
+			Standing<'_>,
+			&[MailboxThere],
+			&BTreeSet<Hash>,
+			Option<&BTreeSet<Hash>>,
+		),
 		(wall_millis, waits, unkept_now): (u64, DeviceWaits<'_>, &mut BTreeSet<Hash>),
 		waiting: &mut usize,
 	) -> Result<Vec<Candidate>, NodeError> {
@@ -889,7 +1088,9 @@ impl Library {
 			}
 			let needs = needs_of(needs, &content, keeps);
 			let own = usize::from(needs.kept == Kept::InPlace && originals.contains(&content));
-			let Some(chosen) = choose_disks((&sealed, &content), (needs, own), &disks, since)
+			let of = (&sealed, &content);
+			let Some((chosen, mailboxes)) =
+				choose_with_mailboxes(of, (needs, own), (&disks, mailboxes), since)
 			else {
 				*waiting += 1;
 				continue;
@@ -904,6 +1105,7 @@ impl Library {
 				archived: chosen.archived,
 				away: chosen.away,
 				own,
+				mailboxes,
 				instead: Instead::Others,
 			});
 		}
@@ -935,12 +1137,16 @@ impl Library {
 			None
 		};
 		let plain = reader.as_mut().map(|reader| (candidate.content, reader));
-		let Some(put) = challenges_for(
-			(candidate.sealed, size, &mut file),
-			plain,
-			&candidate.provers,
-			rng,
-		) else {
+		let mut provers = candidate.provers.clone();
+		provers.extend((candidate.mailboxes.iter()).map(|prover| {
+			let marks = DiskMarks {
+				archive: false,
+				away: true,
+			};
+			((*prover, false), marks)
+		}));
+		let of = (candidate.sealed, size, &mut file);
+		let Some(put) = challenges_for(of, plain, &provers, rng) else {
 			removals.waiting += 1;
 			return Ok(());
 		};
@@ -1354,6 +1560,35 @@ impl Library {
 		Ok(disks)
 	}
 
+	/// Those of `mailboxes`, which the person marked, whose marks stand in a space, as
+	/// `standing` says by their provers, with what their accounts say that they keep there.
+	fn mailboxes_there(
+		&self,
+		space: SpaceId,
+		mailboxes: &[UsedMailbox],
+		standing: &BTreeSet<(SpaceId, [u8; 32])>,
+	) -> Result<Vec<MailboxThere>, NodeError> {
+		let own_disk = self.own_disk(space);
+		let mut there = Vec::new();
+		for used in mailboxes {
+			let disk = used.disk(space);
+			if !used.logs.contains(&space)
+				|| disk == own_disk
+				|| !standing.contains(&(space, used.prover()))
+			{
+				continue;
+			}
+			if let Some(account) = self.mailbox_account(space, used)? {
+				there.push(MailboxThere {
+					prover: used.prover(),
+					disk,
+					sealed: account.blobs.into_iter().collect(),
+				});
+			}
+		}
+		Ok(there)
+	}
+
 	/// The backups plugged into this computer, found where `records` say they were last found
 	/// or at their folders' paths on the drives mounted, each with what its folder says it
 	/// holds in files of its own, with when each was last checked.
@@ -1505,7 +1740,8 @@ impl Library {
 	/// proofs: those that this replica still does not keep and whose policy the disks chosen,
 	/// with this replica's original where it counts, still meet, each with whether the policy
 	/// keeps it in place, so that originals proved count; `waiting` counts the others but those
-	/// kept now.
+	/// kept now. A mailbox stands for a copy only if one that proved it is still marked, as a sync
+	/// of the pass may have brought that it is not.
 	fn still_due<'r>(
 		&self,
 		removals: &'r Removals,
@@ -1517,6 +1753,13 @@ impl Library {
 		let mut needs: BTreeMap<SpaceId, BTreeMap<Hash, Needs>> = BTreeMap::new();
 		let mut originals: BTreeMap<SpaceId, BTreeSet<Hash>> = BTreeMap::new();
 		let mut kept_back = Vec::new();
+		let counting: BTreeMap<[u8; 32], UsedMailbox> =
+			if (removals.candidates.iter()).all(|candidate| candidate.mailboxes.is_empty()) {
+				BTreeMap::new()
+			} else {
+				let marked = self.mailboxes_marked()?.into_iter();
+				marked.map(|used| (used.prover(), used)).collect()
+			};
 		for candidate in &removals.candidates {
 			// What a copy here stands for goes whatever the replica keeps, once it was opened.
 			if candidate.instead != Instead::Others {
@@ -1559,8 +1802,15 @@ impl Library {
 			} else {
 				0
 			};
-			let met = now_needs.away as usize <= candidate.away
-				&& candidate.needed + own >= now_needs.copies.max(1) as usize;
+			let mailbox = usize::from(
+				*keeps != Keeps::Nothing
+					&& (removals.proved_by(candidate)).any(|prover| {
+						(counting.get(prover))
+							.is_some_and(|used| used.logs.contains(&candidate.space))
+					}),
+			);
+			let met = now_needs.away as usize <= candidate.away + mailbox
+				&& candidate.needed + own + mailbox >= now_needs.copies.max(1) as usize;
 			if met {
 				kept_back.push((candidate, in_place));
 			} else {

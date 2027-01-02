@@ -4657,8 +4657,8 @@ fn disk_replica_text(replica: &DiskReplica) -> String {
 	text
 }
 
-/// A disk, for people: the replicas and backups on it whose accounts came, and how it is
-/// marked.
+/// A disk, for people: the replicas, backups and mailboxes on it whose accounts came, and how
+/// it is marked.
 fn disk_text(disk: &Disk) -> String {
 	let backups = disk.backups.iter().map(|backup| {
 		backup.name.as_ref().map_or_else(
@@ -4666,11 +4666,19 @@ fn disk_text(disk: &Disk) -> String {
 			|name| format!("the backup {name}"),
 		)
 	});
+	let mailboxes = disk.mailboxes.iter().map(|mailbox| {
+		let whose = mailbox.member.as_ref().map_or_else(
+			|| "the mailbox".to_owned(),
+			|member| format!("{}'s mailbox", shown(member)),
+		);
+		format!("{whose} at {}", shown(&mailbox.host))
+	});
 	let named: Vec<String> = disk
 		.replicas
 		.iter()
 		.map(disk_replica_text)
 		.chain(backups)
+		.chain(mailboxes)
 		.collect();
 	let who = if named.is_empty() {
 		"a device's disk".to_owned()
@@ -4712,6 +4720,11 @@ fn disk_json(disk: &Disk) -> serde_json::Value {
 			"backup": backup.backup.to_string(),
 			"name": backup.name,
 			"update": backup.update,
+		})).collect::<Vec<_>>(),
+		"mailboxes": disk.mailboxes.iter().map(|mailbox| json!({
+			"mailbox": mailbox.mailbox.to_string(),
+			"host": mailbox.host,
+			"member": mailbox.member,
 		})).collect::<Vec<_>>(),
 	})
 }
@@ -7884,6 +7897,12 @@ fn removal_pass(
 			)?;
 		}
 	}
+	for (mailbox, proved) in &pass.mailboxes {
+		if let Err(error) = proved {
+			let mailbox = capitalized(&mailbox_text(mailbox));
+			progress(&format!("{mailbox}: {error}."), json, output)?;
+		}
+	}
 	let removed = &pass.removed;
 	for failed in &removed.failed {
 		progress(
@@ -7913,7 +7932,7 @@ fn removal_pass(
 	if removed.copies > 0 {
 		writeln!(
 			output,
-			"Removed {} ({}) of files that this device no longer keeps: other devices proved they hold them.",
+			"Removed {} ({}) of files that this device no longer keeps: other disks proved they hold them.",
 			count(removed.copies, "copy", "copies"),
 			amount_text(removed.bytes)
 		)?;
@@ -8685,6 +8704,8 @@ pub(crate) fn migrations(
 /// their names, what this device recorded of its last sync with it, and how it stands, as it
 /// answered, or why it did not.
 pub(crate) struct ListedMailbox {
+	/// Whether it is the person's own, which they marked as kept away from home.
+	pub(crate) away: bool,
 	pub(crate) mailbox: nibkeep_node::UsedMailbox,
 	pub(crate) spaces: Vec<(nibkeep_node::MailboxUse, String)>,
 	pub(crate) record: Option<nibkeep_node::MailboxSyncRecord>,
@@ -9310,6 +9331,30 @@ pub(crate) fn mailbox_named(
 	Ok(())
 }
 
+/// Prints where a mailbox is kept, as the person says now.
+pub(crate) fn mailbox_marked(
+	used: &nibkeep_node::UsedMailbox,
+	away: bool,
+	json: bool,
+	output: &mut dyn Write,
+) -> Result<(), CliError> {
+	if json {
+		let mut value = mailbox_json(used);
+		value["away"] = json!(away);
+		return print_json(&value, output);
+	}
+	let mailbox = capitalized(&mailbox_text(used));
+	if away {
+		writeln!(
+			output,
+			"{mailbox} is kept away from home: the files that it keeps for good count as copies there, once your devices next sync with it. nib policy check shows them."
+		)?;
+	} else {
+		writeln!(output, "{mailbox} counts as no copy.")?;
+	}
+	Ok(())
+}
+
 /// Prints a space taken out of a mailbox, and the order to destroy what the mailbox held of
 /// it, if one was given, or why it failed.
 pub(crate) fn mailbox_unnamed(
@@ -9431,6 +9476,9 @@ fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
 			})
 		})
 		.collect();
+	if listed.mailbox.own {
+		value["away"] = json!(listed.away);
+	}
 	value["sync"] = listed
 		.record
 		.as_ref()
@@ -9483,6 +9531,12 @@ fn listed_text(
 			size_text(used.kept)
 		)?;
 	}
+	if listed.away {
+		writeln!(
+			output,
+			"  Kept away from home: the files that it keeps for good count as copies"
+		)?;
+	}
 	match &listed.record {
 		Some(record) => match &record.error {
 			Some(error) => writeln!(
@@ -9516,6 +9570,12 @@ fn listed_text(
 				"days"
 			)
 		)?;
+		if state.storage.is_some() && !listed.away {
+			writeln!(
+				output,
+				"  Counts as no copy: if its relay is away from home, nib mailbox mark --away says so"
+			)?;
+		}
 		if let (Some(ends), None) = (state.ends, state.destroys) {
 			writeln!(output, "  Its plan ends {}", moment_text(ends, zone))?;
 		}
