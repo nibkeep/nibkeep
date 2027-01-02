@@ -40,7 +40,7 @@ pub use engines::{ENGINE_VERSION, REPLICA_VERSION, name_program};
 pub use error::NodeError;
 pub use info::write_whole;
 pub use library::accounts::{
-	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskReplica, FileCopy,
+	ChangeCopies, CopyHeld, DeviceMarks, Disk, DiskBackup, DiskMailbox, DiskReplica, FileCopy,
 };
 pub use library::addresses::{
 	Address, Addresses, Entry, MOST_ADDRESSES, NotAnAddress, Relay, addresses_in,
@@ -123,10 +123,10 @@ pub use mailboxes::recovering::{
 	recovery_network,
 };
 pub use mailboxes::{
-	CodeUsed, ForwardsAlone, MailboxAsk, MailboxConnector, MailboxMoved, MailboxNotices,
-	MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff, ask_mailbox, guest_pass_for,
-	mailbox_state, move_mailbox, open_mailbox, present_guest_pass, renew_mailbox,
-	sync_with_mailbox, sync_with_mailboxes,
+	AskedMailbox, CodeUsed, ForwardsAlone, MailboxAsk, MailboxConnector, MailboxMoved,
+	MailboxNotices, MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff, ask_mailbox,
+	guest_pass_for, mailbox_state, move_mailbox, open_mailbox, present_guest_pass,
+	remove_with_mailboxes, renew_mailbox, sync_with_mailbox, sync_with_mailboxes,
 };
 pub use network::{
 	ADDRESS_TIMEOUT, Answered, CODE_TRIES, Invitation, Invited, Joined, JoinedSpace, Paired,

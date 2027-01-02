@@ -27,7 +27,7 @@ use nibkeep_sync::{PackItem, PackReader, Reason, SyncError, pack_item};
 use rusqlite::{OptionalExtension, params};
 
 use answers::{Answers, FilesTaken};
-pub(crate) use releases::{Judged, PackThere};
+pub(crate) use releases::{Judged, Looked, PackThere};
 
 use crate::library::accounts::DiskMarks;
 use crate::library::backups::{Backup, BackupUpdate};
@@ -326,6 +326,21 @@ CREATE TABLE IF NOT EXISTS judged (
 	progress INTEGER NOT NULL,
 	at INTEGER NOT NULL,
 	PRIMARY KEY (mailbox, number)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS looked (
+	mailbox BLOB NOT NULL,
+	relay BLOB NOT NULL,
+	log BLOB NOT NULL,
+	at INTEGER NOT NULL,
+	moved INTEGER NOT NULL,
+	listed INTEGER NOT NULL,
+	PRIMARY KEY (mailbox, relay, log)
+) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS marked_mailboxes (
+	log BLOB NOT NULL,
+	mailbox BLOB NOT NULL,
+	since INTEGER NOT NULL,
+	PRIMARY KEY (log, mailbox)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS held_back (
 	space BLOB NOT NULL,
@@ -1434,6 +1449,7 @@ impl Records {
 				"packs_there",
 				"released",
 				"judged",
+				"looked",
 			] {
 				connection
 					.execute(

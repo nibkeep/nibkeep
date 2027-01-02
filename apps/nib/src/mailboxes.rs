@@ -72,6 +72,26 @@ pub enum MailboxCommand {
 	/// and the orders that it waits to carry out, with the objections to them. It connects
 	/// to each mailbox to read how it stands.
 	List,
+	/// Says whether a mailbox of yours is kept away from home.
+	///
+	/// A mailbox counts as no copy until you say that its relay is away from home, as a
+	/// server in a data center or at a friend's is. Say so of no relay that runs at home or
+	/// on a device of yours, as on your NAS: its disk counts already, and a fire would take
+	/// both copies. The files that it keeps for good then
+	/// count as copies there, as on a disk that you keep away, as its relay finds them intact
+	/// every 4 weeks; the temporary ones do not. After 30 days, a device may let go of a file
+	/// that it does not keep because the mailbox has it, with at least one other disk, if its
+	/// policy is then met and the relay proves that it holds it.
+	Mark {
+		/// The mailbox, by the start of its ID, where you own several.
+		mailbox: Option<String>,
+		/// Its relay is kept away from home.
+		#[arg(long)]
+		away: bool,
+		/// It is not, or you do not know: the mailbox counts as no copy.
+		#[arg(long, conflicts_with = "away", required_unless_present = "away")]
+		home: bool,
+	},
 	/// Cancels an order that a mailbox of yours waits to carry out.
 	///
 	/// A mailbox destroys what an order names only after its wait, 30 days unless you set
@@ -212,6 +232,11 @@ pub(crate) fn command<E: Environment>(
 			)
 		}
 		MailboxCommand::List => list(library, cli, environment, output),
+		MailboxCommand::Mark { mailbox, away, .. } => {
+			let used = which_mailbox(library, mailbox.as_deref(), true)?;
+			library.count_mailbox(&used, *away, now(), environment.rng())?;
+			output::mailbox_marked(&used, *away, json, output)
+		}
 		MailboxCommand::Cancel { number, mailbox } => {
 			let ask = MailboxAsk::Cancel(*number);
 			ask_own_mailbox(library, (mailbox.as_deref(), &ask), cli, &now, output)
@@ -415,6 +440,7 @@ fn list<E: Environment>(
 			Err(_) => MailboxNotices::default(),
 		};
 		listed.push(output::ListedMailbox {
+			away: library.mailbox_counts(&mailbox)?,
 			mailbox,
 			spaces,
 			record,

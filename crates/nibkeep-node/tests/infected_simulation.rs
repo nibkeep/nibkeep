@@ -66,8 +66,8 @@ use nibkeep_governance::SealedSecretsKey;
 use nibkeep_log::{Change, ChangeId, Draft, Kind, Parcel, Payload, Purges, SpaceKeys};
 use nibkeep_model::{FieldDef, FieldName, Operation, Statement, TypeDef, TypeName, Value, fields};
 use nibkeep_node::mailbox::{
-	Access, Caller, MOST_IN_ORDER, MailboxSession, MailboxState, Mailboxes, Order, OrderState,
-	Plan, RecoverySigner, SignedRecovery, Token,
+	Access, Caller, MOST_IN_ORDER, MOST_PROOFS_AT_ONCE, MailboxSession, MailboxState, Mailboxes,
+	Order, OrderState, Plan, RecoverySigner, SignedRecovery, Token,
 };
 use nibkeep_node::{
 	DEFAULT_KEPT, Dating, Edit, Joining, Library, MailboxAsk, MailboxConnector, MailboxRecord,
@@ -339,7 +339,8 @@ struct Run {
 }
 
 /// The situations that the runs of an ordinary test must come to.
-const SITUATIONS: [&str; 34] = [
+const SITUATIONS: [&str; 35] = [
+	"an honest device counted the mailbox as a copy",
 	"what a forged change says of the devices' disks counted",
 	"a forged change counted",
 	"a forged change was set aside",
@@ -2207,6 +2208,7 @@ impl Run {
 		for device in 0..self.honest.len() {
 			self.check_disk_unread(device);
 			let now = self.tick();
+			self.check_mailbox_copies(device, now);
 			let report = self.honest[device].library.verify(now);
 			match report {
 				Ok(report) => check!(
@@ -2220,6 +2222,29 @@ impl Run {
 					self.honest[device].name
 				)),
 			}
+		}
+	}
+
+	/// What an honest device shows of the person's mailbox as a copy: a disk away from home and
+	/// no archive node, whatever the infected device says, with no check after now.
+	fn check_mailbox_copies(&mut self, device: usize, now: u64) {
+		let personal = self.personal();
+		let library = &self.honest[device].library;
+		let check = (library.check_policies(personal, now)).expect("checks the policies");
+		let used = library.mailboxes_in_use().expect("reads");
+		let mut counted = false;
+		for disk in check.disks.iter().filter(|disk| !disk.mailboxes.is_empty()) {
+			counted = true;
+			let known = (disk.mailboxes.iter())
+				.all(|mailbox| used.iter().any(|used| used.mailbox == mailbox.mailbox));
+			check!(
+				self,
+				known && disk.away && !disk.archive && !disk.here,
+				"a mailbox counts as what it is not: {disk:?}"
+			);
+		}
+		if counted {
+			self.saw("an honest device counted the mailbox as a copy");
 		}
 	}
 
@@ -2855,12 +2880,18 @@ impl Run {
 		let own = self.infected_key_id();
 		let known = self.known(true);
 		let (blobs, recipes) = (self.release(), self.release_recipes(&known));
+		let mut sealed = sealed_blobs_of(&mut self.infected);
+		sealed.truncate(MOST_PROOFS_AT_ONCE);
+		sealed.push(Hash::of(b"nobody's"));
+		sealed.truncate(MOST_PROOFS_AT_ONCE);
 		for asked in [
 			Request::State,
 			Request::AddKey(own),
 			Request::List(vec![own]),
 			Request::Order(blobs),
 			Request::Order(recipes),
+			Request::Inventory,
+			Request::Prove(sealed),
 		] {
 			self.infected_mailbox_asking(Some(asked));
 		}
@@ -3298,6 +3329,9 @@ enum Request {
 	/// It presents a token of the person's mailbox, of the serial that opened it and a
 	/// smaller plan that ends now, as if to renew it.
 	Renew,
+	/// What the mailbox keeps, and proofs of these blobs.
+	Inventory,
+	Prove(Vec<Hash>),
 }
 
 /// The laptop opens the person's mailbox on a relay of the run's, which names it in the
@@ -3319,6 +3353,8 @@ fn open_the_mailbox(name: &str, laptop: &mut Library, rng: &mut TestRng) -> Mail
 		.find(|used| used.mailbox == mailbox)
 		.expect("uses it");
 	ask_mailbox(laptop, &connector, &used, &MailboxAsk::Wait(WAIT), &|| at).expect("sets the wait");
+	// The honest devices account for it, as a copy away from home.
+	laptop.count_mailbox(&used, true, at, rng).expect("marks");
 	drop(connector.answered());
 	let personal = laptop.personal_space();
 	let entity = laptop.named_mailboxes(personal).expect("reads")[0].entity;
@@ -3497,6 +3533,17 @@ fn ask<T: nibkeep_sync::Transport>(
 			session.guest_pass()?;
 			None
 		}
+		Request::Inventory => {
+			session.inventory(personal, None)?;
+			None
+		}
+		Request::Prove(blobs) => {
+			let challenges: Vec<Challenge> = (blobs.iter())
+				.map(|sealed| Challenge::random(*sealed, 100, &mut TestRng::new("its challenge")))
+				.collect();
+			session.prove(personal, challenges)?;
+			None
+		}
 	})
 }
 
@@ -3517,6 +3564,8 @@ fn messages(request: &Request, (token, opening, has_log): (bool, bool, bool)) ->
 		Request::List(_) => has_log.then_some("Request::SetLog"),
 		Request::Recovery(_) => Some("Request::SetRecovery"),
 		Request::Pass => Some("Request::GuestPass"),
+		Request::Inventory => Some("Request::Inventory"),
+		Request::Prove(_) => Some("Request::Prove"),
 	};
 	let order = match request {
 		Request::Order(order) => Some(match order {

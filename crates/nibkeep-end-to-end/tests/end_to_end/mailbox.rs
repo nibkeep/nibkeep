@@ -112,6 +112,26 @@ Checked out report.txt to [ROOT]/desktop/out/report.txt
 	);
 
 	both_list(&[&laptop, &desktop], &relay, &mailbox);
+	counted_by_both(&laptop, &desktop);
+}
+
+/// That both devices count the mailbox as a copy of the report, once the laptop's person says
+/// that it is kept away from home.
+fn counted_by_both(laptop: &Device, desktop: &Device) {
+	laptop
+		.nib(&["mailbox", "mark", "--away"])
+		.ok()
+		.stdout_eq(str![[r#"
+Your mailbox [ID] at [..] is kept away from home: the files that it keeps for good count as copies there, once your devices next sync with it. nib policy check shows them.
+
+"#]]);
+	for device in [laptop, desktop] {
+		// The laptop's first sync sends the mark, and the account the sync after.
+		device.nib(&["sync", "--wait", "0"]).ok();
+		device.nib(&["sync", "--wait", "0"]).ok();
+		let found = device.nib(&["file", "where", "report.txt"]).ok();
+		assert!(found.stdout.contains("the mailbox at 127.0.0.1"), "{found}");
+	}
 }
 
 /// Makes the laptop's library and opens the mailbox of `link` from it; returns the
@@ -155,6 +175,7 @@ Your mailbox [ID] at [..]
   Personal: files of up to 1 MiB kept
   Synced [TIME]
   Uses [..] of 1 GiB; waits 30 days before it carries out an order
+  Counts as no copy: if its relay is away from home, nib mailbox mark --away says so
 
 "#]]);
 		assert!(listed.stdout.contains(mailbox), "{listed}");

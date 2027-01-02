@@ -73,7 +73,8 @@ fn lacks_json(lacks: Lacks) -> Json {
 /// A disk that holds copies: its `id`, whether this device is on it, as `here`; the
 /// `devices` whose replicas are on it, each once, another member's as "Device (Member)";
 /// the IDs of those replicas that this one knows, as `replicas`, which tell the person's
-/// devices on it; the `backups` on it, by name; whether it is an `archive` node's and kept
+/// devices on it; the `backups` on it, by name; the `mailboxes` on it, each by its relay's
+/// `host` and, of another person's, that `member`; whether it is an `archive` node's and kept
 /// `away` from home; when the latest account of a replica on it was `issued`, in
 /// milliseconds since 1970; and how many copies its checks found `damaged` in the last 4
 /// weeks, and how many of those are damaged still, as `unrepaired`.
@@ -108,6 +109,10 @@ fn disk_json(disk: &Disk) -> Json {
 		"devices": devices,
 		"replicas": replicas,
 		"backups": backups,
+		"mailboxes": disk.mailboxes.iter().map(|mailbox| json!({
+			"host": mailbox.host,
+			"member": mailbox.member,
+		})).collect::<Vec<_>>(),
 		"archive": disk.archive,
 		"away": disk.away,
 		"issued": disk.issued,

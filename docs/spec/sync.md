@@ -1,10 +1,12 @@
 # Sync
 
-- **Version:** 5
+- **Version:** 6
 
 This specification describes how replicas pair, how a user is invited to a space, and how replicas sync their spaces, over the home network and, at the addresses and relays that they state, or through the mailboxes that their spaces name, over the Internet ([6.10](../Design.md#610-users-people-and-devices)). The [technical design](../Technical-design.md#10-sync-between-devices) gives the reasons for the choices. Structures are canonical CBOR ([Encoding](encoding.md)); keys, signatures and sealed messages are those of [Cryptography](crypto.md).
 
 Version 5 lets replicas sync away from the home network. A replica may state addresses and a relay where its peers reach it (section 1), and a person pairs a device and invites a user through a link, which may carry a guest pass for a relay (sections 2 and 7). Sealed blobs move through a protocol of their own, `nibkeep/blob/1`, so that a transfer that stops goes on later from where it stopped ([Blobs](blob.md), section 3 here). A pass of removals reaches the replicas whose proofs it needs at their addresses too (section 5). And replicas sync through mailboxes, stores on relays that hold no keys, where they leave changes and blobs for each other, so that replicas that are never online at the same time still sync ([Mailboxes](mailbox.md), section 8 here). A replica of version 4 does not speak `nibkeep/blob/1`, so no blobs move between it and one of version 5: a person updates all their devices.
+
+Version 6 lets a mailbox count as a copy away from home, where its person says so: an owner device writes what the mailbox keeps in an account of it, and a pass of removals may have the mailbox prove a copy (section 8). It changes no message between replicas.
 
 On each replica, one program runs the replica's endpoint, and both connects and waits for connections: the one that holds the sync role (section 5, the [technical design](../Technical-design.md#105-the-sync-role)).
 
@@ -197,7 +199,7 @@ On each replica, one program syncs for all that use it: the one that holds the r
 
 **Asking.** A program asks the holder to sync once the holder has held the role for five seconds, so it has looked for the others on the network. It waits two minutes for the answer. The records then tell how the sync of each replica asked for went: one recorded as synced only before the ask was not found. Every program records and compares these times by the wall clock, read anew each time, not by a clock of its own that stops while the computer sleeps.
 
-**The records** have eighteen tables:
+**The records** have twenty tables:
 
 | Table | Columns |
 | --- | --- |
@@ -218,6 +220,8 @@ On each replica, one program syncs for all that use it: the one that holds the r
 | `released` | A row for each recipe and blob that the replica ordered a mailbox to release, or that another did (section 8): `mailbox`; `log`; `named`, the change ID as a hash, or the sealed hash; `again`, from when on the replica may order it again |
 | `held_back` | A row for each purge that the replica holds back until the blobs of its space have moved ([Files and folders](files.md#7-purging-versions)): `space`, the 16 bytes of the space's ID; `change`, the purge's change ID as a hash; `item`, the item that the change came as. A row goes once the replica took the purge in |
 | `packing` | A row for each file whose old versions the replica looked at for a pack ([Files and folders](files.md#6-packs)): `file`, the 16 bytes of its ID; `since`, when the replica first found a pack due that another replica may make first, or null; and, where none was due, `versions` and `packs`, how many the file had, and `until`, how many versions it has at least once one can be due, or null |
+| `looked` | A row for each log of a mailbox that the replica, as an owner device, asked the relay about for the mailbox's account (section 8): `mailbox`; `relay`, the 32 bytes of its endpoint ID; `log`; `at`, when it last asked; `moved`, whether the account may lack something that is there, as a sync sent something since, the sync before it asked moved a change, or it got no answer; `listed`, how many blobs the relay listed then that the replica holds a wrapped key for. Once its user marks the mailbox again after `at`, the next time is due at once |
+| `marked_mailboxes` | A row for each log that the replica syncs with a mailbox that its user marked as kept away from home, for the 30 days that such a mark is to stand ([Storage policies](policies.md#7-removing-copies)): `log`; `mailbox`, the 32 bytes of `BLAKE3-derive-key("nibkeep 2027-01 mailbox prover", relay's endpoint ID, mailbox ID)`; `since`, when a pass of removals first found it so. A pass brings the rows up to date before it plans, and deletes those of what is not so any more |
 | `judged` | A row for each open release that the replica agreed with (section 8): `mailbox`; `number`, the order's; `progress`, how far the log had come in the replica's log file; `at`, when |
 
 A program notices the others' writes to the records by SQLite's count of changes (`PRAGMA data_version`).
@@ -328,7 +332,7 @@ A *mailbox* is a store on a relay, which holds no keys, where replicas leave the
 
 A replica is an *owner device* of a mailbox of its user's that answers it as one. Of another mailbox, it is none, whatever the relay answers, as a relay that another admin named could answer so to learn the user's replicas' keys and be kept in step.
 
-**A sync with a mailbox** connects with `nibkeep/mailbox/1`, and in order:
+**A sync with a mailbox** connects with `nibkeep/mailbox/2`, or `nibkeep/mailbox/1` where the relay speaks that alone ([Mailboxes](mailbox.md#2-the-mailbox-endpoint)), and in order:
 
 1. It sends its hello, and reads the state (`[20]`).
 2. As an owner device, it takes off the mailbox the keys that it knows to be revoked or ended, adds the logs that the mailbox lacks, and makes and cancels orders (below).
@@ -381,4 +385,11 @@ A replica that holds such a pack and has not read it back yet waits, as does one
 
 **Guest passes.** A replica that makes a link to pair a device or to invite someone, whose relay is on the host of a mailbox that it uses, asks that mailbox for a guest pass and puts it in the link ([Mailboxes](mailbox.md#7-guest-passes)). A joiner that reads a link with a pass presents it to the relay's endpoint, and then connects through the relay that the link names.
 
-**Copies.** A mailbox is not a copy that counts ([Storage policies](policies.md#7-removing-copies)): no replica removes a copy of its own because a mailbox holds one.
+**Copies.** A mailbox counts as a copy only where its owner marked it as kept away from home ([Identity](identity.md#12-mailboxes)). An owner device then accounts for it ([Log](log.md#11-accounts-of-copies)) after a sync with it in `nibkeep/mailbox/2`, and after all that it does above:
+
+- It asks, by `[31]`, what the mailbox keeps of a log that it synced there, in a connection of its own: where it never asked before; 24 hours after it last asked; or an hour after, and an hour more for each 16,384 blobs that the mailbox listed then, where a sync since then sent the mailbox something, the sync before it asked moved a change either way, it got no answer, or the account says that the mailbox does not count. It notes that it asks before it does, so that a relay that fails is not asked at every sync.
+- It takes from the answers the blobs that it holds a wrapped key for, whether it can open the key or not, each as checked when the relay says, or now if that is later. It asks for no more answers than the blobs that it holds keys for would fill, and two.
+- It names as the mailbox's heads its own, if the sync moved no change either way and the mailbox takes the log; those that the account before named, if the sync moved one; and none, if the mailbox takes nothing for the log, as once its plan ended.
+- It writes the account anew only where it tells something else. A later check alone makes a page of blobs new only once a check that the page told before is 6 weeks old: the relay checks every 4 weeks, and a copy counts for 8.
+
+The device where the person takes the mark back writes an account that lists nothing in each log that it syncs with the mailbox, at once, as the relay may never answer again. So does an owner device that, after a sync, finds its person's mailbox not marked, or without a wait time, and an account of it that says otherwise; and a replica that takes such a mailbox out of a space, or moves its records to another relay, about the mailbox where it was, also in the spaces where it may not change the record. An older relay, which speaks the first version alone, leaves the account as it is, so that its checks grow old. In a pass of removals, a mailbox may prove a copy, by `[32]`, as [Storage policies](policies.md#7-removing-copies) says; any replica that may use the log may ask it.

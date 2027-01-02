@@ -331,7 +331,9 @@ impl Library {
 			.into_iter()
 			.map(|(entity, statements)| Operation::retract(entity, statements))
 			.collect();
+		let before = self.own_mailboxes_named(space, mailbox)?;
 		self.commit(space, operations, wall_millis, rng)?;
+		self.withdraw_where_not_used(before, wall_millis, rng)?;
 		Ok(true)
 	}
 
@@ -390,8 +392,62 @@ impl Library {
 				.into_iter()
 				.map(|(entity, statements)| Operation::retract(entity, statements)),
 		);
+		let mut before = self.own_mailboxes_named(space, mailbox)?;
+		before.retain(|before| before.relay != relay);
 		self.commit(space, operations, wall_millis, rng)?;
+		self.withdraw_where_not_used(before, wall_millis, rng)?;
 		Ok(true)
+	}
+
+	/// Withdraws the accounts of each of the mailboxes `before` in those of its logs that no
+	/// space puts there any more: a group of one may be in another.
+	fn withdraw_where_not_used(
+		&mut self,
+		before: Vec<UsedMailbox>,
+		wall_millis: u64,
+		rng: &mut impl CryptoRng,
+	) -> Result<(), NodeError> {
+		let used = self.mailboxes_in_use()?;
+		for mut before in before {
+			before.logs.retain(|log| {
+				!used.iter().any(|now| {
+					now.relay == before.relay
+						&& now.mailbox == before.mailbox
+						&& now.logs.contains(log)
+				})
+			});
+			self.withdraw_accounts(&before, wall_millis, rng)?;
+		}
+		Ok(())
+	}
+
+	/// The person's own mailbox of this ID, at each relay where the records of a space name it:
+	/// by those records alone, as the personal space may not name it there any more.
+	fn own_mailboxes_named(
+		&self,
+		space: SpaceId,
+		mailbox: MailboxId,
+	) -> Result<Vec<UsedMailbox>, NodeError> {
+		let mut named: BTreeMap<[u8; 32], UsedMailbox> = BTreeMap::new();
+		let mut logs = vec![space];
+		logs.extend(self.inner_groups(space).unwrap_or_default());
+		logs.retain(|log| self.spaces.contains_key(log));
+		for found in self.mailbox_statements(space)? {
+			let record = found.record;
+			if record.mailbox == mailbox && record.owner == self.info.user {
+				named.entry(record.relay).or_insert(UsedMailbox {
+					relay: record.relay,
+					at: record.at,
+					mailbox,
+					owner: record.owner,
+					owner_name: None,
+					own: true,
+					spaces: Vec::new(),
+					logs: logs.clone(),
+				});
+			}
+		}
+		Ok(named.into_values().collect())
 	}
 
 	/// Checks that this replica may name `record`'s mailbox in a space: as

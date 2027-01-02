@@ -26,7 +26,7 @@ use crate::common::mailboxes::{InProcess, Lie, Lying, Relay, settings};
 use crate::common::{now, own_key, pair_device, this_day, unique_folder, user_library};
 
 /// Every way in which the relay lies.
-const LIES: [Lie; 16] = [
+const LIES: [Lie; 17] = [
 	Lie::DropChanges,
 	Lie::DropKeys,
 	Lie::DropBlobs,
@@ -43,6 +43,7 @@ const LIES: [Lie; 16] = [
 	Lie::Refuses,
 	Lie::Ends,
 	Lie::FalseUse,
+	Lie::FalseCopies,
 ];
 
 /// The lies that a device can tell from the truth, so that its sync with the mailbox fails:
@@ -211,6 +212,9 @@ fn open(library: &mut Library, relay: &Relay, mailbox: MailboxId, at: u64, rng: 
 	let link: MailboxLink = relay.link(relay.token(mailbox, 1 << 30));
 	let connector = InProcess::new(relay.endpoint(), &relay.store, library.endpoint());
 	open_mailbox(library, &connector, &link, DEFAULT_KEPT, &|| at, rng).expect("opens");
+	// It counts as a copy, so that owner devices ask the relay what it keeps.
+	let used = library.mailboxes_in_use().expect("reads").remove(0);
+	library.count_mailbox(&used, true, at, rng).expect("marks");
 	drop(connector.answered());
 }
 

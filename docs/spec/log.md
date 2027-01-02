@@ -1,6 +1,8 @@
 # Log
 
-- **Version:** 7
+- **Version:** 8
+
+Version 8 adds pages about mailboxes (section 11). It changes no change, and not which changes count. Engines of version 7 take such a page for one about a backup whose record they lack, and show the mailbox as a backup without a name, which is an archive node's as every backup is. They remove no copy for it, as it proves none. But such an engine counts it among the other disks when a person drops a space, where it says whether the space's changes and files are on enough of them.
 
 Version 7 changes what a purge adds, and which changes count:
 
@@ -482,6 +484,16 @@ A backup's head is `[disk, away, heads, damaged, unrepaired, update, waits]`:
 - how many days the backup waits before what a purge destroyed leaves it, as its record says after the update, 0 for none.
 
 Its pages of sealed blobs list the blobs that the backup holds and whose key a pack of the space holds, each with when it was last read in full. Such pages are issued, kept and passed on as a replica's own are, by author, backup and number. But a replica keeps pages of each author about at most 8 backups in a space. Of the pages about one backup that a replica keeps, of replicas that count in the space, this one included, those of the author whose head names the greatest update, or, of equal updates, was issued latest, tell of the backup.
+
+**Pages about mailboxes.** An owner device of a mailbox ([Mailboxes](mailbox.md)) issues the account of the mailbox in each space that it holds there and where the device counts, as pages of the same form as those about a backup. The identifier in `page` is the mailbox's *account ID*: the first 16 bytes of `BLAKE3-derive-key("nibkeep 2027-01 mailbox account", relay's endpoint ID, mailbox ID)`, with the bits of a UUID of version 8 set ([RFC 9562](https://www.rfc-editor.org/rfc/rfc9562.html)). No record of a backup has an ID of that version, so a replica tells the two apart by it. In the head:
+
+- the disk's ID is as above, where what names the disk is `relay`, a zero byte and the 32 bytes of the relay's endpoint ID, so that two mailboxes on one relay are one disk. A replica goes by the ID that it derives itself, and not by the one in the page;
+- `away` is `true` if the person marks the mailbox as kept away from home ([Identity](identity.md#12-mailboxes)). Where it is `false`, the mailbox counts as no copy;
+- the heads are those that the mailbox holds, with what they build on, as the owner device last found it ([Sync](sync.md#8-mailboxes));
+- what was found damaged is what the relay says;
+- the update is one more than that of the account that told of the mailbox before; and the wait is 0.
+
+Its pages of sealed blobs list what the mailbox keeps for good, each with when the relay last read it in full. A replica takes pages about each mailbox that it syncs the space with, however many backups their author speaks for, and about at most 8 other mailboxes from one author, such as one that the space named until lately. Those count for nothing. Which author's pages tell of it is decided as for a backup, but of a mailbox of the replica's own user only among the pages of that user's owner devices.
 
 ## 12. Drafts
 

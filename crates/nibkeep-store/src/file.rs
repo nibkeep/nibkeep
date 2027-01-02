@@ -274,6 +274,21 @@ pub struct StoredPageId {
 	pub id: Hash,
 }
 
+impl StoredPageId {
+	/// The page, with its encoding.
+	#[must_use]
+	pub const fn with(self, bytes: Vec<u8>) -> StoredPage {
+		StoredPage {
+			author: self.author,
+			backup: self.backup,
+			page: self.page,
+			issued: self.issued,
+			id: self.id,
+			bytes,
+		}
+	}
+}
+
 /// What the table `purged` holds: purged changes, secret statements and sealed blobs.
 const PURGED_CHANGE: i64 = 0;
 const PURGED_STATEMENT: i64 = 1;
