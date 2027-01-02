@@ -13,7 +13,7 @@ use nibkeep_node::{
 };
 use nibkeep_node::{
 	AskedFor, CheckStatus, CopyHeld, Damaged, DeviceMarks, DeviceRole, Disk, DiskReplica, FileCopy,
-	Part, RecoveryMailbox, ReplicaRecord, SecretsState, at_login,
+	MailboxStanding, Part, RecoveryMailbox, ReplicaRecord, SecretsState, at_login,
 };
 use nibkeep_time::Presence;
 use serde_json::json;
@@ -8711,13 +8711,7 @@ pub(crate) struct ListedMailbox {
 	pub(crate) record: Option<nibkeep_node::MailboxSyncRecord>,
 	/// What its state tells the person; nothing if it did not answer.
 	pub(crate) notices: nibkeep_node::MailboxNotices,
-	pub(crate) state: Result<
-		(
-			nibkeep_node::mailbox::Welcome,
-			nibkeep_node::mailbox::MailboxState,
-		),
-		nibkeep_node::NodeError,
-	>,
+	pub(crate) state: Result<MailboxStanding, nibkeep_node::NodeError>,
 }
 
 /// A mailbox for people: `your mailbox 3f2…` or `Ada's mailbox 3f2…`, with its host.
@@ -9484,7 +9478,7 @@ fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
 		.as_ref()
 		.map_or(serde_json::Value::Null, mailbox_record_json);
 	match &listed.state {
-		Ok((welcome, state)) => {
+		Ok(MailboxStanding { welcome, state, .. }) => {
 			// Only of a mailbox of the person's own, whatever its relay answers.
 			value["owner_device"] = json!(welcome.owner && listed.mailbox.own);
 			value["storage"] = json!(state.storage);
@@ -9511,6 +9505,35 @@ fn listed_mailbox_json(listed: &ListedMailbox) -> serde_json::Value {
 	value
 }
 
+/// Why none of a mailbox's files come to count as copies, wherever its relay is, if none do.
+/// Its accounts say so from the next sync on.
+fn counts_not(MailboxStanding { state, counts, .. }: &MailboxStanding) -> Option<&'static str> {
+	if state.ended() {
+		Some("its plan ended")
+	} else if state.storage.is_none() {
+		Some("it keeps nothing")
+	} else if !counts {
+		Some("its relay is of an older version, which does not say what it keeps")
+	} else if state.wait == 0 {
+		Some("it carries out an order at once, until nib mailbox wait sets a wait")
+	} else {
+		None
+	}
+}
+
+/// Whether the files of a mailbox that its person marked as kept away from home count, for
+/// people, as its relay answered, if it did.
+fn kept_away_text(standing: Option<&MailboxStanding>) -> String {
+	// What an account told of before an older relay took the mailbox counts still.
+	if standing.is_some_and(|standing| !standing.counts) {
+		return "Kept away from home, but its relay is of an older version, which does not say what it keeps: files that it told of before count for up to 8 weeks after their last check, and no others".to_owned();
+	}
+	standing.and_then(counts_not).map_or_else(
+		|| "Kept away from home: the files that it keeps for good count as copies".to_owned(),
+		|why| format!("Kept away from home, but counts as no copy: {why}"),
+	)
+}
+
 /// Prints a mailbox as `nib mailbox list` shows it.
 fn listed_text(
 	listed: &ListedMailbox,
@@ -9532,10 +9555,8 @@ fn listed_text(
 		)?;
 	}
 	if listed.away {
-		writeln!(
-			output,
-			"  Kept away from home: the files that it keeps for good count as copies"
-		)?;
+		let standing = listed.state.as_ref().ok();
+		writeln!(output, "  {}", kept_away_text(standing))?;
 	}
 	match &listed.record {
 		Some(record) => match &record.error {
@@ -9548,13 +9569,14 @@ fn listed_text(
 		},
 		None => writeln!(output, "  Not synced from this device yet")?,
 	}
-	let (welcome, state) = match &listed.state {
-		Ok(answered) => answered,
+	let standing = match &listed.state {
+		Ok(standing) => standing,
 		Err(error) => {
 			writeln!(output, "  Not reached: {error}")?;
 			return Ok(());
 		}
 	};
+	let MailboxStanding { welcome, state, .. } = standing;
 	if welcome.owner && listed.mailbox.own {
 		writeln!(
 			output,
@@ -9571,10 +9593,9 @@ fn listed_text(
 			)
 		)?;
 		if state.storage.is_some() && !listed.away {
-			writeln!(
-				output,
-				"  Counts as no copy: if its relay is away from home, nib mailbox mark --away says so"
-			)?;
+			let why = counts_not(standing)
+				.unwrap_or("if its relay is away from home, nib mailbox mark --away says so");
+			writeln!(output, "  Counts as no copy: {why}")?;
 		}
 		if let (Some(ends), None) = (state.ends, state.destroys) {
 			writeln!(output, "  Its plan ends {}", moment_text(ends, zone))?;
@@ -9616,10 +9637,39 @@ mod tests {
 	use nibkeep_node::{CheckStatus, Part, Problem, Report, Round, SpaceReport};
 
 	use super::{
-		Checks, Revocation, backup_update_lines, candidates, checks_text, imported,
-		invitee_question, kept_text, question, recovered, recovered_out_of_reach, report, revoked,
-		revoked_elsewhere, type_definition, update_json,
+		Checks, Revocation, backup_update_lines, candidates, checks_text, counts_not, imported,
+		invitee_question, kept_away_text, kept_text, question, recovered, recovered_out_of_reach,
+		report, revoked, revoked_elsewhere, type_definition, update_json,
 	};
+
+	#[test]
+	fn a_mailbox_counts_only_on_a_relay_that_says_what_it_keeps() {
+		let standing = |counts| nibkeep_node::MailboxStanding {
+			welcome: nibkeep_node::mailbox::Welcome {
+				mailbox: nibkeep_base::MailboxId::from_bytes([1; 16]),
+				owner: true,
+				logs: Vec::new(),
+				takes: Vec::new(),
+			},
+			state: nibkeep_node::mailbox::MailboxState {
+				storage: Some(1 << 30),
+				wait: 30,
+				..nibkeep_node::mailbox::MailboxState::default()
+			},
+			counts,
+		};
+		assert_eq!(counts_not(&standing(true)), None);
+		let why = counts_not(&standing(false)).expect("an older relay");
+		assert!(why.contains("older version"), "{why}");
+		assert_eq!(
+			kept_away_text(Some(&standing(true))),
+			"Kept away from home: the files that it keeps for good count as copies"
+		);
+		// Its copies of before count until their checks are old: it does not say that none do.
+		let older = kept_away_text(Some(&standing(false)));
+		assert!(older.contains("count for up to 8 weeks"), "{older}");
+		assert!(!older.contains("counts as no copy"), "{older}");
+	}
 
 	#[test]
 	fn the_entities_that_a_name_could_be_stay_on_one_row_each() {

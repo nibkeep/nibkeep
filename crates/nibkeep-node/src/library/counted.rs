@@ -40,11 +40,12 @@ const TELL_AGAIN: u64 = 42 * 86_400_000;
 const OTHER_MAILBOXES_PER_REPLICA: usize = 8;
 
 /// Which of the changes that a replica holds of a log a mailbox holds too, as a sync just told.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum HoldsChanges {
-	/// All of them.
-	All,
-	/// At least those that it held before, as the sync moved some.
+	/// All that it held as the sync began, whose heads these are: the replica may have made some
+	/// since, as it lists a device that asked.
+	All(Vec<ChangeId>),
+	/// At least those that it held before, as the sync moved some, or only took the log.
 	AsBefore,
 	/// None that count, as the mailbox takes nothing for the log, such as once its plan ended.
 	None,
@@ -356,9 +357,7 @@ impl Library {
 		}
 		let before = self.mailbox_account(space, mailbox)?;
 		let heads: Vec<ChangeId> = match (holds, &before) {
-			(HoldsChanges::All, _) => (self.space(space)?.stored.log().heads()?)
-				.into_iter()
-				.collect(),
+			(HoldsChanges::All(heads), _) => heads,
 			(HoldsChanges::AsBefore, Some(before)) => before.head.heads.clone(),
 			(HoldsChanges::AsBefore, None) | (HoldsChanges::None, _) => Vec::new(),
 		};

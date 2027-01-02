@@ -252,7 +252,8 @@ pub struct MailboxState {
 pub struct Inventory {
 	/// How many of the log's blobs the relay found damaged or lost in the last 4 weeks.
 	pub damaged: u64,
-	/// How many of those the mailbox does not hold whole again.
+	/// How many of those the mailbox does not hold whole again: no more than `damaged`, or the
+	/// answer breaks the protocol.
 	pub unrepaired: u64,
 	/// The sealed hashes of the kept files that the mailbox holds whole, each with when the
 	/// relay last read it and found its bytes to have that hash, in milliseconds since 1970, 0
@@ -1115,23 +1116,31 @@ impl Answer {
 					.map_err(|_| SyncError::protocol("a pass that is not 16 bytes"))?,
 				until: u64::from_cbor(until).map_err(protocol)?,
 			}),
-			(31, [damaged, unrepaired, blobs]) => Self::Inventory(Inventory {
-				damaged: u64::from_cbor(damaged).map_err(protocol)?,
-				unrepaired: u64::from_cbor(unrepaired).map_err(protocol)?,
-				blobs: sorted_by(
-					blobs,
-					MOST_IN_INVENTORY,
-					"files of an inventory",
-					|value| match value {
-						Value::Array(pair) if pair.len() == 2 => Ok((
-							Hash::from_cbor(&pair[0]).map_err(protocol)?,
-							u64::from_cbor(&pair[1]).map_err(protocol)?,
-						)),
-						_ => Err(wrong_form(kind)),
-					},
-					|(sealed, _)| *sealed,
-				)?,
-			}),
+			(31, [damaged, unrepaired, blobs]) => {
+				let inventory = Inventory {
+					damaged: u64::from_cbor(damaged).map_err(protocol)?,
+					unrepaired: u64::from_cbor(unrepaired).map_err(protocol)?,
+					blobs: sorted_by(
+						blobs,
+						MOST_IN_INVENTORY,
+						"files of an inventory",
+						|value| match value {
+							Value::Array(pair) if pair.len() == 2 => Ok((
+								Hash::from_cbor(&pair[0]).map_err(protocol)?,
+								u64::from_cbor(&pair[1]).map_err(protocol)?,
+							)),
+							_ => Err(wrong_form(kind)),
+						},
+						|(sealed, _)| *sealed,
+					)?,
+				};
+				if inventory.unrepaired > inventory.damaged {
+					return Err(SyncError::protocol(
+						"more blobs damaged still than were found damaged",
+					));
+				}
+				Self::Inventory(inventory)
+			}
 			(32, [Value::Array(answers)]) if answers.len() <= MOST_PROOFS_AT_ONCE => Self::Proofs(
 				answers
 					.iter()
@@ -1533,6 +1542,25 @@ mod tests {
 		);
 		assert!(Request::decode(&wait(0)).is_err());
 		assert!(Request::decode(&wait(366)).is_err());
+	}
+
+	#[test]
+	fn an_inventory_has_no_more_damaged_still_than_were_found_damaged() {
+		use super::Inventory;
+		let answer = |damaged, unrepaired| {
+			Answer::Inventory(Inventory {
+				damaged,
+				unrepaired,
+				blobs: Vec::new(),
+			})
+		};
+		for (damaged, unrepaired) in [(0, 0), (5, 0), (5, 5)] {
+			let answer = answer(damaged, unrepaired);
+			assert_eq!(Answer::decode(&answer.encode()).ok(), Some(answer));
+		}
+		for (damaged, unrepaired) in [(0, 5), (5, 6), (0, u64::MAX)] {
+			assert!(Answer::decode(&answer(damaged, unrepaired).encode()).is_err());
+		}
 	}
 
 	#[test]

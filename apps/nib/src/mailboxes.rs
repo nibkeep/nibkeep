@@ -436,7 +436,7 @@ fn list<E: Environment>(
 		}
 		let record = records.get(&mailbox.mailbox).cloned();
 		let notices = match &state {
-			Ok((_, state)) => MailboxNotices::of(library, &mailbox, state)?,
+			Ok(standing) => MailboxNotices::of(library, &mailbox, &standing.state)?,
 			Err(_) => MailboxNotices::default(),
 		};
 		listed.push(output::ListedMailbox {

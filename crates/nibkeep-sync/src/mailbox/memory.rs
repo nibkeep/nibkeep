@@ -525,6 +525,12 @@ impl MemoryMailboxes {
 		}
 	}
 
+	/// Sets the relay's wait time, in days, 0 for none, as its operator does: that of the
+	/// mailboxes opened from now on, until an owner device sets a longer one.
+	pub fn set_relay_wait(&self, days: u32) {
+		self.lock().wait = days;
+	}
+
 	/// Sets how many bytes each replica may upload in a day.
 	pub fn set_upload(&self, bytes: u64) {
 		self.lock().upload = bytes;
@@ -965,6 +971,9 @@ impl Mailboxes for MemoryMailboxes {
 		}
 		let mut inner = self.lock();
 		let mailbox = inner.mailbox(caller.mailbox)?;
+		if mailbox.wait == 0 {
+			return Ok(Inventory::default());
+		}
 		let bad = mailbox.bad(log);
 		let held = mailbox
 			.logs

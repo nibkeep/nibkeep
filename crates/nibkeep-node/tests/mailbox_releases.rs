@@ -117,7 +117,7 @@ impl Person {
 		let network = library.network(NetworkOptions::LOCAL).expect("starts");
 		mailbox_state(library, &network, &used, &now)
 			.expect("reads the state")
-			.1
+			.state
 	}
 
 	/// Has an infected device order the mailbox something; the order's number.

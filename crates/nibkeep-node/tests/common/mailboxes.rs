@@ -189,6 +189,10 @@ pub(crate) enum Lie {
 	/// It lists, as what it keeps for good, every blob of the log whose key it holds and one that
 	/// nobody made, read in full far in the future, and answers challenges by guess.
 	FalseCopies,
+	/// It knows nothing of this log, as once an order removed it.
+	LostLog(SpaceId),
+	/// It ends the connection when asked what it keeps of this log for good.
+	EndsAtInventory(SpaceId),
 }
 
 /// Lists the key of each sealed blob as the key of the next.
@@ -212,6 +216,8 @@ type Snapshot = Vec<(Holding, Option<Parcel>)>;
 #[derive(Default)]
 struct Lies {
 	now: BTreeSet<Lie>,
+	/// How many welcomes it answers before it lies as these say.
+	later: Option<(usize, BTreeSet<Lie>)>,
 	/// The first welcome of each replica.
 	welcomes: BTreeMap<KeyId, Access>,
 	/// What it held of each log as [`Lie::OldState`] began.
@@ -273,6 +279,11 @@ impl Lying {
 		if !told.now.contains(&Lie::OldState) {
 			told.snapshot.clear();
 		}
+	}
+
+	/// Lies so once it answered `welcomes` more connections.
+	pub(crate) fn tell_after(&self, welcomes: usize, lies: &[Lie]) {
+		self.lies().later = Some((welcomes, lies.iter().copied().collect()));
 	}
 
 	/// Takes what it holds of `log` in `caller`'s mailbox as the old state that it serves.
@@ -340,8 +351,11 @@ impl Lying {
 		lies.now.contains(&Lie::ClaimedLog).then_some(claimed.log)
 	}
 
-	/// An access with the log that the relay claims.
+	/// An access with the log that the relay claims, and without one that it lost.
 	fn with_claimed(&self, mut access: Access) -> Access {
+		for logs in [&mut access.logs, &mut access.stands] {
+			logs.retain(|log| !self.lying(Lie::LostLog(*log)));
+		}
 		if let Some(log) = self.claimed() {
 			for logs in [&mut access.logs, &mut access.stands] {
 				logs.push(log);
@@ -409,6 +423,15 @@ impl Mailboxes for Lying {
 	}
 
 	fn welcome(&mut self, caller: &Caller) -> Result<Option<Access>, LyingError> {
+		{
+			let mut lies = self.lies();
+			if let Some((left, then)) = lies.later.take() {
+				match left.checked_sub(1) {
+					Some(left) => lies.later = Some((left, then)),
+					None => lies.now = then,
+				}
+			}
+		}
 		if self.lying(Lie::Refuses) {
 			return Ok(None);
 		}
@@ -753,6 +776,9 @@ impl Mailboxes for Lying {
 		log: SpaceId,
 		after: Option<&Hash>,
 	) -> Result<Inventory, LyingError> {
+		if self.lying(Lie::EndsAtInventory(log)) {
+			return Err(LyingError::Ends);
+		}
 		let mut inventory = self.store.inventory(caller, log, after)?;
 		if self.lying(Lie::FalseCopies) {
 			let held = self.store.holdings(caller, log)?;

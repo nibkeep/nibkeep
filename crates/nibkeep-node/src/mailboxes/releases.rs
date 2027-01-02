@@ -63,6 +63,10 @@ pub(super) struct Offered {
 	pub(super) no_wait: bool,
 	/// The logs in which the mailbox takes what the replica sends.
 	pub(super) takes: BTreeSet<SpaceId>,
+	/// The replica's heads, as the sync began, of each log that it gives the mailbox and in which
+	/// the sync moved no change either way, so that the mailbox holds them and all that they build
+	/// on; as an owner device, where the relay tells what the mailbox keeps.
+	pub(super) heads: BTreeMap<SpaceId, Vec<ChangeId>>,
 }
 
 impl Offered {

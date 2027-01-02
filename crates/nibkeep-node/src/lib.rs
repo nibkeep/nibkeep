@@ -124,8 +124,8 @@ pub use mailboxes::recovering::{
 };
 pub use mailboxes::{
 	AskedMailbox, CodeUsed, ForwardsAlone, MailboxAsk, MailboxConnector, MailboxMoved,
-	MailboxNotices, MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff, ask_mailbox,
-	guest_pass_for, mailbox_state, move_mailbox, open_mailbox, present_guest_pass,
+	MailboxNotices, MailboxStanding, MailboxSyncedWith, MailboxUpkeep, PlanEnded, TakenOff,
+	ask_mailbox, guest_pass_for, mailbox_state, move_mailbox, open_mailbox, present_guest_pass,
 	remove_with_mailboxes, renew_mailbox, sync_with_mailbox, sync_with_mailboxes,
 };
 pub use network::{

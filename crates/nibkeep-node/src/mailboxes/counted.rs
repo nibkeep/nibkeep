@@ -6,7 +6,7 @@
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
-use nibkeep_base::SpaceId;
+use nibkeep_base::{ChangeId, SpaceId};
 use nibkeep_crypto::KeyId;
 use nibkeep_crypto::rand_core::CryptoRng;
 use nibkeep_sync::Transport;
@@ -39,11 +39,9 @@ fn look_after_changes(listed: u64) -> u64 {
 /// A look at a log that is due.
 struct Look {
 	log: SpaceId,
-	/// Which of the replica's changes the mailbox holds, as the sync told: all where it moved
-	/// none either way.
-	holds: HoldsChanges,
-	/// Whether the sync moved a change, so that the account may lack some.
-	moved: bool,
+	/// The replica's heads as the sync began, which the mailbox holds too; `None` where the sync
+	/// moved a change either way, or only took the log, so that the account may lack some.
+	heads: Option<Vec<ChangeId>>,
 	/// How many blobs the last one listed.
 	listed: u64,
 }
@@ -51,8 +49,9 @@ struct Look {
 /// After a sync with a mailbox as an owner device: asks the relay what the mailbox keeps of
 /// each of `logs`, where the person marked it and a look is due, and accounts for it; or takes
 /// back the account of one that the person marks no longer, or moved to another relay, or that
-/// has no wait time. Without records, as where a library is being made, it leaves that to a
-/// later sync.
+/// has no wait time. Of a log for which the mailbox takes nothing, as once its plan ended, it
+/// accounts for nothing at once, and asks nothing. Without records, as where a library is being
+/// made, it leaves all that to a later sync.
 pub(super) fn account(
 	library: &mut Library,
 	network: &impl MailboxConnector,
@@ -81,11 +80,16 @@ pub(super) fn account(
 		return Ok(());
 	}
 	let at = now();
-	let looks = looks_due(library, (used, synced, offered), (logs, records), at)?;
+	let used = used.clone();
+	let (takes, takes_not): (BTreeSet<SpaceId>, BTreeSet<SpaceId>) =
+		logs.iter().partition(|log| offered.takes.contains(log));
+	for log in takes_not {
+		account_nothing(library, records, (&used, log), at, rng)?;
+	}
+	let looks = looks_due(library, (&used, synced, offered), (&takes, records), at)?;
 	if looks.is_empty() {
 		return Ok(());
 	}
-	let used = used.clone();
 	// As of now, before it asks, so that one that fails is not tried at every sync.
 	for look in &looks {
 		records.record_look(
@@ -99,28 +103,55 @@ pub(super) fn account(
 		)?;
 	}
 	let mut found = Vec::new();
-	with_session(library, network, &used, now, |library, mut session| {
+	let asked = with_session(library, network, &used, now, |library, mut session| {
 		if session.counts() && session.welcome().owner {
 			for look in looks {
-				let inventoried = inventory(library, &mut session, look.log)?;
+				// Since the sync, its plan may have ended, or the log be gone.
+				let takes = session.welcome().takes.contains(&look.log);
+				let inventoried = takes
+					.then(|| inventory(library, &mut session, look.log))
+					.transpose()?;
 				found.push((look, inventoried));
 			}
 		}
 		Ok(session.end()?)
-	})?;
+	});
+	// What it told before the connection failed, if it did, counts all the same.
 	for (look, inventoried) in found {
+		let Some(inventoried) = inventoried else {
+			account_nothing(library, records, (&used, look.log), at, rng)?;
+			continue;
+		};
 		let listed = inventoried.blobs.len() as u64;
-		library.account_mailbox((look.log, &used), (inventoried, look.holds), now(), rng)?;
-		records.record_look(
-			&used,
-			look.log,
-			Looked {
-				at,
-				// The account does not tell yet of every change that went there.
-				moved: look.moved,
-				listed,
-			},
-		)?;
+		// The account does not tell yet of every change that went there.
+		let moved = look.heads.is_none();
+		let holds = look.heads.map_or(HoldsChanges::AsBefore, HoldsChanges::All);
+		library.account_mailbox((look.log, &used), (inventoried, holds), now(), rng)?;
+		records.record_look(&used, look.log, Looked { at, moved, listed })?;
+	}
+	asked
+}
+
+/// Accounts for a mailbox that the person marked as holding nothing of `log`, as it takes
+/// nothing for it, if its account says otherwise; and notes in `records` that a look is due soon
+/// once it takes the log again, as when the plan is renewed.
+fn account_nothing(
+	library: &mut Library,
+	records: &Records,
+	(used, log): (&UsedMailbox, SpaceId),
+	at: u64,
+	rng: &mut impl CryptoRng,
+) -> Result<(), NodeError> {
+	let nothing = (Inventoried::default(), HoldsChanges::None);
+	library.account_mailbox((log, used), nothing, at, rng)?;
+	if let Some(looked) = records.looked(used, log)?
+		&& !looked.moved
+	{
+		let looked = Looked {
+			moved: true,
+			..looked
+		};
+		records.record_look(used, log, looked)?;
 	}
 	Ok(())
 }
@@ -140,14 +171,6 @@ fn looks_due(
 			continue;
 		}
 		let sent = log.sent.changes > 0 || log.sent.blobs > 0;
-		let moved = log.sent.changes > 0 || log.received.changes > 0;
-		let holds = if !offered.takes.contains(&log.space) {
-			HoldsChanges::None
-		} else if moved {
-			HoldsChanges::AsBefore
-		} else {
-			HoldsChanges::All
-		};
 		let looked = records.looked(used, log.space)?;
 		let due = match looked {
 			None => true,
@@ -157,18 +180,19 @@ fn looks_due(
 				// Marked since.
 				Some(_) if marked.is_some_and(|marked| (looked.at..=at).contains(&marked)) => true,
 				Some(since) if since < look_after_changes(looked.listed) => false,
-				// Taken out of the space and put there again, its account tells of nothing.
+				// Taken out of the space and put there again, its account tells of nothing; nor
+				// where another device found that the plan ended, which was renewed since.
 				Some(_) => {
 					sent || looked.moved
-						|| !(library.mailbox_told(log.space, used)?).is_some_and(|told| told.away)
+						|| !(library.mailbox_told(log.space, used)?)
+							.is_some_and(|told| told.away && !told.heads.is_empty())
 				}
 			},
 		};
 		if due {
 			looks.push(Look {
 				log: log.space,
-				holds,
-				moved,
+				heads: offered.heads.get(&log.space).cloned(),
 				listed: looked.map_or(0, |looked| looked.listed),
 			});
 		} else if sent && let Some(looked) = looked.filter(|looked| !looked.moved) {

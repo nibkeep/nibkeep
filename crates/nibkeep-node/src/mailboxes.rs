@@ -789,6 +789,15 @@ fn sync_connected<T: Transport>(
 	{
 		offered.packs(library, (used, &kept), records)?;
 	}
+	// Before the sync, as the replica may write changes while it goes on, or another program on
+	// the library; and of no log that it only takes, as the mailbox hears nothing of those.
+	if with.upkeep.owner && offered.counts {
+		let given = kept.keys().filter(|log| offered.takes.contains(log));
+		for &log in given {
+			let heads = library.heads_of(log)?;
+			offered.heads.insert(log, heads.into_iter().collect());
+		}
+	}
 	let mut keeps = |log: SpaceId, sealed: &Hash, size: u64| {
 		(kept.get(&log)).is_some_and(|(most, short)| size <= *most || short.contains(sealed))
 	};
@@ -800,7 +809,13 @@ fn sync_connected<T: Transport>(
 	offered.there = syncing.packs_there();
 	// Saves what a sync that failed received.
 	drop(syncing);
-	Ok((synced?, state, offered))
+	let synced = synced?;
+	for log in &synced.logs {
+		if log.sent.changes > 0 || log.received.changes > 0 {
+			offered.heads.remove(&log.space);
+		}
+	}
+	Ok((synced, state, offered))
 }
 
 /// The owner device that took this replica off a mailbox of its person's, if `state` says
@@ -899,9 +914,19 @@ fn disagrees(library: &Library, order: &Order, read: &mut Read) -> Result<bool, 
 	}
 }
 
-/// Reads a mailbox's state, as its relay answers this replica: the welcome, which says
-/// whether this replica is an owner device and which logs it may use, and the state, as much
-/// as the replica may see of it.
+/// How a mailbox stands, as its relay answers a replica.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MailboxStanding {
+	/// Whether the replica is an owner device, and which logs it may use.
+	pub welcome: Welcome,
+	/// The state, as much as the replica may see of it.
+	pub state: MailboxState,
+	/// Whether the relay tells what the mailbox keeps, so that it may count as a copy: an older
+	/// one does not.
+	pub counts: bool,
+}
+
+/// Reads how a mailbox stands, as its relay answers this replica.
 ///
 /// # Errors
 ///
@@ -912,12 +937,15 @@ pub fn mailbox_state(
 	network: &impl MailboxConnector,
 	mailbox: &UsedMailbox,
 	now: &dyn Fn() -> u64,
-) -> Result<(Welcome, MailboxState), NodeError> {
+) -> Result<MailboxStanding, NodeError> {
 	with_session(library, network, mailbox, now, |_, mut session| {
-		let welcome = session.welcome().clone();
-		let state = session.state()?;
+		let standing = MailboxStanding {
+			welcome: session.welcome().clone(),
+			state: session.state()?,
+			counts: session.counts(),
+		};
 		session.end()?;
-		Ok((welcome, state))
+		Ok(standing)
 	})
 }
 
