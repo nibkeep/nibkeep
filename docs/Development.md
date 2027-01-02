@@ -144,7 +144,7 @@ Some tests try every small case of a rule: all that a few devices may write or d
 ```sh
 cargo test --release -p nibkeep-governance --test tests -- --ignored small_cases::
 cargo test --release -p nibkeep-log --test tests -- --ignored small_cases::
-cargo test --release -p nibkeep-relay --test tests -- --ignored life::
+cargo test --release -p nibkeep-relay --features testing --test tests -- --ignored life::
 ```
 
 ## What Windows does otherwise
