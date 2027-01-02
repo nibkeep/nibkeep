@@ -390,9 +390,9 @@ fn a_mailbox_that_lost_a_file_or_whose_plan_ended_counts_for_less() {
 	// A plan that ended keeps nothing for long, and counts as no copy.
 	let used = home.used();
 	let store = home.relay.store.clone();
-	let listed = |home: &mut Home| {
-		home.devices.advance(DAY);
-		home.sync(NAS);
+	let listed = |home: &mut Home, after: u64, connections: usize| {
+		home.devices.advance(after);
+		assert_eq!(home.sync(NAS), connections);
 		// Nor does it count for the space's changes, all of which it held.
 		let space = home.devices.personal();
 		let checked = home.devices.libraries[NAS].check_policies(space, home.devices.at);
@@ -400,16 +400,151 @@ fn a_mailbox_that_lost_a_file_or_whose_plan_ended_counts_for_less() {
 		assert_eq!(away > 0, home.in_mailbox(NAS).is_some());
 		away > 0
 	};
-	assert!(listed(&mut home));
+	assert!(listed(&mut home, DAY, 2));
 	let plan = store.plan(used.mailbox).expect("reads").expect("a plan");
 	let ended = Plan {
 		ends: Some(home.devices.at),
 		..plan
 	};
 	store.set_plan(used.mailbox, &ended).expect("sets");
-	assert!(!listed(&mut home));
+	// So soon after the last look, the account says so at the next sync, which asks nothing for
+	// it; and it is not written again.
+	let pages = |home: &mut Home| {
+		let (space, mut pages) = (home.devices.personal(), Vec::new());
+		home.devices.while_closed(NAS, |folder, unlocker, _| {
+			pages = account_pages(folder, unlocker, space);
+		});
+		pages
+	};
+	assert!(!listed(&mut home, 0, 1));
+	let written = pages(&mut home);
+	assert!(!listed(&mut home, DAY, 1));
+	assert_eq!(pages(&mut home), written);
+	// Renewed soon after, it counts again an hour after the last look, not a day.
 	store.set_plan(used.mailbox, &plan).expect("sets");
-	assert!(listed(&mut home));
+	assert!(listed(&mut home, 0, 2));
+	store.set_plan(used.mailbox, &ended).expect("sets");
+	assert!(!listed(&mut home, 0, 1));
+	store.set_plan(used.mailbox, &plan).expect("sets");
+	assert!(listed(&mut home, HOUR, 2));
+
+	// So on a device that hears from another that the plan ended, and sees it renewed.
+	home.devices.advance(DAY);
+	assert_eq!(home.sync(DESK), 2);
+	home.devices.advance(HOUR);
+	assert_eq!(home.sync(DESK), 1);
+	store.set_plan(used.mailbox, &ended).expect("sets");
+	assert!(!listed(&mut home, 0, 1));
+	home.among_devices();
+	assert_eq!(home.in_mailbox(DESK), None);
+	store.set_plan(used.mailbox, &plan).expect("sets");
+	assert_eq!(home.sync(DESK), 2);
+	assert!(home.in_mailbox(DESK).is_some());
+}
+
+#[test]
+fn an_account_names_no_change_made_since_the_sync() {
+	let mut home = Home::new("counted, made since");
+	home.mark(true);
+	home.settle();
+	let at = home.devices.tick();
+	let (nas, rng) = (&mut home.devices.libraries[NAS], &mut home.devices.rng);
+	let trip = nas.create_space("Trip", at, rng).expect("makes");
+	let record = nas.named_mailboxes(nas.personal_space()).expect("reads")[0]
+		.record
+		.clone();
+	nas.name_mailbox(trip, &record, at + 1, rng).expect("names");
+	let replicas = |home: &Home| {
+		let members = home.devices.libraries[NAS].members(trip).expect("lists");
+		(members.iter())
+			.map(|member| member.replicas.len())
+			.sum::<usize>()
+	};
+	let away = |home: &Home| {
+		let checked = home.devices.libraries[NAS].check_policies(trip, home.devices.at);
+		checked.expect("checks").changes.away
+	};
+	for _ in 0..3 {
+		home.sync(NAS);
+		home.devices.advance(HOUR);
+	}
+	assert_eq!((replicas(&home), away(&home)), (1, 1));
+	// The desk finds the space by the mailbox alone, and asks to be listed there.
+	for _ in 0..2 {
+		home.sync(DESK);
+	}
+	// The NAS lists it once the sync brought that: what it writes so, the mailbox does not hold,
+	// though the sync moved nothing in that space.
+	home.devices.advance(DAY);
+	assert_eq!(home.sync(NAS), 2);
+	assert_eq!((replicas(&home), away(&home)), (2, 0));
+	// The next sync sends it, and the look after that tells of it.
+	home.sync(NAS);
+	home.devices.advance(HOUR);
+	home.sync(NAS);
+	home.devices.advance(HOUR);
+	home.sync(NAS);
+	assert_eq!(away(&home), 1);
+}
+
+#[test]
+fn a_log_that_a_relay_lost_before_the_look_takes_no_other_account_along() {
+	let mut home = Home::new("counted, lost log");
+	home.mark(true);
+	home.settle();
+	let personal = home.devices.personal();
+	let record = (home.devices.libraries[NAS].named_mailboxes(personal)).expect("reads")[0]
+		.record
+		.clone();
+	// The relay is asked about the personal space first, as its ID is the smaller.
+	let trip = loop {
+		let at = home.devices.tick();
+		let (nas, rng) = (&mut home.devices.libraries[NAS], &mut home.devices.rng);
+		let space = nas.create_space("Trip", at, rng).expect("makes");
+		if space > personal {
+			nas.name_mailbox(space, &record, at + 1, rng)
+				.expect("names");
+			break space;
+		}
+	};
+	home.sync(NAS);
+	home.devices.advance(HOUR);
+	home.sync(NAS);
+	let trips = |home: &Home| {
+		let checked = home.devices.libraries[NAS].check_policies(trip, home.devices.at);
+		checked.expect("checks").changes.away
+	};
+	assert_eq!(trips(&home), 1);
+
+	// It fails at the second: the first counts a new file all the same. Once the second is gone
+	// between the sync and the look, it counts as nothing at once, and the look succeeds.
+	for (n, lie, fails, left) in [
+		(4, Lie::EndsAtInventory(trip), true, 1),
+		(5, Lie::LostLog(trip), false, 0),
+	] {
+		let (file, _) = (home.devices).add(NAS, &format!("{n}.bin"), &bytes(n, 5_000));
+		home.sync(NAS);
+		home.devices.advance(DAY);
+		let lying = home.lying.clone();
+		lying.tell_after(1, &[lie]);
+		let (synced, connections) = home.sync_with(NAS, &lying);
+		assert!(synced.synced.is_ok(), "{lie:?}: {synced:?}");
+		assert_eq!(connections, 2, "{lie:?}");
+		assert_eq!(synced.upkeep.failed.is_some(), fails, "{lie:?}: {synced:?}");
+		lying.tell(&[]);
+		let copies = (home.devices.libraries[NAS])
+			.copies_of(personal, file, home.devices.at)
+			.expect("reads");
+		assert!(
+			copies.iter().any(|copy| !copy.disk.mailboxes.is_empty()),
+			"{lie:?}: {copies:?}"
+		);
+		assert_eq!(trips(&home), left, "{lie:?}");
+	}
+	// It was not so: an hour later the relay is asked again.
+	home.devices.advance(HOUR);
+	home.sync(NAS);
+	assert_eq!(trips(&home), 1);
 }
 
 #[test]
@@ -1054,4 +1189,51 @@ fn a_mailbox_that_moved_counts_no_more_where_it_was_also_in_a_space_of_another_a
 	assert!(!desk.iter().any(|now| now.own && now.relay == used.relay));
 	home.devices.advance(ACCOUNTS_AGAIN);
 	assert_eq!(meet(&mut home, DESK, &mut bea), 0);
+}
+
+#[test]
+fn an_account_names_no_change_of_a_group_that_the_sync_only_took_from() {
+	let mut home = Home::new("counted, only taken");
+	home.mark(true);
+	home.settle();
+	let at = home.devices.tick();
+	let (nas, rng) = (&mut home.devices.libraries[NAS], &mut home.devices.rng);
+	let group = nas.create_group("Household", at, rng).expect("makes");
+	let trip = nas.create_space("Trip", at + 1, rng).expect("makes");
+	nas.add_group(trip, group, MemberRole::Editor, at + 2, rng)
+		.expect("adds");
+	for _ in 0..3 {
+		home.sync(NAS);
+		home.among_devices();
+	}
+	// The desk makes a change in the group, and the NAS puts the space in the mailbox, and so
+	// the group, before either hears of the other.
+	let at = home.devices.tick();
+	(home.devices.libraries[DESK])
+		.rename_space(group, "Family", at, &mut home.devices.rng)
+		.expect("renames");
+	let at = home.devices.tick();
+	let (nas, rng) = (&mut home.devices.libraries[NAS], &mut home.devices.rng);
+	let record = nas.named_mailboxes(nas.personal_space()).expect("reads")[0]
+		.record
+		.clone();
+	nas.name_mailbox(trip, &record, at, rng).expect("names");
+	home.sync(NAS);
+	// The desk learns of it there, and gives the mailbox nothing of the group yet.
+	let away = |home: &Home| {
+		let checked = home.devices.libraries[DESK].check_policies(group, home.devices.at);
+		checked.expect("checks").changes.away
+	};
+	let store = home.relay.store.clone();
+	let (synced, connections) = home.sync_with(DESK, &store);
+	let synced = synced.synced.expect("syncs").logs;
+	let taken = (synced.iter().find(|log| log.space == group)).expect("taken");
+	assert_eq!((taken.sent.changes, taken.received.changes), (0, 0));
+	assert_eq!(connections, 2);
+	assert_eq!(away(&home), 0);
+	for _ in 0..3 {
+		home.sync(DESK);
+		home.devices.advance(HOUR);
+	}
+	assert_eq!(away(&home), 1);
 }

@@ -389,8 +389,8 @@ pub trait Mailboxes {
 	/// `[31]`, as a replica whose key stands in `log`: what the mailbox keeps there for good, at
 	/// most [`MOST_IN_INVENTORY`](super::MOST_IN_INVENTORY) files after `after`, sorted: those
 	/// that it holds whole, labelled kept, with a wrapped key, that no order hides and that no
-	/// open or stopped order releases. Nothing where the plan ended or keeps nothing, or an
-	/// order hides the log.
+	/// open or stopped order releases. Nothing where the plan ended or keeps nothing, an order
+	/// hides the log, or the mailbox's wait time is none.
 	///
 	/// # Errors
 	///

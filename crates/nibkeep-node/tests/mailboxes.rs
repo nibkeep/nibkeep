@@ -97,7 +97,7 @@ fn state(library: &mut Library) -> MailboxState {
 	let network = library.network(NetworkOptions::LOCAL).expect("starts");
 	mailbox_state(library, &network, &used, &now)
 		.expect("reads the state")
-		.1
+		.state
 }
 
 /// The sealed blobs that a replica holds, of every space.

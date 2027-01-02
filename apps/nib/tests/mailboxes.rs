@@ -568,3 +568,58 @@ fn a_mailbox_marked_as_kept_away_from_home_counts_as_a_copy() {
 	assert!(marked.ends_with("counts as no copy.\n"), "{marked}");
 	assert_eq!(disks(&mut test), 1);
 }
+
+#[test]
+fn a_mailbox_that_counts_as_no_copy_wherever_it_is_says_why() {
+	use nibkeep_node::mailbox::{Mailboxes as _, Plan};
+	let relay = TestMailbox::start(&[38; 32]);
+	let memory = relay.mailboxes().clone();
+	memory.set_relay_wait(0);
+	let (mailbox, link) = mailbox_link(&relay, 8);
+	let mut test = library("mailbox without a wait");
+	test.nib(&["mailbox", "open", &link]).expect("opens");
+	let shows = |test: &mut Test, line: &str| {
+		let shown = test.nib(&["mailbox", "list"]).expect("lists");
+		assert!(shown.contains(&format!("  {line}\n")), "{line}: {shown}");
+		// It says one thing only of whether it counts.
+		let says = |what: &str| shown.matches(what).count();
+		assert_eq!(says("as no copy") + says("count as copies"), 1, "{shown}");
+	};
+	let at_once = "it carries out an order at once, until nib mailbox wait sets a wait";
+	shows(&mut test, &format!("Counts as no copy: {at_once}"));
+	test.nib(&["mailbox", "mark", "--away"]).expect("marks");
+	shows(
+		&mut test,
+		&format!("Kept away from home, but counts as no copy: {at_once}"),
+	);
+	test.nib(&["mailbox", "wait", "30"]).expect("waits");
+	// Or the relay would destroy the mailbox as its plan ends.
+	memory.set_relay_wait(30);
+	shows(
+		&mut test,
+		"Kept away from home: the files that it keeps for good count as copies",
+	);
+	let plan = memory.plan(mailbox).expect("a plan");
+	memory.set_plan(
+		mailbox,
+		Plan {
+			storage: None,
+			..plan
+		},
+	);
+	shows(
+		&mut test,
+		"Kept away from home, but counts as no copy: it keeps nothing",
+	);
+	memory.set_plan(
+		mailbox,
+		Plan {
+			ends: Some(memory.now()),
+			..plan
+		},
+	);
+	shows(
+		&mut test,
+		"Kept away from home, but counts as no copy: its plan ended",
+	);
+}

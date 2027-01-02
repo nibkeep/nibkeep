@@ -988,3 +988,46 @@ fn the_relays_mailboxes_answer_as_those_in_memory() {
 	}
 	assert_eq!(answered.len(), expected.len());
 }
+
+/// Without a wait time, an order would destroy a file at once, so neither counts any, until an
+/// owner device sets a wait.
+#[test]
+fn without_a_wait_time_neither_lists_or_proves_a_file() {
+	fn said<M: Mailboxes>(mailboxes: &mut M, f: &Fixture) -> Vec<String>
+	where
+		M::Error: Debug,
+	{
+		let mut said = Vec::new();
+		let mut note = |what: &str, answer: String| said.push(format!("{what}: {answer}"));
+		opening(mailboxes, f, &mut note);
+		uploading(mailboxes, f, &mut note);
+		blob(mailboxes, f, &mut note);
+		let [owner, ..] = callers(f);
+		let sealed = Hash::of(&f.blob);
+		let size = f.blob.len() as u64;
+		let challenge = Challenge::random(sealed, size, &mut TestRng::new("a challenge"));
+		for counts in [false, true] {
+			if counts {
+				(mailboxes.set_wait(&owner, 30).expect("sets")).expect("takes");
+			}
+			let inventory = mailboxes.inventory(&owner, f.space, None).expect("lists");
+			assert_eq!(inventory.blobs.len(), usize::from(counts), "{inventory:?}");
+			let proofs = mailboxes.prove(&owner, f.space, std::slice::from_ref(&challenge));
+			assert_eq!(proofs.expect("proves")[0].is_some(), counts);
+			note("counts", format!("{inventory:?}"));
+		}
+		said
+	}
+	let fixture = Fixture::new();
+	let mut memory = MemoryMailboxes::new();
+	memory.set_relay_wait(0);
+	memory.set_now(start());
+	let settings = Settings {
+		wait: 0,
+		..Settings::default()
+	};
+	let clock = TestClock::at(start());
+	let folder = folder("mailbox conformance, no wait");
+	let mut store = mailboxes(&folder, settings, &clock).expect("opens");
+	assert_eq!(said(&mut store, &fixture), said(&mut memory, &fixture));
+}
