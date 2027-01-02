@@ -67,6 +67,10 @@ pub enum BucketError {
 	/// The client's runtime stopped, as the relay does.
 	#[error("the bucket's client has stopped")]
 	Stopped,
+	/// The bucket holds none of the objects that the relay looked for there, so that it is not
+	/// the mailboxes', or lost them all.
+	#[error("the bucket holds none of the objects that the mailboxes name")]
+	HoldsNone,
 	/// The mailboxes hold blobs in a bucket, but the relay was not given it.
 	#[error("the mailboxes keep files in a bucket, which the relay was not given")]
 	NotGiven,

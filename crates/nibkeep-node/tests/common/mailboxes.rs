@@ -12,13 +12,14 @@ use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId, StatementId};
 use nibkeep_crypto::{Ed25519SigningKey, KeyId};
 use nibkeep_log::{Change, Draft, Parcel, Payload, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_node::mailbox::{
-	Access, Caller, Decided, FoundMailbox, GuestPass, MailboxLink, MailboxOffer, MailboxState,
-	Mailboxes, Order, OrderState, Plan, RecoveryCopy, Refusal, Served, Token, respond_mailbox,
+	Access, Caller, Decided, FoundMailbox, GuestPass, Inventory, MailboxLink, MailboxOffer,
+	MailboxState, Mailboxes, Order, OrderState, Plan, RecoveryCopy, Refusal, Served, Token,
+	respond_mailbox,
 };
 use nibkeep_node::{Address, MailboxConnector, NodeError, SyncError};
 use nibkeep_relay::mailbox::{MailboxError, MailboxStore, Settings};
 use nibkeep_relay::testing::{TestClock, mailboxes};
-use nibkeep_sync::{BlobBytes, Holding};
+use nibkeep_sync::{BlobBytes, Challenge, Holding};
 use nibkeep_testkit::TestRng;
 use nibkeep_time::Timestamp;
 
@@ -185,6 +186,9 @@ pub(crate) enum Lie {
 	/// It lists a log that nobody put in the mailbox, takes whatever comes in it, asks for its
 	/// blobs, and reads out orders on it.
 	ClaimedLog,
+	/// It lists, as what it keeps for good, every blob of the log whose key it holds and one that
+	/// nobody made, read in full far in the future, and answers challenges by guess.
+	FalseCopies,
 }
 
 /// Lists the key of each sealed blob as the key of the next.
@@ -741,6 +745,41 @@ impl Mailboxes for Lying {
 			}
 		}
 		Ok(parcel)
+	}
+
+	fn inventory(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		after: Option<&Hash>,
+	) -> Result<Inventory, LyingError> {
+		let mut inventory = self.store.inventory(caller, log, after)?;
+		if self.lying(Lie::FalseCopies) {
+			let held = self.store.holdings(caller, log)?;
+			let keyed = held.iter().filter_map(|holding| match holding {
+				Holding::BlobKey { sealed, .. } => Some(*sealed),
+				_ => None,
+			});
+			let all: BTreeSet<Hash> = keyed.chain([Hash::of(b"nobody's")]).collect();
+			let far = self.store.now() + 365 * DAY;
+			inventory.blobs = (all.into_iter())
+				.filter(|sealed| after.is_none_or(|after| sealed > after))
+				.map(|sealed| (sealed, far))
+				.collect();
+		}
+		Ok(inventory)
+	}
+
+	fn prove(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		challenges: &[Challenge],
+	) -> Result<Vec<Option<[u8; 32]>>, LyingError> {
+		if self.lying(Lie::FalseCopies) {
+			return Ok(vec![Some([7; 32]); challenges.len()]);
+		}
+		Ok(self.store.prove(caller, log, challenges)?)
 	}
 
 	fn page(

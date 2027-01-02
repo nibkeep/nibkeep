@@ -574,7 +574,7 @@ impl Transfer<'_> {
 		}
 		if hashed == (self.offer.sealed, self.at) {
 			db.prepare_cached(
-				"UPDATE blobs SET size = ?3, kept = ?4, whole = 1, came = ?5
+				"UPDATE blobs SET size = ?3, kept = ?4, whole = 1, came = ?5, checked = ?5
 				WHERE log = ?1 AND sealed = ?2",
 			)?
 			.execute(params![self.row, self.key, self.at, self.offer.kept, now])?;

@@ -1,19 +1,23 @@
-//! The replica's side of `nibkeep/mailbox/1`: a connection to a mailbox, [`MailboxSession`], a
+//! The replica's side of `nibkeep/mailbox/2`: a connection to a mailbox, [`MailboxSession`], a
 //! guest pass presented, [`present_guest`], and the mailboxes that a recovery code opens,
 //! [`find_mailboxes`].
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::time::Duration;
 
 use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{KeyId, SigningKey};
 
 use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
 use super::respond::{RECOVERY_HELLO, RECOVERY_JOIN, merged, recovery_join_message};
-use super::{FoundMailbox, GuestPass, MailboxState, Order, SignedRecovery, Token, Welcome};
+use super::{
+	COUNTS_SINCE, FoundMailbox, GuestPass, Inventory, MailboxState, Order, SignedRecovery, Token,
+	Welcome,
+};
 use crate::blob::{BlobMessage, move_blobs};
 use crate::session::{HELLO, Mode, agree_on_spaces, end, hello_message, sync_spaces};
 use crate::side::{Side as _, WithPeer};
-use crate::{Holder, Keeps, Peer, SpaceSynced, SyncError, Transport};
+use crate::{Challenge, Holder, Keeps, Peer, SpaceSynced, SyncError, Transport};
 
 /// What a sync with a mailbox did.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -346,6 +350,56 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		}
 	}
 
+	/// Whether the relay answers [`MailboxSession::inventory`] and [`MailboxSession::prove`]: an
+	/// older one, which agreed on `nibkeep/mailbox/1`, knows neither, so its mailboxes count as
+	/// no copy.
+	#[must_use]
+	pub fn counts(&self) -> bool {
+		self.transport.mailbox_version() >= COUNTS_SINCE
+	}
+
+	/// `[31]`, as a replica whose key stands in `log`: the files that the mailbox keeps for good
+	/// there, those after `after` if it is given, at most
+	/// [`MOST_IN_INVENTORY`](super::MOST_IN_INVENTORY) of them.
+	///
+	/// # Errors
+	///
+	/// As [`MailboxSession::state`]; the relay ends with `[0, 2]` if the replica's key does not
+	/// stand in the log, and with `[0, 3]` after
+	/// [`MOST_INVENTORIES`](super::MOST_INVENTORIES) in a connection. Also if the relay lists
+	/// files that do not come after `after`.
+	pub fn inventory(&mut self, log: SpaceId, after: Option<Hash>) -> Result<Inventory, SyncError> {
+		match self.ask(&Request::Inventory(log, after))? {
+			Answer::Inventory(inventory)
+				if (inventory.blobs.first()).is_none_or(|(first, _)| after < Some(*first)) =>
+			{
+				Ok(inventory)
+			}
+			_ => self.broken(),
+		}
+	}
+
+	/// `[32]`, as a replica whose key stands in `log`: the answers to `challenges` of sealed
+	/// blobs, in their order, 1 to [`MOST_PROOFS_AT_ONCE`](super::MOST_PROOFS_AT_ONCE), each
+	/// `None` where the mailbox keeps no such file for good.
+	///
+	/// # Errors
+	///
+	/// As [`MailboxSession::state`]; the relay ends with `[0, 2]` if the replica's key does not
+	/// stand in the log, and with `[0, 3]` after [`MOST_PROOFS`](super::MOST_PROOFS) in a
+	/// connection.
+	pub fn prove(
+		&mut self,
+		log: SpaceId,
+		challenges: Vec<Challenge>,
+	) -> Result<Vec<Option<[u8; 32]>>, SyncError> {
+		let asked = challenges.len();
+		match self.ask(&Request::Prove(log, challenges))? {
+			Answer::Proofs(answers) if answers.len() == asked => Ok(answers),
+			_ => self.broken(),
+		}
+	}
+
 	/// Syncs `logs` with the mailbox, as the initiator of a sync with blobs apart, then moves
 	/// their blobs: it offers those that the mailbox asked for, and those that `holder` offers
 	/// by itself ([`Holder::offers`]), of those that it holds, each a kept file if `keeps` says
@@ -446,6 +500,11 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 		self.done(&Request::End)
 	}
 
+	/// Has the next answer come within `wait` ([`Transport::next_within`]).
+	pub fn answers_within(&mut self, wait: Duration) {
+		self.transport.next_within(wait);
+	}
+
 	/// Sends a request and waits for its answer, which must be of its kind.
 	fn ask(&mut self, request: &Request) -> Result<Answer, SyncError> {
 		let result = (|| {
@@ -457,6 +516,8 @@ impl<'t, T: Transport> MailboxSession<'t, T> {
 				Answer::Done(kind) => *kind,
 				Answer::Ordered(_) => 24,
 				Answer::Pass(_) => 29,
+				Answer::Inventory(_) => 31,
+				Answer::Proofs(_) => 32,
 				Answer::Logs(_) => 2,
 			};
 			if kind == request.kind() {

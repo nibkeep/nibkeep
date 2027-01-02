@@ -181,6 +181,18 @@ struct Arguments {
 	/// The bucket where the mailboxes keep whole blobs.
 	#[command(flatten)]
 	bucket: bucket::BucketOptions,
+	/// Whether the relay reads the files in the bucket again every 4 weeks, to find those
+	/// damaged or lost, which a bucket's service may charge for. It always does for those on
+	/// its disk.
+	#[arg(
+		long,
+		value_name = "on|off",
+		env = "NIBKEEP_RELAY_CHECK_BUCKET",
+		default_value = "on",
+		value_parser = mailboxes::parse_switch,
+		action = clap::ArgAction::Set
+	)]
+	check_bucket: bool,
 }
 
 /// What `nibrelay` does other than serve.
@@ -300,6 +312,7 @@ fn settings(
 			upload: arguments.upload_limit,
 		},
 		bucket: arguments.bucket,
+		check_bucket: arguments.check_bucket,
 	});
 	let mut settings = Settings::new(host, certificate, access);
 	settings.listen = arguments.listen;

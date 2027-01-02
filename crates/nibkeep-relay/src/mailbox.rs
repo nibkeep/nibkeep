@@ -10,6 +10,7 @@
 //! What time brings, it does in [`MailboxStore::tick`], which the relay calls every minute.
 
 mod blobs;
+mod copies;
 mod headers;
 mod keys;
 mod objects;
@@ -29,6 +30,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+pub use copies::Checked;
 #[cfg(feature = "testing")]
 pub use objects::Names;
 pub use objects::{Deleted, Moved, Objects};
@@ -46,6 +48,11 @@ pub const DATABASE: &str = "mailboxes.sqlite";
 
 /// The folder of sealed blobs in a mailboxes' folder.
 pub const BLOBS: &str = "blobs";
+
+/// An empty file in the folder [`BLOBS`], which says that the folder is the one that holds the
+/// mailboxes' files: without it, as where the folder's volume is not mounted, none of them
+/// counts as lost.
+pub const PRESENT: &str = "present";
 
 /// The file of the mailbox endpoint's secret key in a mailboxes' folder.
 pub const ENDPOINT_KEY: &str = "endpoint.key";
@@ -232,6 +239,8 @@ struct Shared {
 	given: Mutex<HashMap<(Vec<u8>, u64), u64>>,
 	/// The bucket where whole blobs go, if the relay keeps them in one.
 	objects: objects::State,
+	/// The blobs that the last checks could not read.
+	unread: Mutex<copies::Unreadable>,
 }
 
 /// A mailbox, as the operator lists them.
@@ -321,7 +330,7 @@ impl MailboxStore {
 		let reading = Connection::open(path)?;
 		reading.busy_timeout(BUSY_TIMEOUT)?;
 		reading.pragma_update(None, "query_only", true)?;
-		Ok(Self {
+		let store = Self {
 			shared: Arc::new(Shared {
 				db: Mutex::new(db),
 				reading: Mutex::new(reading),
@@ -332,10 +341,18 @@ impl MailboxStore {
 				connected: Mutex::default(),
 				given: Mutex::default(),
 				objects: objects::State::default(),
+				unread: Mutex::default(),
 			}),
 			place: None,
 			entered: None,
-		})
+		};
+		// Marks the folder of a new relay, or of one from before the mark. The check tells of
+		// one that is not there, or cannot be looked at, which stops nothing else.
+		match store.files_are_there() {
+			Ok(_) | Err(MailboxError::File(_)) => {}
+			Err(error) => return Err(error),
+		}
+		Ok(store)
 	}
 
 	/// The folder of the mailboxes.
@@ -497,7 +514,7 @@ impl MailboxStore {
 	/// what those hold whose plans keep nothing since then, forgets the keys removed whose time
 	/// came, deletes the temporary files that came 30 days ago and the parts not written for a
 	/// week, drops the changes that waited 30 days for their parents, forgets the guest
-	/// passes, uploads and endpoints whose time is over, and counts what mailboxes sent. The
+	/// passes, uploads, endpoints and damage whose time is over, and counts what mailboxes sent. The
 	/// relay calls it every minute.
 	///
 	/// # Errors
@@ -553,6 +570,7 @@ impl MailboxStore {
 		ticked.changes += self.write(|db, _| store::drop_expired(db, now))?;
 		self.write(|db, _| {
 			keys::forget(db, now)?;
+			copies::forget(db, now)?;
 			Ok(recovery::forget(db, now)?)
 		})?;
 		self.write(|db, _| {

@@ -1,5 +1,6 @@
-//! The relay's side of `nibkeep/mailbox/1`: a store of mailboxes, [`Mailboxes`], and the
-//! function that answers one connection over it, [`respond_mailbox`].
+//! The relay's side of `nibkeep/mailbox/2`, and of its first version, which knows less: a store
+//! of mailboxes, [`Mailboxes`], and the function that answers one connection over it,
+//! [`respond_mailbox`].
 
 use std::collections::BTreeSet;
 use std::io::Read;
@@ -13,8 +14,8 @@ use nibkeep_log::{Parcel, WrappedBlobKey, WrappedKey};
 
 use super::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
 use super::{
-	FoundMailbox, GuestPass, MOST_FOUND, MOST_REQUESTS, MailboxState, Order, REQUEST_WAIT,
-	REQUESTS_TIME, RecoveryCopy, Token, Welcome,
+	COUNTS_SINCE, FoundMailbox, GuestPass, Inventory, MOST_FOUND, MOST_INVENTORIES, MOST_PROOFS,
+	MOST_REQUESTS, MailboxState, Order, REQUEST_WAIT, REQUESTS_TIME, RecoveryCopy, Token, Welcome,
 };
 use crate::blob::answer_blobs;
 use crate::message::SyncMessage;
@@ -385,6 +386,37 @@ pub trait Mailboxes {
 	/// Returns an error if the store cannot be read.
 	fn find(&mut self, recovery: &KeyId) -> Result<Vec<FoundMailbox>, Self::Error>;
 
+	/// `[31]`, as a replica whose key stands in `log`: what the mailbox keeps there for good, at
+	/// most [`MOST_IN_INVENTORY`](super::MOST_IN_INVENTORY) files after `after`, sorted: those
+	/// that it holds whole, labelled kept, with a wrapped key, that no order hides and that no
+	/// open or stopped order releases. Nothing where the plan ended or keeps nothing, or an
+	/// order hides the log.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn inventory(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		after: Option<&Hash>,
+	) -> Result<Inventory, Self::Error>;
+
+	/// `[32]`, as a replica whose key stands in `log`: the answer to each challenge, in their
+	/// order, by the mailbox's own bytes; `None` of a blob that [`Mailboxes::inventory`] would
+	/// not list, of one whose bytes end before a range does, and wherever the mailbox's wait time
+	/// is none, as an order would destroy the blob at once.
+	///
+	/// # Errors
+	///
+	/// Returns an error if the store cannot be read.
+	fn prove(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		challenges: &[Challenge],
+	) -> Result<Vec<Option<[u8; 32]>>, Self::Error>;
+
 	/// Makes `caller` an owner device of its mailbox, as
 	/// [`OwnerDevices::recover`](super::OwnerDevices::recover) does, and notes it, if the
 	/// mailbox's recovery file is for `recovery`, which the hello proved;
@@ -720,6 +752,7 @@ fn answer_requests<T: Transport, M: Mailboxes>(
 ) -> Result<Vec<SpaceSynced>, SyncError> {
 	let started = Instant::now();
 	let mut asked = 0;
+	let (mut inventories, mut proofs) = (0, 0);
 	loop {
 		transport.next_within(wait_for_request(started.elapsed())?);
 		let request = Request::receive(transport)?;
@@ -739,7 +772,17 @@ fn answer_requests<T: Transport, M: Mailboxes>(
 			}
 			request => {
 				asked += 1;
-				if asked > MOST_REQUESTS {
+				match &request {
+					Request::Inventory(..) | Request::Prove(..)
+						if transport.mailbox_version() < COUNTS_SINCE =>
+					{
+						return Err(SyncError::protocol("a request of a later version"));
+					}
+					Request::Inventory(..) => inventories += 1,
+					Request::Prove(_, challenges) => proofs += challenges.len(),
+					_ => {}
+				}
+				if asked > MOST_REQUESTS || inventories > MOST_INVENTORIES || proofs > MOST_PROOFS {
 					return Err(SyncError::Busy);
 				}
 				answer(
@@ -828,6 +871,15 @@ fn checked(
 	})
 }
 
+/// Refuses a request about a log where the caller's key does not stand.
+fn stands_in(access: &Access, log: SpaceId) -> Result<(), SyncError> {
+	if access.stands.contains(&log) {
+		Ok(())
+	} else {
+		Err(SyncError::NotAllowed("a request about a log not listed"))
+	}
+}
+
 /// Answers a request but the sync's, if `caller` may make it, on the relay whose mailbox
 /// endpoint is `relay`.
 fn answer<M: Mailboxes>(
@@ -869,9 +921,7 @@ fn answer<M: Mailboxes>(
 			Answer::Done(22)
 		}
 		Request::AddKey(log, key) => {
-			if !access.stands.contains(&log) {
-				return Err(SyncError::NotAllowed("a key added to a log not listed"));
-			}
+			stands_in(access, log)?;
 			decided(mailboxes.add_key(caller, log, key).map_err(holder)?)?;
 			Answer::Done(23)
 		}
@@ -924,6 +974,15 @@ fn answer<M: Mailboxes>(
 					.map_err(holder)?,
 			)?;
 			Answer::Done(30)
+		}
+		Request::Inventory(log, after) => {
+			stands_in(access, log)?;
+			let after = after.as_ref();
+			Answer::Inventory(mailboxes.inventory(caller, log, after).map_err(holder)?)
+		}
+		Request::Prove(log, challenges) => {
+			stands_in(access, log)?;
+			Answer::Proofs(mailboxes.prove(caller, log, &challenges).map_err(holder)?)
 		}
 		Request::Sync(_) | Request::End => {
 			unreachable!("the sync and the end are answered apart")

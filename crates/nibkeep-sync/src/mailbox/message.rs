@@ -1,4 +1,4 @@
-//! The messages of the hello and the requests of `nibkeep/mailbox/1`, and what they carry
+//! The messages of the hello and the requests of `nibkeep/mailbox/2`, and what they carry
 //! ([Mailboxes, section 4](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#4-messages)).
 //! The sync of logs speaks a sync's messages, and the blobs `nibkeep/blob/1`'s.
 
@@ -9,12 +9,15 @@ use nibkeep_base::{ChangeId, Hash, MailboxId, SpaceId};
 use nibkeep_crypto::{Ed25519Signature, KeyId, ShortKey};
 
 use super::{
-	MOST_ADDED, MOST_FOUND, MOST_IN_ORDER, MOST_JOINS, MOST_LISTED, MOST_LOGS, MOST_OBJECTIONS,
-	MOST_ORDERS, MOST_OWNERS, MOST_RECOVERY_FILE, MOST_RECOVERY_KEYS, MOST_WAIT_DAYS,
-	SignedRecovery, Token,
+	MOST_ADDED, MOST_FOUND, MOST_IN_INVENTORY, MOST_IN_ORDER, MOST_JOINS, MOST_LISTED, MOST_LOGS,
+	MOST_OBJECTIONS, MOST_ORDERS, MOST_OWNERS, MOST_PROOFS_AT_ONCE, MOST_RECOVERY_FILE,
+	MOST_RECOVERY_KEYS, MOST_WAIT_DAYS, SignedRecovery, Token,
 };
-use crate::message::{end_message, kind_and_items, message, protocol, reason_of, wrong_form};
-use crate::{Reason, SyncError, Transport};
+use crate::message::{
+	challenge_cbor, challenge_of, end_message, kind_and_items, message, protocol, reason_of,
+	wrong_form,
+};
+use crate::{Challenge, Reason, SyncError, Transport};
 
 /// A destroy order of an owner device's ([Mailboxes, section 6](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#6-destroy-orders)).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,6 +243,22 @@ pub struct MailboxState {
 	/// What the mailbox keeps for a recovery; `None` for a replica that is not an owner
 	/// device.
 	pub recovery: Option<RecoveryState>,
+}
+
+/// A part of a mailbox's inventory of a log: the files that it keeps for good there, as its
+/// relay last read each, and what its checks found in the last 4 weeks
+/// ([Mailboxes, section 5](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md#5-what-a-mailbox-takes-and-keeps)).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Inventory {
+	/// How many of the log's blobs the relay found damaged or lost in the last 4 weeks.
+	pub damaged: u64,
+	/// How many of those the mailbox does not hold whole again.
+	pub unrepaired: u64,
+	/// The sealed hashes of the kept files that the mailbox holds whole, each with when the
+	/// relay last read it and found its bytes to have that hash, in milliseconds since 1970, 0
+	/// if it never did; sorted, at most [`MOST_IN_INVENTORY`]. As many say that there may be
+	/// more after the last.
+	pub blobs: Vec<(Hash, u64)>,
 }
 
 impl MailboxState {
@@ -866,6 +885,11 @@ pub(crate) enum Request {
 	/// `[30, keys, file]`: sets the recovery file, with the IDs of the recovery keys that open
 	/// it, or takes it away.
 	SetRecovery(Option<SignedRecovery>),
+	/// `[31, log, after]`: asks for the inventory of a log, after this sealed hash if it is
+	/// given.
+	Inventory(SpaceId, Option<Hash>),
+	/// `[32, log, challenges]`: asks for proofs of kept files of a log.
+	Prove(SpaceId, Vec<Challenge>),
 	/// `[2, logs]`: begins the sync of these logs.
 	Sync(Vec<SpaceId>),
 	/// `[8]`: ends without a sync.
@@ -887,6 +911,8 @@ impl Request {
 			Self::SetWait(_) => 28,
 			Self::GuestPass => 29,
 			Self::SetRecovery(_) => 30,
+			Self::Inventory(..) => 31,
+			Self::Prove(..) => 32,
 			Self::Sync(_) => 2,
 			Self::End => 8,
 		}
@@ -908,6 +934,20 @@ impl Request {
 			Self::SetWait(days) => message(kind, vec![days.to_cbor()]),
 			Self::SetRecovery(None) => message(kind, vec![Value::Array(Vec::new()), Value::Null]),
 			Self::SetRecovery(Some(signed)) => message(kind, signed.to_items()),
+			Self::Inventory(log, after) => message(
+				kind,
+				vec![
+					log.to_cbor(),
+					after.map_or(Value::Null, |after| after.to_cbor()),
+				],
+			),
+			Self::Prove(log, challenges) => message(
+				kind,
+				vec![
+					log.to_cbor(),
+					Value::Array(challenges.iter().map(challenge_cbor).collect()),
+				],
+			),
 			Self::Sync(logs) => message(kind, vec![logs.to_cbor()]),
 		}
 	}
@@ -940,6 +980,24 @@ impl Request {
 			(30, [Value::Array(none), Value::Null]) if none.is_empty() => Self::SetRecovery(None),
 			(30, [keys, Value::Bytes(file)]) => {
 				Self::SetRecovery(Some(SignedRecovery::from_items(keys, file)?))
+			}
+			(31, [log, Value::Null]) => Self::Inventory(space_of(log)?, None),
+			(31, [log, after]) => Self::Inventory(
+				space_of(log)?,
+				Some(Hash::from_cbor(after).map_err(protocol)?),
+			),
+			(32, [log, Value::Array(challenges)])
+				if (1..=MOST_PROOFS_AT_ONCE).contains(&challenges.len()) =>
+			{
+				let challenges = challenges
+					.iter()
+					.map(challenge_of)
+					.collect::<Result<Vec<_>, _>>()?;
+				// A mailbox holds sealed bytes alone.
+				if challenges.iter().any(|challenge| challenge.plain) {
+					return Err(wrong_form(kind));
+				}
+				Self::Prove(space_of(log)?, challenges)
 			}
 			(2, [logs]) => Self::Sync(sorted(logs, 0, MOST_LOGS, "logs", space_of)?),
 			(8, []) => Self::End,
@@ -986,6 +1044,11 @@ pub(crate) enum Answer {
 	Ordered(Option<u64>),
 	/// `[29, pass, until]`.
 	Pass(GuestPass),
+	/// `[31, damaged, unrepaired, blobs]`.
+	Inventory(Inventory),
+	/// `[32, answers]`: the answer to each challenge, in their order, or `None` for a blob
+	/// that the mailbox does not prove.
+	Proofs(Vec<Option<[u8; 32]>>),
 	/// `[2, logs]`: the logs of the sync.
 	Logs(Vec<SpaceId>),
 }
@@ -1003,6 +1066,33 @@ impl Answer {
 			Self::Pass(pass) => message(
 				29,
 				vec![Value::Bytes(pass.pass.to_vec()), pass.until.to_cbor()],
+			),
+			Self::Inventory(inventory) => message(
+				31,
+				vec![
+					inventory.damaged.to_cbor(),
+					inventory.unrepaired.to_cbor(),
+					Value::Array(
+						inventory
+							.blobs
+							.iter()
+							.map(|(sealed, checked)| {
+								Value::Array(vec![sealed.to_cbor(), checked.to_cbor()])
+							})
+							.collect(),
+					),
+				],
+			),
+			Self::Proofs(answers) => message(
+				32,
+				vec![Value::Array(
+					answers
+						.iter()
+						.map(|answer| {
+							answer.map_or(Value::Null, |answer| Value::Bytes(answer.to_vec()))
+						})
+						.collect(),
+				)],
 			),
 			Self::Logs(logs) => message(2, vec![logs.to_cbor()]),
 		}
@@ -1025,6 +1115,32 @@ impl Answer {
 					.map_err(|_| SyncError::protocol("a pass that is not 16 bytes"))?,
 				until: u64::from_cbor(until).map_err(protocol)?,
 			}),
+			(31, [damaged, unrepaired, blobs]) => Self::Inventory(Inventory {
+				damaged: u64::from_cbor(damaged).map_err(protocol)?,
+				unrepaired: u64::from_cbor(unrepaired).map_err(protocol)?,
+				blobs: sorted_by(
+					blobs,
+					MOST_IN_INVENTORY,
+					"files of an inventory",
+					|value| match value {
+						Value::Array(pair) if pair.len() == 2 => Ok((
+							Hash::from_cbor(&pair[0]).map_err(protocol)?,
+							u64::from_cbor(&pair[1]).map_err(protocol)?,
+						)),
+						_ => Err(wrong_form(kind)),
+					},
+					|(sealed, _)| *sealed,
+				)?,
+			}),
+			(32, [Value::Array(answers)]) if answers.len() <= MOST_PROOFS_AT_ONCE => Self::Proofs(
+				answers
+					.iter()
+					.map(|answer| match answer {
+						Value::Null => Ok(None),
+						answer => tag_of(answer).map(Some),
+					})
+					.collect::<Result<_, _>>()?,
+			),
 			(2, [logs]) => Self::Logs(sorted(logs, 0, MOST_LOGS, "logs", space_of)?),
 			_ => return Err(wrong_form(kind)),
 		})

@@ -35,6 +35,13 @@ pub trait Transport {
 		false
 	}
 
+	/// The version of `nibkeep/mailbox` that both sides of a connection to a mailbox agreed on,
+	/// by its name in the handshake: the newest that this program speaks, unless the connection
+	/// says another.
+	fn mailbox_version(&self) -> u8 {
+		crate::mailbox::VERSION
+	}
+
 	/// The 32 bytes exported from the connection's encryption, the same on both sides of
 	/// this connection and on no other.
 	fn binding(&self) -> [u8; 32];
@@ -61,6 +68,10 @@ impl<T: Transport + ?Sized> Transport for &mut T {
 
 	fn has_message(&mut self) -> bool {
 		(**self).has_message()
+	}
+
+	fn mailbox_version(&self) -> u8 {
+		(**self).mailbox_version()
 	}
 
 	fn binding(&self) -> [u8; 32] {

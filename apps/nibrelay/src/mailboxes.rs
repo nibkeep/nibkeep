@@ -14,8 +14,8 @@ use nibkeep_base::MailboxId;
 use nibkeep_crypto::Ed25519SigningKey;
 use nibkeep_net::{MailboxServer, Network};
 use nibkeep_relay::mailbox::{
-	DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, MailboxSummary, Renewal, Settings, Usage,
-	endpoint_secret,
+	BLOBS, DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, MailboxSummary, PRESENT, Renewal,
+	Settings, Usage, endpoint_secret,
 };
 use nibkeep_sync::SyncError;
 use nibkeep_sync::mailbox::{MailboxLink, Plan, Token, from_z_base_32, z_base_32};
@@ -26,6 +26,9 @@ use crate::{Held, SETTINGS_DO_NOT_HOLD, line};
 /// How often the relay does the work that time brings: destroying what orders destroy once
 /// the wait time ends, and deleting temporary files and changes whose time is up.
 const TICK: Duration = Duration::from_secs(60);
+
+/// How often the relay looks for kept files that it last read 4 weeks ago.
+const CHECK: Duration = Duration::from_hours(1);
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -39,6 +42,8 @@ pub(crate) struct MailboxSettings {
 	pub settings: Settings,
 	/// The bucket where whole blobs go, if one is named.
 	pub bucket: crate::bucket::BucketOptions,
+	/// Whether the relay also reads the whole blobs in the bucket again every 4 weeks.
+	pub check_bucket: bool,
 }
 
 /// Why the mailboxes do not start.
@@ -58,6 +63,8 @@ pub(crate) struct Serving {
 	ticking: Option<JoinHandle<()>>,
 	/// What takes whole blobs to the bucket, if the mailboxes have one.
 	mover: Option<crate::bucket::Mover>,
+	/// What reads kept files again, and how it is told to stop.
+	checking: Option<(Sender<()>, JoinHandle<()>)>,
 	port: u16,
 }
 
@@ -104,6 +111,15 @@ impl Serving {
 				.map_err(|error| NotStarted::Failed(format!("cannot start a thread: {error}")))?
 		};
 		let mover = crate::bucket::Mover::start(&store)?;
+		let checking = {
+			let (stop, stopped) = mpsc::channel();
+			let (store, bucket) = (store.clone(), settings.check_bucket);
+			let thread = std::thread::Builder::new()
+				.name("mailbox-check".to_owned())
+				.spawn(move || check(&store, bucket, &stopped))
+				.map_err(|error| NotStarted::Failed(format!("cannot start a thread: {error}")))?;
+			Some((stop, thread))
+		};
 		// The port it took, where it was to take any free one.
 		let port = match settings.port {
 			0 => server
@@ -118,6 +134,7 @@ impl Serving {
 			stop: Some(stop),
 			ticking: Some(ticking),
 			mover,
+			checking,
 			port,
 		})
 	}
@@ -159,6 +176,10 @@ impl Serving {
 impl Drop for Serving {
 	fn drop(&mut self) {
 		drop(self.mover.take());
+		if let Some((stop, thread)) = self.checking.take() {
+			drop(stop);
+			let _ = thread.join();
+		}
 		drop(self.stop.take());
 		if let Some(ticking) = self.ticking.take() {
 			let _ = ticking.join();
@@ -194,6 +215,49 @@ fn tick(store: &MailboxStore, stopped: &mpsc::Receiver<()>) {
 		match stopped.recv_timeout(TICK) {
 			Err(RecvTimeoutError::Timeout) => {}
 			Ok(()) | Err(RecvTimeoutError::Disconnected) => return,
+		}
+	}
+}
+
+/// Reads again, every hour, the kept files that the relay last read 4 weeks ago, until
+/// `stopped` is dropped: a pass that failed is told, and the next goes on.
+fn check(store: &MailboxStore, bucket: bool, stopped: &mpsc::Receiver<()>) {
+	let stops =
+		|wait: Duration| !matches!(stopped.recv_timeout(wait), Err(RecvTimeoutError::Timeout));
+	// A relay that starts has other work first.
+	let mut wait = TICK;
+	while !stops(wait) {
+		wait = CHECK;
+		match store.check_blobs(bucket, &stops) {
+			Ok(checked) => {
+				if checked.damaged > 0 {
+					line(&format!(
+						"Warning: {} of the mailboxes' kept files were damaged or lost on this relay's disk or bucket: the mailboxes ask their devices for them again.",
+						checked.damaged
+					));
+				}
+				if checked.unread > 0 {
+					line(&format!(
+						"Warning: {} of the mailboxes' kept files could not be read to check them: the relay tries again later.",
+						checked.unread
+					));
+				}
+				if let Some(why) = checked.folder {
+					line(&format!(
+						"Warning: the mailboxes' files in {} could not be checked: {why}. If they are on a volume of its own, mount it. If they are lost for good, make an empty file {} there: the mailboxes then ask their devices for them again.",
+						store.folder().join(BLOBS).display(),
+						PRESENT
+					));
+				}
+				if let Some(why) = checked.bucket {
+					line(&format!(
+						"Warning: the mailboxes' files in the bucket could not be checked: {why}. The relay tries again in an hour."
+					));
+				}
+			}
+			Err(error) => line(&format!(
+				"Error: the check of the mailboxes' kept files failed: {error}. It is tried again in an hour."
+			)),
 		}
 	}
 }

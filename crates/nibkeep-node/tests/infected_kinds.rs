@@ -93,7 +93,7 @@ const ITEMS: [(&str, Runs); 6] = [
 ];
 
 /// The messages to a mailbox.
-const MAILBOX: [(&str, Runs); 24] = [
+const MAILBOX: [(&str, Runs); 26] = [
 	("Hello::Mailbox", Write),
 	("Hello::Open", Write),
 	(
@@ -113,6 +113,8 @@ const MAILBOX: [(&str, Runs); 24] = [
 	("Request::SetWait", Write),
 	("Request::GuestPass", Write),
 	("Request::SetRecovery", Write),
+	("Request::Inventory", Write),
+	("Request::Prove", Write),
 	("Request::Sync", Write),
 	("Request::End", LeaveOut(TURNS)),
 	("Order::Purge", Write),

@@ -567,7 +567,7 @@ fn drop_change(db: &Connection, log: i64, id: &[u8]) -> rusqlite::Result<i64> {
 }
 
 /// The tables of what a log holds, by its row number.
-const CONTENT_TABLES: [&str; 12] = [
+const CONTENT_TABLES: [&str; 13] = [
 	"accepted",
 	"parents",
 	"waiting",
@@ -580,6 +580,7 @@ const CONTENT_TABLES: [&str; 12] = [
 	"blob_keys",
 	"pages",
 	"blobs",
+	"damaged",
 ];
 
 /// The other tables that name a log by its row number: who may use it, and what it takes no

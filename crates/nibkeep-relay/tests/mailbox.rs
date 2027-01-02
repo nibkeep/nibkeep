@@ -1402,12 +1402,7 @@ fn a_removed_log_and_a_closed_mailbox_hold_nothing_and_the_token_opens_it_no_mor
 	assert_eq!(world.store.mailboxes().expect("lists"), []);
 	let token = world.token(GIB);
 	assert!(!world.store.open(&token, &owner_caller).expect("refuses"));
-	assert_eq!(
-		std::fs::read_dir(world.folder().join(mailbox::BLOBS))
-			.expect("lists")
-			.count(),
-		0
-	);
+	assert_eq!(mailbox_folders(&world).count(), 0);
 }
 
 #[test]
@@ -3050,12 +3045,7 @@ fn a_mailbox_whose_plan_ended_takes_nothing_gives_what_it_holds_and_goes_after_t
 		world.store.renew(&token, &relay).expect("renews"),
 		Renewal::NoMailbox
 	);
-	assert_eq!(
-		std::fs::read_dir(world.folder().join(mailbox::BLOBS))
-			.expect("lists")
-			.count(),
-		0
-	);
+	assert_eq!(mailbox_folders(&world).count(), 0);
 }
 
 #[test]
@@ -3197,15 +3187,18 @@ fn a_plan_without_forwarding_gives_no_guest_pass_and_forwards_for_none() {
 	assert!(!world.state(&owner).forwards);
 }
 
+/// The folders of mailboxes' blobs in the relay's folder, beside the file that marks it.
+fn mailbox_folders(world: &World) -> impl Iterator<Item = PathBuf> {
+	std::fs::read_dir(world.folder().join(mailbox::BLOBS))
+		.expect("lists")
+		.map(|entry| entry.expect("reads").path())
+		.filter(|path| !path.ends_with(mailbox::PRESENT))
+}
+
 /// How many files of blobs the world's mailbox has in the relay's folder.
 fn blob_files(world: &World) -> usize {
-	let mut mailboxes = world
-		.folder()
-		.join(mailbox::BLOBS)
-		.read_dir()
-		.expect("lists");
-	let mailbox = mailboxes.next().expect("the mailbox's").expect("reads");
-	std::fs::read_dir(mailbox.path())
+	let mailbox = mailbox_folders(world).next().expect("the mailbox's");
+	std::fs::read_dir(mailbox)
 		.expect("lists")
 		.flat_map(|log| log.expect("reads").path().read_dir().expect("lists"))
 		.count()

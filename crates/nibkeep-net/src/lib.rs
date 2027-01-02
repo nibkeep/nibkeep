@@ -7,8 +7,8 @@
 //! carries the messages of `nibkeep-sync` as its [`Transport`].
 //!
 //! A relay that keeps mailboxes runs an endpoint of another kind, which speaks
-//! `nibkeep/mailbox/1` alone ([`Network::start_mailboxes`]), and serves its mailboxes there
-//! with a [`MailboxServer`].
+//! `nibkeep/mailbox/2` and its first version alone ([`Network::start_mailboxes`]), and serves
+//! its mailboxes there with a [`MailboxServer`].
 //!
 //! The connections are specified in `docs/spec/sync.md` and `docs/spec/mailbox.md`, and the
 //! reasons for them are in `docs/Technical-design.md`, section 10.
@@ -56,7 +56,11 @@ const INVITE: &[u8] = b"nibkeep/invite/4";
 const BLOB: &[u8] = b"nibkeep/blob/1";
 
 /// The ALPN of a relay's mailboxes, which its mailbox endpoint speaks alone.
-const MAILBOX: &[u8] = b"nibkeep/mailbox/1";
+const MAILBOX: &[u8] = b"nibkeep/mailbox/2";
+
+/// The name of its first version, whose requests are the same but for those that tell and
+/// prove what a mailbox holds, so that a program of either version uses the other's mailboxes.
+const MAILBOX_1: &[u8] = b"nibkeep/mailbox/1";
 
 /// The TLS alert that a peer sends when it speaks none of the protocols offered,
 /// `no_application_protocol`, as QUIC carries it.
@@ -164,6 +168,19 @@ impl Protocol {
 			Self::Invite => &[b"nibkeep/invite/3", b"nibkeep/invite/2"],
 			Self::Blob | Self::Mailbox => &[],
 		}
+	}
+
+	/// The protocol's other names that this program speaks too, as it does less by them.
+	const fn also_spoken(self) -> &'static [&'static [u8]] {
+		match self {
+			Self::Mailbox => &[MAILBOX_1],
+			Self::Pair | Self::Sync | Self::Invite | Self::Blob => &[],
+		}
+	}
+
+	/// Whether `alpn` names the protocol, in a version that this program speaks.
+	fn speaks(self, alpn: &[u8]) -> bool {
+		alpn == self.alpn() || self.also_spoken().contains(&alpn)
 	}
 
 	/// How long the first message of a connection may be, which anyone may send. Only a
@@ -599,7 +616,7 @@ async fn take_in(
 			drop(handshake);
 			let named = Protocol::ALL
 				.into_iter()
-				.find(|protocol| protocol.alpn() == quic.alpn());
+				.find(|protocol| protocol.speaks(quic.alpn()));
 			let Some(protocol) = named else {
 				// An older program, which knows an earlier name alone.
 				quic.close(NEWER.into(), b"a newer version");
@@ -757,9 +774,9 @@ impl Network {
 	}
 
 	/// Starts a relay's mailbox endpoint with the 32-byte secret of its key: it takes
-	/// connections that speak `nibkeep/mailbox/1`, and no other, at exactly `port` on every
-	/// address, or at any free port with `None`, as in tests. It finds no one, and keeps no
-	/// relay; [`MailboxServer`] serves its connections.
+	/// connections that speak `nibkeep/mailbox/2` or its first version, and no other, at
+	/// exactly `port` on every address, or at any free port with `None`, as in tests. It finds
+	/// no one, and keeps no relay; [`MailboxServer`] serves its connections.
 	///
 	/// # Errors
 	///
@@ -798,7 +815,9 @@ impl Network {
 					.secret_key(SecretKey::from_bytes(secret))
 					.alpns(match role {
 						Role::Replica => alpns(),
-						Role::Mailboxes => vec![MAILBOX.to_vec()],
+						// The newest first: an endpoint takes the first of its own that the other
+						// side speaks too.
+						Role::Mailboxes => vec![MAILBOX.to_vec(), MAILBOX_1.to_vec()],
 					})
 					.address_lookup(known.clone())
 					.transport_config(one_stream())
@@ -1222,7 +1241,11 @@ impl Network {
 	) -> Result<Connection, NetError> {
 		let (quic, send, receive) = self.runtime.block_on(async {
 			tokio::time::timeout(timeout, async {
-				let earlier = ConnectOptions::new().with_additional_alpns(earlier_alpns(protocol));
+				let mut others: Vec<Vec<u8>> = (protocol.also_spoken().iter())
+					.map(|name| name.to_vec())
+					.collect();
+				others.extend(earlier_alpns(protocol));
+				let earlier = ConnectOptions::new().with_additional_alpns(others);
 				let quic = self
 					.endpoint
 					.connect_with_opts(address, protocol.alpn(), earlier)
@@ -1230,7 +1253,7 @@ impl Network {
 					.map_err(|error| connecting_error(error.into()))?
 					.await
 					.map_err(|error| connecting_error(error.into()))?;
-				if quic.alpn() != protocol.alpn() {
+				if !protocol.speaks(quic.alpn()) {
 					quic.close(NEWER.into(), b"a newer version");
 					return Err(NetError::Older);
 				}
@@ -1252,7 +1275,7 @@ impl Network {
 	}
 
 	/// Connects to a relay's mailbox endpoint, `relay`, at these addresses, through no relay,
-	/// speaking `nibkeep/mailbox/1`.
+	/// speaking `nibkeep/mailbox/2`, or its first version with a relay that knows no later.
 	///
 	/// # Errors
 	///
@@ -1647,6 +1670,14 @@ impl Transport for Connection {
 		self.pending.is_some() || self.failure.is_some() || !self.received.is_empty()
 	}
 
+	fn mailbox_version(&self) -> u8 {
+		if self.quic.alpn() == MAILBOX_1 {
+			1
+		} else {
+			nibkeep_sync::mailbox::VERSION
+		}
+	}
+
 	fn binding(&self) -> [u8; 32] {
 		self.binding
 	}
@@ -1702,10 +1733,10 @@ mod tests {
 	use nibkeep_sync::Transport as _;
 
 	use super::{
-		Connection, Greeted, HANDSHAKES_UNPROVED, Handshakes, IncomingAddr, Instant, MESSAGES_ROOM,
-		MOST_HANDSHAKES, MOST_HANDSHAKES_FROM_ONE, MOST_RELAYED_HANDSHAKES, MOST_WAITING,
-		MOST_WAITING_FROM_ONE, MOST_WAITING_OF_KNOWN, NEWER, NetError, Network, Options, PART,
-		Protocol, Waiting, Whose, alpns, newer, presets,
+		Connection, Greeted, HANDSHAKES_UNPROVED, Handshakes, IncomingAddr, Instant, MAILBOX,
+		MAILBOX_1, MESSAGES_ROOM, MOST_HANDSHAKES, MOST_HANDSHAKES_FROM_ONE,
+		MOST_RELAYED_HANDSHAKES, MOST_WAITING, MOST_WAITING_FROM_ONE, MOST_WAITING_OF_KNOWN, NEWER,
+		NetError, Network, Options, PART, Protocol, Waiting, Whose, alpns, newer, presets,
 	};
 
 	const TIMEOUT: Duration = Duration::from_secs(20);
@@ -1918,6 +1949,33 @@ mod tests {
 			});
 			assert!(newer(&closed.expect("in time")));
 		}
+	}
+
+	#[test]
+	fn mailboxes_are_reached_by_their_newest_name_or_their_first() {
+		let relay = Network::start_mailboxes(&[44; 32], None).expect("starts");
+		let device = network(45);
+		let addresses = relay.local_addresses();
+		let agreed = || {
+			let connection = device
+				.connect_at(relay.endpoint(), &addresses, Protocol::Mailbox, TIMEOUT)
+				.expect("connects");
+			let version = connection.mailbox_version();
+			(connection.quic.alpn().to_vec(), version)
+		};
+		assert_eq!(agreed(), (MAILBOX.to_vec(), 2));
+		// A relay that knows the first version alone.
+		relay.endpoint.set_alpns(vec![MAILBOX_1.to_vec()]);
+		assert_eq!(agreed(), (MAILBOX_1.to_vec(), 1));
+		// And a device that does, at a relay that knows both.
+		relay
+			.endpoint
+			.set_alpns(vec![MAILBOX.to_vec(), MAILBOX_1.to_vec()]);
+		let older = device.runtime.block_on(async {
+			(device.endpoint.connect(address(&relay), MAILBOX_1).await).expect("connects")
+		});
+		assert_eq!(older.alpn(), MAILBOX_1);
+		assert!(Protocol::Mailbox.speaks(older.alpn()));
 	}
 
 	#[test]

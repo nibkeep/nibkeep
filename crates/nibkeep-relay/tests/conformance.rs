@@ -22,7 +22,7 @@ use nibkeep_sync::mailbox::{
 	Caller, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, MemoryMailboxes, Order, Plan,
 	RecoveryCopy, Token,
 };
-use nibkeep_sync::{Holding, item_id};
+use nibkeep_sync::{Challenge, Holding, item_id};
 use nibkeep_testkit::{TestRng, millis_at};
 use nibkeep_time::Timestamp;
 
@@ -423,6 +423,49 @@ where
 			mailboxes.takes_blobs(&listed_one, f.space, std::slice::from_ref(&keyless))
 		),
 	);
+}
+
+/// The inventory lists the kept file, and the mailbox proves it, but while an order releases
+/// it.
+fn counting<M: Mailboxes>(mailboxes: &mut M, f: &Fixture, note: Note<'_>)
+where
+	M::Error: Debug,
+{
+	let [owner, listed_one, ..] = callers(f);
+	let sealed = Hash::of(&f.blob);
+	let size = f.blob.len() as u64;
+	let fair = Challenge::random(sealed, size, &mut TestRng::new("a challenge"));
+	let other = Challenge {
+		sealed: Hash::of(b"bad"),
+		..fair.clone()
+	};
+	let plain = Challenge {
+		plain: true,
+		..fair.clone()
+	};
+	let challenges = [fair, other, plain];
+	let mut count = |mailboxes: &mut M, name: &str| {
+		for caller in [&owner, &listed_one] {
+			let inventory = mailboxes.inventory(caller, f.space, None);
+			note(name, format!("{inventory:?}"));
+			let proofs = mailboxes.prove(caller, f.space, &challenges);
+			note(name, format!("{proofs:?}"));
+		}
+		let after = mailboxes.inventory(&owner, f.space, Some(&sealed));
+		note(name, format!("{after:?}"));
+	};
+	count(mailboxes, "kept");
+	let release = Order::Release {
+		log: f.space,
+		blobs: vec![sealed],
+	};
+	let number = (mailboxes.order(&owner, &release).expect("orders")).expect("takes");
+	let number = number.expect("a number");
+	count(mailboxes, "to be released");
+	(mailboxes.object(&listed_one, number).expect("objects")).expect("takes");
+	count(mailboxes, "stopped");
+	(mailboxes.cancel(&owner, number).expect("cancels")).expect("takes");
+	count(mailboxes, "kept again");
 }
 
 /// An order of bad items hides the bad key; an objection stops it, a lift opens it, and a
@@ -910,6 +953,7 @@ where
 	uploading(mailboxes, f, &mut note);
 	recipes(mailboxes, f, &mut note);
 	blob(mailboxes, f, &mut note);
+	counting(mailboxes, f, &mut note);
 	ordering(mailboxes, at, f, &mut note);
 	releasing(mailboxes, f, &mut note);
 	ending(mailboxes, at, f, &mut note);

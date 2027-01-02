@@ -1,12 +1,16 @@
-//! The mailboxes' database: its tables, made when it is new.
+//! The mailboxes' database: its tables, made when it is new, and brought to this version where
+//! an earlier relay made them.
 //!
 //! IDs are kept as bytes: a mailbox's, a space's and a statement's 16, a key's 32, and a
 //! change's and a hash's as their CBOR encoding. A log's rows name it by its row in `logs`.
 
-use rusqlite::Connection;
+use rusqlite::{Connection, TransactionBehavior};
 
 /// The version of the tables below, in `PRAGMA user_version`.
-pub(super) const VERSION: i64 = 6;
+pub(super) const VERSION: i64 = 7;
+
+/// The oldest version that this relay brings to its own, and whose exports it takes.
+pub(super) const OLDEST: i64 = 6;
 
 /// The tables, as one script.
 const TABLES: &str = "
@@ -162,10 +166,15 @@ CREATE TABLE blobs (
 	whole INTEGER NOT NULL,
 	-- When its file was last written.
 	touched INTEGER NOT NULL,
+	-- When the relay last read it whole and found its bytes to have its hash; 0 for never.
+	checked INTEGER NOT NULL DEFAULT 0,
 	PRIMARY KEY (log, sealed)
 ) WITHOUT ROWID;
 CREATE INDEX blobs_came ON blobs (whole, kept, came);
 CREATE INDEX blobs_touched ON blobs (whole, touched);
+CREATE INDEX blobs_checked ON blobs (checked) WHERE whole = 1 AND kept = 1;
+-- The kept files that the relay found damaged or lost in the last 4 weeks, and when.
+CREATE TABLE damaged (log INTEGER, sealed BLOB, found INTEGER NOT NULL, PRIMARY KEY (log, sealed)) WITHOUT ROWID;
 
 -- Temporary files that went, by time or for room, which the mailbox asks for no more, and
 -- takes again only as a replica offers them.
@@ -236,6 +245,9 @@ CREATE TABLE objects_out (
 	next INTEGER NOT NULL DEFAULT 0
 ) WITHOUT ROWID;
 CREATE INDEX objects_out_next ON objects_out (next);
+-- When the folder of the blobs was marked by its file, in one row: where the file is missing
+-- since, the folder is not the one that holds the blobs.
+CREATE TABLE marked (at INTEGER NOT NULL);
 -- A blob that goes, by any order, time or need for room, leaves its object to delete.
 CREATE TRIGGER blobs_out AFTER DELETE ON blobs BEGIN
 	INSERT OR IGNORE INTO objects_out (object)
@@ -244,16 +256,35 @@ CREATE TRIGGER blobs_out AFTER DELETE ON blobs BEGIN
 END;
 ";
 
-/// Makes the tables of a new database, and checks the version of one that has them.
+/// What brings the tables of version 6 to version 7: a blob that came before was never read
+/// again, so the check begins with those.
+const FROM_6: &str = "
+ALTER TABLE blobs ADD COLUMN checked INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX blobs_checked ON blobs (checked) WHERE whole = 1 AND kept = 1;
+CREATE TABLE damaged (log INTEGER, sealed BLOB, found INTEGER NOT NULL, PRIMARY KEY (log, sealed)) WITHOUT ROWID;
+CREATE TABLE marked (at INTEGER NOT NULL);
+";
+
+fn version_of(db: &Connection) -> rusqlite::Result<i64> {
+	db.query_row("PRAGMA user_version", [], |row| row.get(0))
+}
+
+/// Makes the tables of a new database, brings those of an earlier version to this one, and
+/// refuses one of another.
 pub(super) fn prepare(db: &mut Connection) -> rusqlite::Result<Result<(), i64>> {
-	let transaction = db.transaction()?;
-	let version: i64 = transaction.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-	if version == 0 {
-		transaction.execute_batch(TABLES)?;
-		transaction.pragma_update(None, "user_version", VERSION)?;
-	} else if version != VERSION {
-		return Ok(Err(version));
+	// Nothing waits for a program that writes, but where there is something to write.
+	if version_of(db)? == VERSION {
+		return Ok(Ok(()));
 	}
+	let transaction = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+	// Another program may have done it meanwhile.
+	match version_of(&transaction)? {
+		VERSION => return Ok(Ok(())),
+		0 => transaction.execute_batch(TABLES)?,
+		6 => transaction.execute_batch(FROM_6)?,
+		version => return Ok(Err(version)),
+	}
+	transaction.pragma_update(None, "user_version", VERSION)?;
 	transaction.commit()?;
 	Ok(Ok(()))
 }
