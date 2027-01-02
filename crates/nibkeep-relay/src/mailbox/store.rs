@@ -1,4 +1,4 @@
-//! The mailboxes as `nibkeep/mailbox/1` reads and changes them: [`Mailboxes`] for
+//! The mailboxes as `nibkeep/mailbox/2` reads and changes them: [`Mailboxes`] for
 //! [`MailboxStore`], with the rules of section 5 of the specification.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -12,11 +12,11 @@ use nibkeep_log::{
 	SealedRecipe, Uploader, WrappedBlobKey, WrappedChangeKey, WrappedKey,
 };
 use nibkeep_sync::mailbox::{
-	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, LeavingOwner, LogState, MOST_LOGS,
-	MOST_OF_ONE_KEY, MOST_OF_ONE_MAILBOX, MOST_PASSES, MailboxOffer, MailboxState, Mailboxes,
-	Order, PASS_LIFETIME, RecoveryCopy, Refusal, Token,
+	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, Inventory, LeavingOwner, LogState,
+	MOST_LOGS, MOST_OF_ONE_KEY, MOST_OF_ONE_MAILBOX, MOST_PASSES, MailboxOffer, MailboxState,
+	Mailboxes, Order, PASS_LIFETIME, RecoveryCopy, Refusal, Token,
 };
-use nibkeep_sync::{BlobBytes, Holding, Listed, item_id};
+use nibkeep_sync::{BlobBytes, Challenge, Holding, Listed, item_id};
 use rusqlite::{Connection, OptionalExtension as _, params};
 
 use super::headers::{SqlHeaderStore, bytes, decoded};
@@ -745,6 +745,24 @@ impl Mailboxes for MailboxStore {
 	fn recover(&mut self, caller: &Caller, recovery: &KeyId) -> Result<Decided<()>, MailboxError> {
 		let now = self.time();
 		self.write(|db, _| Ok(recovery::recover(db, caller, *recovery, now)?))
+	}
+
+	fn inventory(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		after: Option<&Hash>,
+	) -> Result<Inventory, MailboxError> {
+		super::copies::inventory(self, caller, log, after)
+	}
+
+	fn prove(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		challenges: &[Challenge],
+	) -> Result<Vec<Option<[u8; 32]>>, MailboxError> {
+		super::copies::prove(self, caller, log, challenges)
 	}
 
 	fn add_key(

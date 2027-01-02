@@ -490,6 +490,8 @@ pub(crate) struct Pipe {
 	received: usize,
 	/// How long its side let each of the messages take that were to come within some time.
 	limits: Arc<Mutex<Vec<Duration>>>,
+	/// The version of `nibkeep/mailbox` that the connection agreed on.
+	pub(crate) version: u8,
 }
 
 impl Pipe {
@@ -579,6 +581,10 @@ impl Transport for Pipe {
 		}
 	}
 
+	fn mailbox_version(&self) -> u8 {
+		self.version
+	}
+
 	fn binding(&self) -> [u8; 32] {
 		self.binding
 	}
@@ -627,6 +633,7 @@ pub(crate) fn pipes_bound(
 			watched: None,
 			received: 0,
 			limits: Arc::default(),
+			version: nibkeep_sync::mailbox::VERSION,
 		},
 		Pipe {
 			to: Some(to_a),
@@ -639,6 +646,7 @@ pub(crate) fn pipes_bound(
 			watched: None,
 			received: 0,
 			limits: Arc::default(),
+			version: nibkeep_sync::mailbox::VERSION,
 		},
 	)
 }

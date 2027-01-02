@@ -948,7 +948,8 @@ fn sync_space<T: Transport, S: Side>(
 		)?;
 	}
 	// Last, the responder proves the blobs that this holder asks it to, as this holder is about
-	// to remove its own copies; never a mailbox, whose copies count for nothing.
+	// to remove its own copies; never a mailbox, which proves what it holds by a request of its
+	// own.
 	let mut challenges = if mailbox {
 		Vec::new()
 	} else {

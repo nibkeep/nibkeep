@@ -48,3 +48,7 @@ NIBKEEP_RELAY_ACME_CACHE=/var/lib/nibrelay
 #NIBKEEP_RELAY_BUCKET=https://s3.example.com/nibrelay-mailboxes
 #NIBKEEP_RELAY_BUCKET_REGION=us-east-1
 #NIBKEEP_RELAY_BUCKET_KEYS=/etc/nibkeep/relay-bucket.keys
+# Whether the relay reads the files in the bucket again every 4 weeks, to find those damaged
+# or lost, as it always does for the files on its disk: on, or off where the bucket's service
+# charges for reads.
+#NIBKEEP_RELAY_CHECK_BUCKET=on

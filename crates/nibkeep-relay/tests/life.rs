@@ -1242,7 +1242,7 @@ impl State {
 const LEFT_OUT: [&str; 2] = ["uploads", "usage"];
 
 /// The tables whose rows are the relay's own, and no mailbox's.
-const OF_THE_RELAY: [&str; 4] = ["endpoints", "guests", "issuers", "objects_out"];
+const OF_THE_RELAY: [&str; 5] = ["endpoints", "guests", "issuers", "marked", "objects_out"];
 
 /// Whose the rows of a table are, by the column that says so.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

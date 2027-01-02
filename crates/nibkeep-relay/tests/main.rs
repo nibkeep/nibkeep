@@ -7,6 +7,7 @@ mod acme;
 mod bucket;
 mod certificate;
 mod conformance;
+mod copies;
 mod forward;
 mod life;
 mod limits;

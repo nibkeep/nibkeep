@@ -1,4 +1,4 @@
-//! Mailboxes, `nibkeep/mailbox/1`: a replica opens a mailbox with a token, keeps it in step,
+//! Mailboxes, `nibkeep/mailbox/2`: a replica opens a mailbox with a token, keeps it in step,
 //! and leaves its logs and blobs there for another replica, through a relay's mailboxes in
 //! memory ([Mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md)).
 
@@ -14,13 +14,14 @@ use nibkeep_log::{Parcel, SpaceKeys, WrappedBlobKey, WrappedKey};
 use nibkeep_model::storage::Infallibly as _;
 use nibkeep_model::{FieldName, Operation, Statement, Value};
 use nibkeep_sync::mailbox::{
-	FoundMailbox, GuestLink, JOIN_LIFETIME, LeavingOwner, MOST_OWNERS, MOST_RECOVERY_FILE,
-	MOST_RECOVERY_KEYS, MOST_REQUESTS, MOST_WAIT_DAYS, MailboxLink, MailboxSession, MailboxState,
-	MailboxSynced, Mailboxes, MemoryMailboxes, Order, Plan, REQUEST_WAIT, RecoveryJoin,
-	RecoveryLink, RecoverySigner, Served, SignedRecovery, Token, Welcome, find_mailboxes,
-	from_z_base_32, present_guest, respond_mailbox, z_base_32,
+	FoundMailbox, GuestLink, Inventory, JOIN_LIFETIME, LeavingOwner, MOST_INVENTORIES, MOST_OWNERS,
+	MOST_PROOFS, MOST_PROOFS_AT_ONCE, MOST_RECOVERY_FILE, MOST_RECOVERY_KEYS, MOST_REQUESTS,
+	MOST_WAIT_DAYS, MailboxLink, MailboxSession, MailboxState, MailboxSynced, Mailboxes,
+	MemoryMailboxes, Order, Plan, REQUEST_WAIT, RecoveryJoin, RecoveryLink, RecoverySigner, Served,
+	SignedRecovery, Token, Welcome, find_mailboxes, from_z_base_32, present_guest, respond_mailbox,
+	z_base_32,
 };
-use nibkeep_sync::{BlobBytes, Holder, Holding, Peer, Reason, SyncError};
+use nibkeep_sync::{BlobBytes, Challenge, Holder, Holding, Peer, Reason, SyncError};
 use nibkeep_testkit::TestRng;
 
 use crate::common::{Pipe, Replica, pipes, pipes_bound};
@@ -1298,6 +1299,131 @@ fn a_relay_waits_so_long_for_requests_and_takes_so_many() {
 	// A replica that asks for fewer syncs.
 	let synced = relay.sync(&mut rng, &mut owner, mailbox);
 	assert_eq!(synced.logs.len(), 2);
+}
+
+/// A mailbox with a kept file of 3,000 bytes in the owner's first space: its bytes, and a
+/// challenge of it with the answer.
+fn with_a_kept_file(
+	rng: &mut TestRng,
+	relay: &Relay,
+	owner: &mut Device,
+) -> (MailboxId, Hash, (Challenge, [u8; 32])) {
+	let mailbox = relay.opened(rng, owner);
+	let space = owner.spaces()[0];
+	owner.write(rng, space, 1000);
+	let sealed = owner.of_mut(space).add_blob(rng, 3_000);
+	owner.of_mut(space).add_blob(rng, MIB);
+	relay.sync(rng, owner, mailbox);
+	let held = relay.mailboxes.blob(mailbox, space, &sealed);
+	let (bytes, kept) = held.expect("held");
+	assert!(kept);
+	let challenge = Challenge::random(sealed, bytes.len() as u64, rng);
+	let answer = challenge.answer_from(&bytes).expect("answers");
+	(mailbox, sealed, (challenge, answer))
+}
+
+#[test]
+fn a_mailbox_tells_and_proves_what_it_keeps_to_those_whose_keys_stand() {
+	let (mut rng, relay, mut owner, mut other) = two_devices("counted");
+	let (mailbox, sealed, (challenge, answer)) = with_a_kept_file(&mut rng, &relay, &mut owner);
+	let space = owner.spaces()[0];
+	relay.list(&mut rng, &mut owner, mailbox, &[other.id()]);
+	for device in [&mut owner, &mut other] {
+		let missing = Challenge {
+			sealed: Hash::of(b"missing"),
+			..challenge.clone()
+		};
+		let asked = vec![missing, challenge.clone()];
+		let (told, served) = relay.session(&mut rng, device, mailbox, |mut session, _| {
+			assert!(session.counts());
+			let all = session.inventory(space, None)?;
+			let rest = session.inventory(space, Some(sealed))?;
+			let proofs = session.prove(space, asked)?;
+			session.end()?;
+			Ok((all, rest, proofs))
+		});
+		served.expect("the relay answered");
+		let (all, rest, proofs) = told.expect("answered");
+		// The large file is a temporary one, which counts as no copy.
+		assert_eq!(all.blobs, [(sealed, relay.mailboxes.now())]);
+		assert_eq!(rest, Inventory::default());
+		assert_eq!(proofs, [None, Some(answer)]);
+	}
+	// A device off the list still reads, and learns nothing of this.
+	relay.list(&mut rng, &mut owner, mailbox, &[]);
+	let reason = relay.refused(&mut rng, &mut other, mailbox, |mut session, _| {
+		session.inventory(space, None)
+	});
+	assert_eq!(reason, Reason::Refused);
+	let reason = relay.refused(&mut rng, &mut other, mailbox, |mut session, _| {
+		session.prove(space, vec![challenge.clone()])
+	});
+	assert_eq!(reason, Reason::Refused);
+	// What its relay lost, it tells, and asks for again.
+	relay.mailboxes.lose(mailbox, space, &sealed);
+	let inventory = |rng: &mut TestRng, owner: &mut Device| {
+		let (told, _) = relay.session(rng, owner, mailbox, |mut session, _| {
+			let inventory = session.inventory(space, None)?;
+			session.end()?;
+			Ok(inventory)
+		});
+		told.expect("answered")
+	};
+	let lost = inventory(&mut rng, &mut owner);
+	assert_eq!((lost.damaged, lost.unrepaired, lost.blobs.len()), (1, 1, 0));
+	relay.sync(&mut rng, &mut owner, mailbox);
+	let again = inventory(&mut rng, &mut owner);
+	assert_eq!(
+		(again.damaged, again.unrepaired, again.blobs.len()),
+		(1, 0, 1)
+	);
+}
+
+#[test]
+fn a_mailbox_answers_so_many_inventories_and_proofs_in_a_connection() {
+	let (mut rng, relay, mut owner, _) = two_devices("counted limits");
+	let (mailbox, _, (challenge, _)) = with_a_kept_file(&mut rng, &relay, &mut owner);
+	let space = owner.spaces()[0];
+	let many = vec![challenge; MOST_PROOFS_AT_ONCE];
+	let reason = relay.refused(&mut rng, &mut owner, mailbox, |mut session, _| {
+		for _ in 0..MOST_PROOFS / MOST_PROOFS_AT_ONCE {
+			session.prove(space, many.clone())?;
+		}
+		session.prove(space, many[..1].to_vec())
+	});
+	assert_eq!(reason, Reason::Busy);
+	let reason = relay.refused(&mut rng, &mut owner, mailbox, |mut session, _| {
+		for _ in 0..MOST_INVENTORIES {
+			session.inventory(space, None)?;
+		}
+		session.inventory(space, None)
+	});
+	assert_eq!(reason, Reason::Busy);
+	// More in one request, or none, breaks the protocol.
+	for asked in [[many.clone(), many[..1].to_vec()].concat(), Vec::new()] {
+		let reason = relay.refused(&mut rng, &mut owner, mailbox, |mut session, _| {
+			session.prove(space, asked)
+		});
+		assert_eq!(reason, Reason::Failed);
+	}
+}
+
+#[test]
+fn a_mailbox_of_the_first_version_counts_as_no_copy() {
+	let (mut rng, relay, mut owner, _) = two_devices("counted version 1");
+	let (mailbox, ..) = with_a_kept_file(&mut rng, &relay, &mut owner);
+	let space = owner.spaces()[0];
+	let (mut ours, mut theirs) = pipes(owner.endpoint(), relay.endpoint, rng.bytes(), None);
+	(ours.version, theirs.version) = (1, 1);
+	let (told, served) = relay.connect_over(ours, theirs, |end| {
+		let mut session = MailboxSession::hello(end, &owner, mailbox)?;
+		assert!(!session.counts());
+		// All else is as it was.
+		session.state()?;
+		session.inventory(space, None)
+	});
+	assert!(matches!(told, Err(SyncError::Ended(Reason::Failed))));
+	assert!(matches!(served, Err(SyncError::Protocol(_))));
 }
 
 #[test]

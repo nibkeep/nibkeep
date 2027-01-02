@@ -336,7 +336,7 @@ pub mod fuzzing {
 	/// Messages, each with its name.
 	pub type Named = Vec<(&'static str, Vec<u8>)>;
 
-	/// Reads what `nibkeep/mailbox/1` carries, by the reader that `reader` names, and writes
+	/// Reads what `nibkeep/mailbox/2` carries, by the reader that `reader` names, and writes
 	/// it out again, if it is that: 0 the replica's hello, 1 the relay's answer to it, 2 a
 	/// request, 3 an answer to one, 4 a token, 5 a link to a mailbox, 6 a guest pass's
 	/// parameter of a link, 7 a link for a recovery.
@@ -395,7 +395,7 @@ pub mod fuzzing {
 		}
 	}
 
-	/// What `nibkeep/mailbox/1` carries, each with its name and the reader of
+	/// What `nibkeep/mailbox/2` carries, each with its name and the reader of
 	/// [`mailbox_message`] that reads it, as seeds for the fuzz targets.
 	#[must_use]
 	#[expect(
@@ -408,7 +408,8 @@ pub mod fuzzing {
 
 		use crate::mailbox::message::{Answer, Hello, HelloAnswer, RecoveryHello, Request};
 		use crate::mailbox::{
-			FoundMailbox, GuestPass, Order, RecoverySigner, SignedRecovery, Token, Welcome,
+			FoundMailbox, GuestPass, Inventory, Order, RecoverySigner, SignedRecovery, Token,
+			Welcome,
 		};
 
 		let signing = nibkeep_crypto::SigningKey::from_bytes(&[6; 32]);
@@ -520,6 +521,17 @@ pub mod fuzzing {
 				))),
 			),
 			request("no-recovery", Request::SetRecovery(None)),
+			request("inventory", Request::Inventory(log, None)),
+			request("inventory-after", Request::Inventory(log, Some(sealed))),
+			request("prove", {
+				let challenge = crate::Challenge {
+					sealed,
+					key: [3; 32],
+					ranges: vec![crate::Range { offset: 0, len: 7 }],
+					plain: false,
+				};
+				Request::Prove(log, vec![challenge])
+			}),
 			request("sync", Request::Sync(vec![log])),
 			request("end", Request::End),
 			answer("state-answered", Answer::State(Box::new(state))),
@@ -533,6 +545,14 @@ pub mod fuzzing {
 					until: 1_800_003_600_000,
 				}),
 			),
+			answer("inventory-answered", {
+				Answer::Inventory(Inventory {
+					damaged: 2,
+					unrepaired: 1,
+					blobs: vec![(sealed, 1_800_000_000_000)],
+				})
+			}),
+			answer("proofs", Answer::Proofs(vec![Some([4; 32]), None])),
 			answer("logs", Answer::Logs(vec![log])),
 			answer("busy", Answer::End(Reason::Busy)),
 		]

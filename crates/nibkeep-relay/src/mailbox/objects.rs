@@ -8,7 +8,7 @@
 //! the objects to delete, as is the object of any blob that goes: so the bucket holds no
 //! object for good that no row names.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::io::{self, Read as _};
 use std::sync::{Mutex, OnceLock, PoisonError};
@@ -33,11 +33,11 @@ const STALE: u64 = 60 * MINUTE;
 const PART_TRIES: u32 = 3;
 
 /// How many rows a pass reads at once.
-const BATCH: usize = 64;
+pub(super) const BATCH: usize = 64;
 
 /// The blobs whose move failed, by their log's row and sealed hash: how many times in a row,
 /// and when the mover tries them again.
-type Failed = HashMap<(i64, Vec<u8>), (u32, u64)>;
+pub(super) type Failed = HashMap<(i64, Vec<u8>), (u32, u64)>;
 
 /// The bucket of a relay's mailboxes, and the blobs whose move failed.
 #[derive(Default)]
@@ -106,13 +106,14 @@ pub(super) fn object_of(
 		.optional()
 }
 
-/// A whole blob that waits for the mover: its log's row, sealed hash, mailbox, space and size.
-struct Waiting {
-	log: i64,
-	sealed: Vec<u8>,
-	mailbox: Vec<u8>,
-	space: Vec<u8>,
-	size: u64,
+/// A whole blob that waits for the mover, or for the check: its log's row, sealed hash,
+/// mailbox, space and size.
+pub(super) struct Waiting {
+	pub(super) log: i64,
+	pub(super) sealed: Vec<u8>,
+	pub(super) mailbox: Vec<u8>,
+	pub(super) space: Vec<u8>,
+	pub(super) size: u64,
 }
 
 impl MailboxStore {
@@ -216,32 +217,114 @@ impl MailboxStore {
 		}
 	}
 
-	/// Whether the bucket holds an object that the database names, if it names any: a bucket
-	/// given by a wrong URL, bucket or prefix holds none, and reads from it would drop every
-	/// blob as lost.
+	/// Whether the bucket holds an object that the database names, if it names any, of the first
+	/// and the last few: a bucket given by a wrong URL, bucket or prefix holds none, and reads
+	/// from it would drop every blob as lost, while one that lost an object holds others. An
+	/// object's key is random, so one of it is the relay's, whatever its size.
 	///
 	/// # Errors
 	///
 	/// Returns an error if the mailboxes have no bucket, the database fails, or the bucket
 	/// does not answer.
 	pub fn bucket_holds_its_objects(&self) -> Result<bool, MailboxError> {
+		self.bucket_holds_others_than(None)
+	}
+
+	/// Whether the bucket holds an object that the database names, as
+	/// [`Self::bucket_holds_its_objects`] says, other than `missing`, if it names any other.
+	fn bucket_holds_others_than(&self, missing: Option<&str>) -> Result<bool, MailboxError> {
 		let bucket = self.given_bucket()?;
-		let named: Option<(String, i64)> = self.read(|db| {
-			Ok(db
-				.query_row(
-					"SELECT i.object, b.size FROM in_bucket AS i
-					JOIN blobs AS b ON b.log = i.log AND b.sealed = i.sealed LIMIT 1",
-					[],
-					|row| Ok((row.get(0)?, row.get(1)?)),
-				)
-				.optional()?)
+		let named: BTreeSet<String> = self.read(|db| {
+			let mut named = BTreeSet::new();
+			for order in ["", "ORDER BY log DESC, sealed DESC"] {
+				let query =
+					format!("SELECT object FROM in_bucket WHERE object IS NOT ?1 {order} LIMIT 8");
+				let mut query = db.prepare(&query)?;
+				for object in query.query_map([missing], |row| row.get(0))? {
+					named.insert(object?);
+				}
+			}
+			Ok(named)
 		})?;
-		let Some((object, size)) = named else {
+		if named.is_empty() {
 			return Ok(true);
-		};
-		Ok(bucket
-			.head(&object)?
-			.is_some_and(|held| i64::try_from(held) == Ok(size)))
+		}
+		let mut failed = None;
+		for object in named {
+			match bucket.head(&object) {
+				Ok(Some(_)) => return Ok(true),
+				Ok(None) => {}
+				// It may refuse one object alone, as one that it lost a part of.
+				Err(error @ BucketError::Refused { .. }) => failed = Some(error),
+				Err(error) => return Err(error.into()),
+			}
+		}
+		failed.map_or(Ok(false), |error| Err(error.into()))
+	}
+
+	/// Whether the disk of the folder of the blobs works, by a file that this makes, stores and
+	/// deletes there: the system may answer from its memory what was there before.
+	pub(super) fn disk_works(&self) -> io::Result<()> {
+		let trial = self.shared.folder.join(super::BLOBS).join("trial");
+		super::private_file(&trial)?;
+		(fs::OpenOptions::new().write(true).open(&trial)).and_then(|file| file.sync_all())?;
+		fs::remove_file(&trial)
+	}
+
+	/// Whether the folder of the blobs is the one that holds them, by its file [`PRESENT`]. That
+	/// is made in a folder that was never marked: of a new relay, or of one that kept mailboxes
+	/// before the mark, if it holds any of the files that are looked for there: the first and
+	/// the last 8 of those that came before it, which no check has read.
+	pub(super) fn files_are_there(&self) -> Result<bool, MailboxError> {
+		let folder = self.shared.folder.join(super::BLOBS);
+		let present = folder.join(super::PRESENT);
+		let there = fs::exists(&present)?;
+		let (marked, named) = self.read(|db| {
+			let marked: bool =
+				db.query_row("SELECT EXISTS (SELECT 1 FROM marked)", [], |row| row.get(0))?;
+			let mut named: Vec<(Vec<u8>, Vec<u8>, Vec<u8>)> = Vec::new();
+			if !marked && !there {
+				for order in ["", "ORDER BY b.log DESC, b.sealed DESC"] {
+					let mut query = db.prepare(&format!(
+						"SELECT l.mailbox, l.log, b.sealed FROM blobs AS b
+							JOIN logs AS l ON l.id = b.log
+						WHERE b.whole = 1 AND b.checked = 0 AND NOT EXISTS (SELECT 1 FROM in_bucket AS i
+							WHERE i.log = b.log AND i.sealed = b.sealed)
+						{order} LIMIT 8"
+					))?;
+					let rows =
+						query.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+					for row in rows {
+						named.push(row?);
+					}
+				}
+			}
+			Ok((marked, named))
+		})?;
+		if marked {
+			return Ok(there);
+		}
+		if !there {
+			let found = (named.iter())
+				.any(|(mailbox, log, sealed)| self.blob_path(mailbox, log, sealed).is_file());
+			if !found && !named.is_empty() {
+				return Ok(false);
+			}
+			super::private_file(&present)?;
+			// Stored before the database says that it is there.
+			fs::OpenOptions::new()
+				.write(true)
+				.open(&present)?
+				.sync_all()?;
+			#[cfg(unix)]
+			fs::File::open(&folder)?.sync_all()?;
+		}
+		let now = self.time();
+		self.write(|db, _| {
+			db.execute("INSERT INTO marked (at) VALUES (?1)", [now])?;
+			Ok(())
+		})?;
+		Ok(true)
 	}
 
 	fn failed(&self) -> std::sync::MutexGuard<'_, Failed> {
@@ -320,7 +403,9 @@ impl MailboxStore {
 		let sealed: Hash = decoded(&blob.sealed)?;
 		let uploaded = match fs::File::open(&path) {
 			Ok(file) => self.upload(bucket, &key, file, blob.size, stop),
-			Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Upload::Lost),
+			Err(error) if error.kind() == io::ErrorKind::NotFound && self.files_are_there()? => {
+				Ok(Upload::Lost)
+			}
 			Err(error) => Err(error.into()),
 		};
 		let uploaded = match uploaded {
@@ -452,14 +537,21 @@ impl MailboxStore {
 
 	/// Drops a whole blob whose bytes were lost, in the folder or the bucket, if it is still
 	/// where they were sought: at `object`, or in the folder for `None`. The mailbox then asks
-	/// replicas for it again. Whether it dropped it.
-	fn drop_lost(&self, blob: &Waiting, object: Option<&str>) -> Result<bool, MailboxError> {
+	/// replicas for it again, and tells of the damage for 4 weeks if it was a kept file.
+	/// Whether it dropped it.
+	pub(super) fn drop_lost(
+		&self,
+		blob: &Waiting,
+		object: Option<&str>,
+	) -> Result<bool, MailboxError> {
 		self.write(|db, work| {
-			let whole: bool = db
-				.prepare_cached("SELECT whole FROM blobs WHERE log = ?1 AND sealed = ?2")?
-				.query_row(params![blob.log, blob.sealed], |row| row.get(0))
+			let (whole, kept): (bool, bool) = db
+				.prepare_cached("SELECT whole, kept FROM blobs WHERE log = ?1 AND sealed = ?2")?
+				.query_row(params![blob.log, blob.sealed], |row| {
+					Ok((row.get(0)?, row.get(1)?))
+				})
 				.optional()?
-				.unwrap_or(false);
+				.unwrap_or_default();
 			if !whole || object_of(db, blob.log, &blob.sealed)?.as_deref() != object {
 				return Ok(false);
 			}
@@ -477,6 +569,9 @@ impl MailboxStore {
 			)?;
 			if counted {
 				add_used(db, &blob.mailbox, -freed)?;
+			}
+			if kept {
+				super::copies::note_damage(db, blob.log, &blob.sealed, self.time())?;
 			}
 			Ok(true)
 		})
@@ -603,6 +698,7 @@ fn let_go(db: &Connection, key: &str) -> rusqlite::Result<()> {
 }
 
 /// Where a whole blob's bytes are.
+#[derive(Clone)]
 pub(super) enum Place {
 	/// In the folder.
 	Folder,
@@ -629,7 +725,28 @@ pub(super) fn read_from<'a>(
 	offset: u64,
 	place: Place,
 ) -> Result<Read<'a>, MailboxError> {
-	read_or_keep(store, blob, sealed, size, offset, place, true)
+	let offset = offset.min(size);
+	read_or_keep(
+		store,
+		blob,
+		sealed,
+		size,
+		(offset, size - offset),
+		place,
+		true,
+	)
+}
+
+/// As [`read_from`], but only `length` bytes from `offset` on, which the blob has.
+pub(super) fn read_range<'a>(
+	store: &'a MailboxStore,
+	blob: (&[u8], &[u8], i64),
+	sealed: &[u8],
+	size: u64,
+	range: (u64, u64),
+	place: Place,
+) -> Result<Read<'a>, MailboxError> {
+	read_or_keep(store, blob, sealed, size, range, place, true)
 }
 
 /// As [`read_from`], but a blob whose bytes are missing is dropped only if `heal` says so:
@@ -639,11 +756,10 @@ pub(super) fn read_or_keep<'a>(
 	(mailbox, space, log): (&[u8], &[u8], i64),
 	sealed: &[u8],
 	size: u64,
-	offset: u64,
+	(offset, length): (u64, u64),
 	place: Place,
 	heal: bool,
 ) -> Result<Read<'a>, MailboxError> {
-	let offset = offset.min(size);
 	let blob = Waiting {
 		log,
 		sealed: sealed.to_vec(),
@@ -658,14 +774,14 @@ pub(super) fn read_or_keep<'a>(
 				Ok(mut file) => {
 					use std::io::Seek as _;
 					file.seek(io::SeekFrom::Start(offset))?;
-					return Ok(Read::Bytes(Box::new(file.take(size - offset))));
+					return Ok(Read::Bytes(Box::new(file.take(length))));
 				}
 				Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 				Err(error) => return Err(error.into()),
 			}
 			// Moved to the bucket meanwhile, gone, or lost.
 			let Some(object) = store.read(|db| Ok(object_of(db, log, sealed)?))? else {
-				if heal {
+				if heal && store.files_are_there()? {
 					store.drop_lost(&blob, None)?;
 				}
 				return Ok(Read::Gone);
@@ -674,10 +790,14 @@ pub(super) fn read_or_keep<'a>(
 		}
 	};
 	let bucket = store.given_bucket()?;
-	if let Some(reader) = bucket.read_from(&object, offset, size - offset)? {
+	if let Some(reader) = bucket.read_from(&object, offset, length)? {
 		Ok(Read::Bytes(Box::new(reader)))
 	} else {
 		if heal {
+			// As one made anew, or whose service started without its disks.
+			if !store.bucket_holds_others_than(Some(&object))? {
+				return Err(BucketError::HoldsNone.into());
+			}
 			store.drop_lost(&blob, Some(&object))?;
 		}
 		Ok(Read::Gone)

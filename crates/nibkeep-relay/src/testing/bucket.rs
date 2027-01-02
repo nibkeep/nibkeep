@@ -46,6 +46,8 @@ struct State {
 	uploads: BTreeMap<String, Upload>,
 	next_upload: u64,
 	failing: bool,
+	/// The object for which alone every request fails.
+	failing_for: Option<String>,
 	/// How many bytes of a read it sends before it cuts the connection.
 	cut_reads: Option<usize>,
 	/// Each request's method and path, as it came.
@@ -137,6 +139,11 @@ impl FakeBucket {
 
 	fn state(&self) -> MutexGuard<'_, State> {
 		self.shared.state()
+	}
+
+	/// Fails every request for the object `key`, and no other, as a service that lost a part of it.
+	pub fn set_failing_for(&self, key: Option<&str>) {
+		self.state().failing_for = key.map(str::to_owned);
 	}
 
 	/// Fails every request with status 503 while `failing`, as a service that is down.
@@ -452,6 +459,9 @@ fn answer(shared: &Shared, request: &Incoming) -> Outgoing {
 		return Outgoing::error(404, "NoSuchBucket");
 	};
 	let key = key.to_owned();
+	if state.failing_for.as_ref() == Some(&key) {
+		return Outgoing::error(500, "InternalError");
+	}
 	match (request.method.as_str(), request.query("uploadId")) {
 		("PUT", Some(upload)) => {
 			let Some(number) = request

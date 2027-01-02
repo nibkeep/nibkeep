@@ -1,4 +1,4 @@
-//! `nibkeep/mailbox/1`: how a replica uses a mailbox on a relay, a store that holds no keys,
+//! `nibkeep/mailbox/2`: how a replica uses a mailbox on a relay, a store that holds no keys,
 //! where replicas leave the sealed changes and blobs of their spaces for each other
 //! ([Mailboxes](https://github.com/nibkeep/nibkeep/blob/main/docs/spec/mailbox.md)).
 //!
@@ -27,8 +27,8 @@ pub use link::{
 #[cfg(any(test, feature = "testing"))]
 pub use memory::MemoryMailboxes;
 pub use message::{
-	AddedKey, FoundMailbox, GuestPass, Leaving, LeavingOwner, LogState, MailboxState, Order,
-	OrderState, RecoveryCopy, RecoveryJoin, RecoveryState, Welcome,
+	AddedKey, FoundMailbox, GuestPass, Inventory, Leaving, LeavingOwner, LogState, MailboxState,
+	Order, OrderState, RecoveryCopy, RecoveryJoin, RecoveryState, Welcome,
 };
 pub use owners::{OwnerDevice, OwnerDevices, Removal};
 pub use recovery::{RecoverySigner, SignedRecovery};
@@ -118,6 +118,28 @@ pub const MOST_REQUESTS: usize = 4096;
 
 /// How many orders a replica asks for in one connection at most; the rest wait for its next.
 pub const MOST_ASKED: usize = 1024;
+
+/// How many files one answer about a mailbox's inventory lists at most.
+pub const MOST_IN_INVENTORY: usize = 16_384;
+
+/// How many parts of inventories a replica asks for in one connection at most; the rest wait
+/// for its next: one for each log of a full mailbox, and as many more.
+pub const MOST_INVENTORIES: usize = 2 * MOST_LOGS;
+
+/// How many challenges one request for proofs carries at most: a relay that reads each from a
+/// bucket, range by range, answers them within a minute.
+pub const MOST_PROOFS_AT_ONCE: usize = 64;
+
+/// How many proofs a replica asks for in one connection at most.
+pub const MOST_PROOFS: usize = 1024;
+
+/// The version of `nibkeep/mailbox` that this program speaks, which a relay and a replica use
+/// if both know it.
+pub const VERSION: u8 = 2;
+
+/// The version of `nibkeep/mailbox` since which a relay answers what its mailbox holds, and
+/// proves it.
+pub const COUNTS_SINCE: u8 = 2;
 
 /// How long the relay waits for a replica's next request, which takes the replica no more than
 /// to read its own records.

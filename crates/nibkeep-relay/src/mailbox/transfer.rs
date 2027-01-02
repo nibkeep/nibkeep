@@ -18,9 +18,10 @@ use rusqlite::{Connection, OpenFlags, Transaction, TransactionBehavior, params};
 
 use super::headers::decoded;
 use super::objects::{self, Place, Read};
-use super::schema::{self, VERSION};
+use super::schema::{self, OLDEST, VERSION};
 use super::{
-	BLOBS, DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, hex, private_folder, recount,
+	BLOBS, DATABASE, ENDPOINT_KEY, MailboxError, MailboxStore, PRESENT, hex, private_file,
+	private_folder, recount,
 };
 
 /// The database of a mailbox's export, beside its folder [`BLOBS`].
@@ -166,6 +167,9 @@ impl MailboxStore {
 			Err(error) if error.kind() == io::ErrorKind::NotFound => {}
 			Err(error) => return Err(error.into()),
 		}
+		let blobs = fresh.path.join(BLOBS);
+		private_folder(&blobs)?;
+		private_file(&blobs.join(PRESENT))?;
 		let db = Connection::open(&copy)?;
 		let mut backup = Backup::default();
 		let mut emptied = Vec::new();
@@ -313,7 +317,7 @@ impl MailboxStore {
 				(mailbox, &blob.space, blob.log),
 				&blob.sealed,
 				blob.length,
-				0,
+				(0, blob.length),
 				place,
 				false,
 			)?;
@@ -362,7 +366,7 @@ impl MailboxStore {
 			return Err(not_an_export());
 		}
 		let version: i64 = export.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-		if version != VERSION {
+		if !(OLDEST..=VERSION).contains(&version) {
 			return Err(TransferError::Version(version));
 		}
 		let ids: Vec<Vec<u8>> = {
@@ -428,6 +432,12 @@ impl MailboxStore {
 				params![log, sealed],
 			)?;
 		}
+		// Their bytes were read just now.
+		transaction.execute(
+			"UPDATE main.blobs SET checked = ?1
+			WHERE whole = 1 AND log IN (SELECT new FROM temp.log_map)",
+			[self.time()],
+		)?;
 		transaction.execute("DROP TABLE temp.log_map", [])?;
 		recount(&transaction, &id)?;
 		if taken.path.is_dir() {

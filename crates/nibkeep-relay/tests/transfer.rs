@@ -391,6 +391,34 @@ fn an_export_leaves_out_a_blob_whose_bytes_were_lost() {
 }
 
 #[test]
+fn an_export_of_the_version_before_is_taken() {
+	let mut world = World::new("transfer-version-6");
+	let [(bytes, sealed), _, _] = world.fill();
+	let export = folder("transfer-version-6-export");
+	world.store.export(world.mailbox, &export).expect("exports");
+	// As a relay of before wrote it.
+	let db = rusqlite::Connection::open(export.join(EXPORT)).expect("opens");
+	db.execute_batch(
+		"DROP INDEX IF EXISTS blobs_checked; ALTER TABLE blobs DROP COLUMN checked;
+		DROP TABLE IF EXISTS damaged; DROP TABLE IF EXISTS marked; PRAGMA user_version = 6;",
+	)
+	.expect("writes");
+	drop(db);
+	let mut other = World::new("transfer-version-6-to");
+	let imported = other.store.import(&export).expect("imports");
+	assert_eq!((imported.blobs, imported.dropped), (3, 0));
+	let caller = world.caller();
+	let took = download(&other.store, &caller, &world, &sealed).expect("reads");
+	assert_eq!(took, Some(bytes));
+	// The import read the one that it keeps for good in full.
+	let inventory = other
+		.store
+		.inventory(&caller, world.space, None)
+		.expect("lists");
+	assert_eq!(inventory.blobs, [(sealed, other.clock.now())]);
+}
+
+#[test]
 fn an_import_refuses_what_is_no_export_of_this_version() {
 	let mut world = World::new("transfer-refusals");
 	world.fill();

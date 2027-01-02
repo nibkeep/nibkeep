@@ -540,7 +540,7 @@ impl SyncMessage {
 
 /// A challenge, as it travels: `[sealed hash, key, [[offset, length], …]]`, or for a plain
 /// one `[content hash, key, [[offset, length], …], true]`.
-fn challenge_cbor(challenge: &Challenge) -> Value {
+pub(crate) fn challenge_cbor(challenge: &Challenge) -> Value {
 	let mut items = vec![
 		challenge.sealed.to_cbor(),
 		Value::Bytes(challenge.key.to_vec()),
@@ -560,7 +560,7 @@ fn challenge_cbor(challenge: &Challenge) -> Value {
 
 /// A challenge from its form as it travels; one that a prover would not read, as one with
 /// too many or too long ranges, breaks the protocol.
-fn challenge_of(value: &Value) -> Result<Challenge, SyncError> {
+pub(crate) fn challenge_of(value: &Value) -> Result<Challenge, SyncError> {
 	let Value::Array(items) = value else {
 		return Err(wrong_form(11));
 	};

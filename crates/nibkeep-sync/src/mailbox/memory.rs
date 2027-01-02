@@ -12,12 +12,12 @@ use nibkeep_log::{
 };
 
 use super::{
-	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, JOIN_LIFETIME, Leaving,
-	LeavingOwner, LogState, MOST_JOINS, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS, MOST_PASSES,
-	MailboxOffer, MailboxState, Mailboxes, Order, OrderState, OwnerDevices, PASS_LIFETIME, Plan,
-	RecoveryCopy, RecoveryJoin, RecoveryState, Refusal, Token,
+	Access, AddedKey, Caller, Decided, FoundMailbox, GuestPass, Inventory, JOIN_LIFETIME, Leaving,
+	LeavingOwner, LogState, MOST_IN_INVENTORY, MOST_JOINS, MOST_LOGS, MOST_OBJECTIONS, MOST_ORDERS,
+	MOST_PASSES, MailboxOffer, MailboxState, Mailboxes, Order, OrderState, OwnerDevices,
+	PASS_LIFETIME, Plan, RecoveryCopy, RecoveryJoin, RecoveryState, Refusal, Token,
 };
-use crate::{BlobBytes, Holding, item_id};
+use crate::{BlobBytes, Challenge, Holding, item_id};
 
 /// A day, in milliseconds.
 const DAY: u64 = 86_400_000;
@@ -116,6 +116,8 @@ struct Log {
 	pages: BTreeMap<Hash, (u64, Vec<u8>)>,
 	blobs: BTreeMap<Hash, Blob>,
 	parts: BTreeMap<Hash, Blob>,
+	/// The blobs that were lost, as a check of the relay's finds.
+	lost: BTreeSet<Hash>,
 }
 
 struct Stored {
@@ -134,6 +136,8 @@ struct Blob {
 	bytes: Vec<u8>,
 	kept: bool,
 	came: u64,
+	/// When the relay last read it and found it intact.
+	checked: u64,
 }
 
 impl Inner {
@@ -205,6 +209,7 @@ impl Log {
 			pages: BTreeMap::new(),
 			blobs: BTreeMap::new(),
 			parts: BTreeMap::new(),
+			lost: BTreeSet::new(),
 		}
 	}
 
@@ -308,6 +313,17 @@ impl Mailbox {
 						&& blobs.contains(sealed)
 						&& ordered.due.is_some_and(|due| due <= now)
 				}
+				_ => false,
+			})
+	}
+
+	/// Whether a blob of `held`, which is the log `log`, is a copy that the mailbox counts: a
+	/// kept file with a key that no order hides, which no order releases.
+	fn counts(&self, log: SpaceId, held: &Log, sealed: &Hash, bad: &BTreeSet<[u8; 32]>) -> bool {
+		held.blobs.get(sealed).is_some_and(|blob| blob.kept)
+			&& (held.blob_keys.iter()).any(|(item, (of, _))| of == sealed && !bad.contains(item))
+			&& !self.orders.values().any(|ordered| match &ordered.order {
+				Order::Release { log: of, blobs } => *of == log && blobs.contains(sealed),
 				_ => false,
 			})
 	}
@@ -485,6 +501,28 @@ impl MemoryMailboxes {
 	/// Sets the relay's clock, in milliseconds since 1970.
 	pub fn set_now(&self, now: u64) {
 		self.lock().now = now;
+	}
+
+	/// Loses a blob that a log holds whole, as a disk of the relay's that fails: the mailbox
+	/// asks for it again, and its inventory says so.
+	pub fn lose(&self, mailbox: MailboxId, log: SpaceId, sealed: &Hash) {
+		if let Some(held) =
+			(self.lock().mailboxes.get_mut(&mailbox)).and_then(|mailbox| mailbox.logs.get_mut(&log))
+			&& held.blobs.remove(sealed).is_some()
+		{
+			held.lost.insert(*sealed);
+		}
+	}
+
+	/// Checks every blob that the mailboxes hold whole, as a relay does each month.
+	pub fn check_blobs(&self) {
+		let mut inner = self.lock();
+		let now = inner.now;
+		for log in (inner.mailboxes.values_mut()).flat_map(|mailbox| mailbox.logs.values_mut()) {
+			for blob in log.blobs.values_mut() {
+				blob.checked = now;
+			}
+		}
 	}
 
 	/// Sets how many bytes each replica may upload in a day.
@@ -914,6 +952,69 @@ impl Mailboxes for MemoryMailboxes {
 			.sort_by_key(|join| (std::cmp::Reverse(join.at), join.key));
 		mailbox.joins.truncate(MOST_JOINS);
 		Ok(Ok(()))
+	}
+
+	fn inventory(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		after: Option<&Hash>,
+	) -> Result<Inventory, MemoryError> {
+		if self.refuses(caller, log) {
+			return Ok(Inventory::default());
+		}
+		let mut inner = self.lock();
+		let mailbox = inner.mailbox(caller.mailbox)?;
+		let bad = mailbox.bad(log);
+		let held = mailbox
+			.logs
+			.get(&log)
+			.ok_or_else(|| MemoryError("no such log".to_owned()))?;
+		let again = held
+			.lost
+			.iter()
+			.filter(|lost| held.blobs.contains_key(lost));
+		Ok(Inventory {
+			damaged: held.lost.len() as u64,
+			unrepaired: (held.lost.len() - again.count()) as u64,
+			blobs: (held.blobs.iter())
+				.filter(|(sealed, _)| after.is_none_or(|after| *sealed > after))
+				.filter(|(sealed, _)| mailbox.counts(log, held, sealed, &bad))
+				.map(|(sealed, blob)| (*sealed, blob.checked))
+				.take(MOST_IN_INVENTORY)
+				.collect(),
+		})
+	}
+
+	fn prove(
+		&mut self,
+		caller: &Caller,
+		log: SpaceId,
+		challenges: &[Challenge],
+	) -> Result<Vec<Option<[u8; 32]>>, MemoryError> {
+		let unproven = vec![None; challenges.len()];
+		if self.refuses(caller, log) {
+			return Ok(unproven);
+		}
+		let mut inner = self.lock();
+		let mailbox = inner.mailbox(caller.mailbox)?;
+		if mailbox.wait == 0 {
+			return Ok(unproven);
+		}
+		let bad = mailbox.bad(log);
+		let held = mailbox
+			.logs
+			.get(&log)
+			.ok_or_else(|| MemoryError("no such log".to_owned()))?;
+		Ok((challenges.iter())
+			.map(|challenge| {
+				let sealed = &challenge.sealed;
+				let blob = held.blobs.get(sealed)?;
+				(!challenge.plain && mailbox.counts(log, held, sealed, &bad))
+					.then(|| challenge.answer_from(&blob.bytes))
+					.flatten()
+			})
+			.collect())
 	}
 
 	fn add_key(
@@ -1472,6 +1573,7 @@ impl Mailboxes for MemoryMailboxes {
 			bytes: Vec::new(),
 			kept: offer.kept,
 			came: now,
+			checked: now,
 		});
 		part.bytes
 			.truncate(usize::try_from(offset).unwrap_or(usize::MAX));
@@ -1517,7 +1619,12 @@ impl Mailboxes for MemoryMailboxes {
 			.remove(&offer.sealed)
 			.unwrap_or_else(|| unreachable!("read above"));
 		if whole.bytes.len() as u64 == offer.size.get() && Hash::of(&whole.bytes) == offer.sealed {
-			held.blobs.insert(offer.sealed, Blob { came: now, ..whole });
+			let whole = Blob {
+				came: now,
+				checked: now,
+				..whole
+			};
+			held.blobs.insert(offer.sealed, whole);
 			return Ok(true);
 		}
 		Ok(false)

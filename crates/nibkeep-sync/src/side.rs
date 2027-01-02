@@ -359,7 +359,7 @@ impl<H: Holder> Side for WithPeer<'_, H> {
 	}
 
 	fn challenges(&mut self, space: SpaceId) -> Result<Vec<Challenge>, SyncError> {
-		// A mailbox is put no challenges: its copies count for nothing.
+		// A mailbox is put no challenges in a sync: it proves by a request of its own.
 		let Peer::Replica(peer) = &self.peer else {
 			return Ok(Vec::new());
 		};
